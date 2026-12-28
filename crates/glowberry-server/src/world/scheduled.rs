@@ -16,6 +16,7 @@ impl TickStorage for World {
     fn edit_ticks(&mut self, at: ChunkPos) -> &mut Option<Box<ChunkTicks>> {
         let chunk = self.chunks.get_mut(&at).expect("indexed chunk");
         chunk.dirty = true;
+        chunk.bump_revision();
         &mut chunk.ticks
     }
     fn ticking(&self) -> &std::collections::HashSet<ChunkPos> {
