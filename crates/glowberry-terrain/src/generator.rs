@@ -2383,6 +2383,7 @@ mod tests {
                 ],
                 axes: vec![0; 3],
                 bounds: vec![(11.0, 22.0); 3],
+                non_nan: vec![true; 3],
                 noises: Vec::new(),
                 blended: Vec::new(),
             };

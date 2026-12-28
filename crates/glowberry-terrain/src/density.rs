@@ -1344,8 +1344,13 @@ pub struct Graph {
     /// Which axes each node's value depends on, as bits: x 1, y 2, z 4.
     pub axes: Vec<u8>,
     /// Conservative `(min, max)` interval bounds for each node, used to
-    /// short-circuit `min` and `max` branches when one side dominates.
+    /// short-circuit branches whose outcome the bounds already decide.
+    /// A node whose value can be NaN may still have finite bounds: the
+    /// bounds then cover every non-NaN value it can take.
     pub bounds: Vec<(f32, f32)>,
+    /// Whether each node's value is provably never NaN. Branch skips that
+    /// a NaN input would take the other way require this of the input.
+    pub non_nan: Vec<bool>,
 }
 
 pub const AXIS_X: u8 = 1;
@@ -1446,6 +1451,7 @@ impl<'a> Builder<'a> {
                 blended: Vec::new(),
                 axes: Vec::new(),
                 bounds: Vec::new(),
+                non_nan: Vec::new(),
             },
             named: HashMap::new(),
             noise_ids: HashMap::new(),
@@ -1462,25 +1468,24 @@ impl<'a> Builder<'a> {
     }
 
     fn push(&mut self, node: Node) -> NodeId {
-        if let Some(key) = node_key(&node) {
-            if let Some(&existing) = self.dedup.get(&key) {
-                return existing;
-            }
-            let axes = self.graph.node_axes(&node);
-            let bounds = self.graph.node_bounds(&node);
-            let id = self.graph.nodes.len() as NodeId;
-            self.graph.nodes.push(node);
-            self.graph.axes.push(axes);
-            self.graph.bounds.push(bounds);
-            self.dedup.insert(key, id);
-            return id;
+        let key = node_key(&node);
+        if let Some(key) = &key
+            && let Some(&existing) = self.dedup.get(key)
+        {
+            return existing;
         }
         let axes = self.graph.node_axes(&node);
         let bounds = self.graph.node_bounds(&node);
+        let non_nan = self.graph.node_non_nan(&node);
+        let id = self.graph.nodes.len() as NodeId;
         self.graph.nodes.push(node);
         self.graph.axes.push(axes);
         self.graph.bounds.push(bounds);
-        (self.graph.nodes.len() - 1) as NodeId
+        self.graph.non_nan.push(non_nan);
+        if let Some(key) = key {
+            self.dedup.insert(key, id);
+        }
+        id
     }
 
     pub(crate) fn noise(&mut self, name: &str) -> Result<u32, String> {
@@ -1759,6 +1764,15 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// How a `Clamp` whose input bounds decide it evaluates.
+#[derive(Clone, Copy)]
+enum ClampPick {
+    /// The input already lies within the clamp range.
+    Identity,
+    /// The input lies wholly above or below the clamp range.
+    Constant(f32),
+}
+
 impl Graph {
     fn node_axes(&self, node: &Node) -> u8 {
         let of = |id: &NodeId| self.axes[*id as usize];
@@ -1845,6 +1859,11 @@ impl Graph {
                     Binary::Add => widen((al + bl, ah + bh)),
                     Binary::Sub => widen((al - bh, ah - bl)),
                     Binary::Mul => {
+                        // A left operand that is always zero gives positive
+                        // zero whatever the right operand is, NaN included.
+                        if al == 0.0 && ah == 0.0 && self.non_nan[*a as usize] {
+                            return (0.0, 0.0);
+                        }
                         if !(al.is_finite() && ah.is_finite() && bl.is_finite() && bh.is_finite()) {
                             return ANY;
                         }
@@ -1853,7 +1872,17 @@ impl Graph {
                         let hi = ps.into_iter().fold(f32::NEG_INFINITY, f32::max);
                         widen((lo, hi))
                     }
-                    Binary::Div => ANY,
+                    Binary::Div => {
+                        if !(al.is_finite() && ah.is_finite() && bl.is_finite() && bh.is_finite())
+                            || (bl <= 0.0 && bh >= 0.0)
+                        {
+                            return ANY;
+                        }
+                        let qs = [al / bl, al / bh, ah / bl, ah / bh];
+                        let lo = qs.into_iter().fold(f32::INFINITY, f32::min);
+                        let hi = qs.into_iter().fold(f32::NEG_INFINITY, f32::max);
+                        widen((lo, hi))
+                    }
                     Binary::Min => (al.min(bl), ah.min(bh)),
                     Binary::Max => (al.max(bl), ah.max(bh)),
                 }
@@ -1920,25 +1949,366 @@ impl Graph {
                 }
             }
             Node::RangeChoice {
-                inside, outside, ..
-            } => {
-                let (il, ih) = of(*inside);
-                let (ol, oh) = of(*outside);
-                (il.min(ol), ih.max(oh))
-            }
-            Node::IntervalSelect { functions, .. } => {
-                let mut lo = f32::INFINITY;
-                let mut hi = f32::NEG_INFINITY;
-                for &f in functions {
-                    let (fl, fh) = of(f);
-                    lo = lo.min(fl);
-                    hi = hi.max(fh);
+                input,
+                min,
+                max,
+                inside,
+                outside,
+            } => match self.range_choice_pick(*input, *min, *max) {
+                Some(true) => of(*inside),
+                Some(false) => of(*outside),
+                None => {
+                    let (il, ih) = of(*inside);
+                    let (ol, oh) = of(*outside);
+                    (il.min(ol), ih.max(oh))
                 }
-                (lo, hi)
-            }
+            },
+            Node::IntervalSelect {
+                input,
+                thresholds,
+                functions,
+            } => match self.interval_pick(*input, thresholds) {
+                Some(index) => of(functions[index]),
+                None => {
+                    let mut lo = f32::INFINITY;
+                    let mut hi = f32::NEG_INFINITY;
+                    for &f in functions {
+                        let (fl, fh) = of(f);
+                        lo = lo.min(fl);
+                        hi = hi.max(fh);
+                    }
+                    (lo, hi)
+                }
+            },
             Node::Upscale { input, .. } => widen(of(*input)),
             Node::Cache(a) => of(*a),
-            Node::Spline(_) | Node::FindTopSurface { .. } => ANY,
+            Node::Spline(spline) => self.spline_bounds(spline),
+            Node::FindTopSurface {
+                upper, lower, cell, ..
+            } => {
+                // The answer is `lower` or a probed height at or below the
+                // floored upper bound; a NaN upper bound probes from zero.
+                let lo = *lower as f32;
+                if *cell <= 0 {
+                    return (lo, f32::INFINITY);
+                }
+                let (_, uh) = of(*upper);
+                if !uh.is_finite() {
+                    return (lo, f32::INFINITY);
+                }
+                let mut hi = lo.max(uh.floor());
+                if !self.non_nan[*upper as usize] {
+                    hi = hi.max(0.0);
+                }
+                (lo, hi.next_up())
+            }
+        }
+    }
+
+    /// Which side of a `RangeChoice` the input's bounds prove it always
+    /// takes: `Some(true)` for inside, `Some(false)` for outside, without
+    /// evaluating the input. A NaN input takes the outside branch, so the
+    /// inside verdict also needs the input to be provably non-NaN, while
+    /// the outside verdict holds for NaN as well.
+    #[inline]
+    fn range_choice_pick(&self, input: NodeId, min: f32, max: f32) -> Option<bool> {
+        let (lo, hi) = self.bounds[input as usize];
+        if lo >= min && hi < max && self.non_nan[input as usize] {
+            Some(true)
+        } else if hi < min || lo >= max {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// The one `IntervalSelect` function the input's bounds prove it
+    /// always selects, without evaluating the input. A NaN input selects
+    /// the first function, so that verdict needs no non-NaN proof; every
+    /// other bucket does.
+    #[inline]
+    fn interval_pick(&self, input: NodeId, thresholds: &[f32]) -> Option<usize> {
+        let (lo, hi) = self.bounds[input as usize];
+        if thresholds.is_empty() || hi < thresholds[0] {
+            return Some(0);
+        }
+        if !self.non_nan[input as usize] {
+            return None;
+        }
+        let index = thresholds.iter().take_while(|&&t| lo >= t).count();
+        (index == thresholds.len() || hi < thresholds[index]).then_some(index)
+    }
+
+    /// How a `Clamp` evaluates when the input's bounds decide it, without
+    /// evaluating the input for the constant verdicts. The identity
+    /// verdict is exact even for a NaN input, which `clamp` passes
+    /// through; a constant verdict needs a provably non-NaN input, which
+    /// `clamp` would otherwise also pass through, and strict separation
+    /// so a signed zero at the boundary keeps its sign.
+    #[inline]
+    fn clamp_pick(&self, input: NodeId, min: f32, max: f32) -> Option<ClampPick> {
+        if min.is_nan() || max.is_nan() || min > max {
+            return None;
+        }
+        let (lo, hi) = self.bounds[input as usize];
+        if lo >= min && hi <= max {
+            Some(ClampPick::Identity)
+        } else if lo > max && self.non_nan[input as usize] {
+            Some(ClampPick::Constant(max))
+        } else if hi < min && self.non_nan[input as usize] {
+            Some(ClampPick::Constant(min))
+        } else {
+            None
+        }
+    }
+
+    /// Conservative bounds for a spline, from its coordinate's bounds.
+    ///
+    /// On a segment the Hermite form is a convex combination of the end
+    /// values plus `t(1-t)^2 * d0 * span - t^2(1-t) * d1 * span`, and
+    /// each of those basis terms lies between `0` and `4/27` in
+    /// magnitude. Past the end points the spline continues linearly, so
+    /// a tail is bounded only where the coordinate's bounds bound it
+    /// (or the end derivative is zero). Nested spline values contribute
+    /// their own bounds. The result is padded by a relative margin far
+    /// above the evaluation formula's rounding error, whose
+    /// intermediates are no larger than the magnitudes tracked here.
+    fn spline_bounds(&self, spline: &Spline) -> (f32, f32) {
+        const ANY: (f32, f32) = (f32::NEG_INFINITY, f32::INFINITY);
+        let locations = &spline.locations;
+        if locations.is_empty()
+            || spline.values.len() != locations.len()
+            || spline.derivatives.len() != locations.len()
+            || locations.iter().any(|l| !l.is_finite())
+            || spline.derivatives.iter().any(|d| !d.is_finite())
+            || locations.windows(2).any(|w| w[0] >= w[1])
+        {
+            return ANY;
+        }
+        let (clo, chi) = self.bounds[spline.coordinate as usize];
+        let value_bounds: Vec<(f64, f64)> = spline
+            .values
+            .iter()
+            .map(|value| {
+                let (lo, hi) = match value {
+                    SplineValue::Constant(c) if c.is_finite() => (*c, *c),
+                    SplineValue::Constant(_) => ANY,
+                    SplineValue::Spline(nested) => self.spline_bounds(nested),
+                };
+                (f64::from(lo), f64::from(hi))
+            })
+            .collect();
+        let last = locations.len() - 1;
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut scale = 0.0f64;
+        let mut include = |l: f64, h: f64, s: f64| {
+            lo = lo.min(l);
+            hi = hi.max(h);
+            scale = scale.max(s);
+        };
+        // The linear tail below the first location.
+        if clo < locations[0] {
+            let (vl, vh) = value_bounds[0];
+            if !vl.is_finite() || !vh.is_finite() {
+                return ANY;
+            }
+            let d = f64::from(spline.derivatives[0]);
+            if d == 0.0 {
+                include(vl, vh, vl.abs().max(vh.abs()));
+            } else if clo.is_finite() {
+                let term = d * (f64::from(clo) - f64::from(locations[0]));
+                include(
+                    vl + term.min(0.0),
+                    vh + term.max(0.0),
+                    vl.abs().max(vh.abs()).max(term.abs()),
+                );
+            } else {
+                return ANY;
+            }
+        }
+        // The linear tail at and above the last location.
+        if chi >= locations[last] {
+            let (vl, vh) = value_bounds[last];
+            if !vl.is_finite() || !vh.is_finite() {
+                return ANY;
+            }
+            let d = f64::from(spline.derivatives[last]);
+            if d == 0.0 {
+                include(vl, vh, vl.abs().max(vh.abs()));
+            } else if chi.is_finite() {
+                let term = d * (f64::from(chi) - f64::from(locations[last]));
+                include(
+                    vl + term.min(0.0),
+                    vh + term.max(0.0),
+                    vl.abs().max(vh.abs()).max(term.abs()),
+                );
+            } else {
+                return ANY;
+            }
+        }
+        for i in 0..last {
+            if locations[i] > chi || locations[i + 1] <= clo {
+                continue;
+            }
+            let (v0l, v0h) = value_bounds[i];
+            let (v1l, v1h) = value_bounds[i + 1];
+            if !v0l.is_finite() || !v0h.is_finite() || !v1l.is_finite() || !v1h.is_finite() {
+                return ANY;
+            }
+            let span = f64::from(locations[i + 1]) - f64::from(locations[i]);
+            let m0 = f64::from(spline.derivatives[i]) * span;
+            let m1 = f64::from(spline.derivatives[i + 1]) * span;
+            let basis = 4.0 / 27.0;
+            include(
+                v0l.min(v1l) + (basis * m0).min(0.0) + (-basis * m1).min(0.0),
+                v0h.max(v1h) + (basis * m0).max(0.0) + (-basis * m1).max(0.0),
+                v0l.abs()
+                    .max(v0h.abs())
+                    .max(v1l.abs())
+                    .max(v1h.abs())
+                    .max(m0.abs())
+                    .max(m1.abs()),
+            );
+        }
+        if lo.is_nan() || hi.is_nan() || lo > hi {
+            return ANY;
+        }
+        let pad = scale * 1.0e-5;
+        let lo = ((lo - pad) as f32).next_down();
+        let hi = ((hi + pad) as f32).next_up();
+        if lo.is_nan() || hi.is_nan() {
+            ANY
+        } else {
+            (lo, hi)
+        }
+    }
+
+    /// Whether a spline's value is provably never NaN: its coordinate
+    /// and every value it can blend are non-NaN and finite, and the
+    /// magnitudes are far enough from overflow that the evaluation
+    /// formula's intermediates stay finite.
+    fn spline_non_nan(&self, spline: &Spline) -> bool {
+        let (clo, chi) = self.bounds[spline.coordinate as usize];
+        if !self.non_nan[spline.coordinate as usize] || !clo.is_finite() || !chi.is_finite() {
+            return false;
+        }
+        let (lo, hi) = self.spline_bounds(spline);
+        if !lo.is_finite() || !hi.is_finite() || lo.abs() >= 1.0e30 || hi.abs() >= 1.0e30 {
+            return false;
+        }
+        spline.values.iter().all(|value| match value {
+            SplineValue::Constant(c) => c.is_finite() && c.abs() < 1.0e30,
+            SplineValue::Spline(nested) => self.spline_non_nan(nested),
+        })
+    }
+
+    /// Whether `node`'s value is provably never NaN, given its children's
+    /// bounds and non-NaN verdicts. Conservative throughout: a `false`
+    /// only loses a branch skip.
+    fn node_non_nan(&self, node: &Node) -> bool {
+        let nn = |id: NodeId| self.non_nan[id as usize];
+        let bounds = |id: NodeId| self.bounds[id as usize];
+        let finite = |id: NodeId| {
+            let (lo, hi) = bounds(id);
+            lo.is_finite() && hi.is_finite()
+        };
+        match node {
+            Node::Constant(c) => !c.is_nan(),
+            Node::Gradient(g) => {
+                g.slope.is_finite()
+                    && g.from_value.is_finite()
+                    && g.low.is_finite()
+                    && g.high.is_finite()
+                    && g.low <= g.high
+            }
+            Node::Noise {
+                noise,
+                xz_scale,
+                y_scale,
+                shift,
+            } => {
+                self.noises[*noise as usize].max_abs().is_finite()
+                    && xz_scale.is_finite()
+                    && y_scale.is_finite()
+                    && xz_scale.abs() <= 1.0e200
+                    && y_scale.abs() <= 1.0e200
+                    && shift.is_none_or(|[x, z]| nn(x) && nn(z) && finite(x) && finite(z))
+            }
+            Node::ShiftA(noise) | Node::ShiftB(noise) => {
+                self.noises[*noise as usize].max_abs().is_finite()
+            }
+            Node::Blended(_) | Node::Distance(_) | Node::OuterIslands(_) => true,
+            Node::SliceY(a, _) | Node::Cache(a) => nn(*a),
+            Node::Binary(op, a, b) => {
+                let (al, ah) = bounds(*a);
+                let (bl, bh) = bounds(*b);
+                match op {
+                    // Only opposite infinities can make a NaN here.
+                    Binary::Add => {
+                        nn(*a)
+                            && nn(*b)
+                            && !(ah == f32::INFINITY && bl == f32::NEG_INFINITY)
+                            && !(al == f32::NEG_INFINITY && bh == f32::INFINITY)
+                    }
+                    Binary::Sub => {
+                        nn(*a)
+                            && nn(*b)
+                            && !(ah == f32::INFINITY && bh == f32::INFINITY)
+                            && !(al == f32::NEG_INFINITY && bl == f32::NEG_INFINITY)
+                    }
+                    Binary::Mul => {
+                        nn(*a)
+                            && ((al == 0.0 && ah == 0.0)
+                                || (nn(*b)
+                                    && !((al == f32::NEG_INFINITY || ah == f32::INFINITY)
+                                        && bl <= 0.0
+                                        && bh >= 0.0)))
+                    }
+                    Binary::Div => {
+                        nn(*a)
+                            && nn(*b)
+                            && (bl > 0.0 || bh < 0.0)
+                            && !((al == f32::NEG_INFINITY || ah == f32::INFINITY)
+                                && (bl == f32::NEG_INFINITY || bh == f32::INFINITY))
+                    }
+                    // `f32::min` and `f32::max` return the non-NaN side.
+                    Binary::Min | Binary::Max => nn(*a) || nn(*b),
+                }
+            }
+            Node::MulConst(a, c) => c.is_finite() && nn(*a) && (*c != 0.0 || finite(*a)),
+            Node::Unary(_, a) => nn(*a),
+            Node::Clamp(a, min, max) => min <= max && nn(*a),
+            Node::Lerp {
+                alpha,
+                first,
+                second,
+            } => {
+                let (tl, th) = bounds(*alpha);
+                (nn(*alpha) && tl == 1.0 && th == 1.0 && nn(*second))
+                    || (nn(*alpha)
+                        && nn(*first)
+                        && nn(*second)
+                        && finite(*alpha)
+                        && finite(*first)
+                        && finite(*second))
+            }
+            Node::RangeChoice {
+                inside, outside, ..
+            } => nn(*inside) && nn(*outside),
+            Node::IntervalSelect { functions, .. } => {
+                !functions.is_empty() && functions.iter().all(|&f| nn(f))
+            }
+            Node::Spline(spline) => self.spline_non_nan(spline),
+            Node::Upscale { input, .. } => {
+                let (lo, hi) = bounds(*input);
+                nn(*input)
+                    && lo.is_finite()
+                    && hi.is_finite()
+                    && lo.abs() < 8.0e37
+                    && hi.abs() < 8.0e37
+            }
+            Node::FindTopSurface { cell, .. } => *cell > 0,
         }
     }
 
@@ -2257,9 +2627,13 @@ impl Graph {
             Node::Unary(op, a) => self
                 .eval_volume_8y(*a, x, z, ys, memo, cache)
                 .map(|v| op.apply(v)),
-            Node::Clamp(a, min, max) => self
-                .eval_volume_8y(*a, x, z, ys, memo, cache)
-                .map(|v| v.clamp(*min, *max)),
+            Node::Clamp(a, min, max) => match self.clamp_pick(*a, *min, *max) {
+                Some(ClampPick::Constant(c)) => [c; 8],
+                Some(ClampPick::Identity) => self.eval_volume_8y(*a, x, z, ys, memo, cache),
+                None => self
+                    .eval_volume_8y(*a, x, z, ys, memo, cache)
+                    .map(|v| v.clamp(*min, *max)),
+            },
             Node::Lerp {
                 alpha,
                 first,
@@ -2322,6 +2696,10 @@ impl Graph {
                 inside,
                 outside,
             } => {
+                if let Some(inside_pick) = self.range_choice_pick(*input, *min, *max) {
+                    let pick = if inside_pick { inside } else { outside };
+                    return self.eval_volume_8y(*pick, x, z, ys, memo, cache);
+                }
                 let vi = self.eval_volume_8y(*input, x, z, ys, memo, cache);
                 let mut in_mask = 0u8;
                 for (k, &v) in vi.iter().enumerate() {
@@ -2372,6 +2750,9 @@ impl Graph {
                 thresholds,
                 functions,
             } => {
+                if let Some(index) = self.interval_pick(*input, thresholds) {
+                    return self.eval_volume_8y(functions[index], x, z, ys, memo, cache);
+                }
                 let vi = self.eval_volume_8y(*input, x, z, ys, memo, cache);
                 let buckets = vi.map(|v| thresholds.iter().take_while(|&&t| v >= t).count());
                 let first = buckets[0];
@@ -2484,7 +2865,11 @@ impl Graph {
             }
             Node::MulConst(a, c) => self.eval_volume(*a, p, memo) * c,
             Node::Unary(op, a) => op.apply(self.eval_volume(*a, p, memo)),
-            Node::Clamp(a, min, max) => self.eval_volume(*a, p, memo).clamp(*min, *max),
+            Node::Clamp(a, min, max) => match self.clamp_pick(*a, *min, *max) {
+                Some(ClampPick::Constant(c)) => c,
+                Some(ClampPick::Identity) => self.eval_volume(*a, p, memo),
+                None => self.eval_volume(*a, p, memo).clamp(*min, *max),
+            },
             Node::Lerp {
                 alpha,
                 first,
@@ -2504,6 +2889,9 @@ impl Graph {
                 inside,
                 outside,
             } => {
+                if let Some(inside_pick) = self.range_choice_pick(*input, *min, *max) {
+                    return self.eval_volume(if inside_pick { *inside } else { *outside }, p, memo);
+                }
                 let v = self.eval_volume(*input, p, memo);
                 let pick = if v >= *min && v < *max {
                     inside
@@ -2517,6 +2905,9 @@ impl Graph {
                 thresholds,
                 functions,
             } => {
+                if let Some(index) = self.interval_pick(*input, thresholds) {
+                    return self.eval_volume(functions[index], p, memo);
+                }
                 let v = self.eval_volume(*input, p, memo);
                 let index = thresholds.iter().take_while(|&&t| v >= t).count();
                 self.eval_volume(functions[index], p, memo)
@@ -2648,7 +3039,11 @@ impl Graph {
             }
             Node::MulConst(a, c) => self.eval(*a, p, mode, memo) * c,
             Node::Unary(op, a) => op.apply(self.eval(*a, p, mode, memo)),
-            Node::Clamp(a, min, max) => self.eval(*a, p, mode, memo).clamp(*min, *max),
+            Node::Clamp(a, min, max) => match self.clamp_pick(*a, *min, *max) {
+                Some(ClampPick::Constant(c)) => c,
+                Some(ClampPick::Identity) => self.eval(*a, p, mode, memo),
+                None => self.eval(*a, p, mode, memo).clamp(*min, *max),
+            },
             Node::Lerp {
                 alpha,
                 first,
@@ -2668,6 +3063,9 @@ impl Graph {
                 inside,
                 outside,
             } => {
+                if let Some(inside_pick) = self.range_choice_pick(*input, *min, *max) {
+                    return self.eval(if inside_pick { *inside } else { *outside }, p, mode, memo);
+                }
                 let v = self.eval(*input, p, mode, memo);
                 let pick = if v >= *min && v < *max {
                     inside
@@ -2681,6 +3079,9 @@ impl Graph {
                 thresholds,
                 functions,
             } => {
+                if let Some(index) = self.interval_pick(*input, thresholds) {
+                    return self.eval(functions[index], p, mode, memo);
+                }
                 let v = self.eval(*input, p, mode, memo);
                 let index = thresholds.iter().take_while(|&&t| v >= t).count();
                 self.eval(functions[index], p, mode, memo)
@@ -2910,6 +3311,282 @@ pub(crate) mod tests {
         }
     }
 
+    fn build_one(json: Value) -> (Graph, NodeId) {
+        let functions = serde_json::Map::new();
+        let noises = serde_json::Map::new();
+        let mut builder = Builder::new(&functions, &noises, WorldRandom::xoroshiro(0));
+        let id = builder.build(&json).unwrap();
+        (builder.finish(), id)
+    }
+
+    fn gradient(axis: &str, from: i32, to: i32, from_value: f64, to_value: f64) -> Value {
+        serde_json::json!({
+            "type": "gradient",
+            "axis": axis,
+            "from_coordinate": from,
+            "to_coordinate": to,
+            "from_value": from_value,
+            "to_value": to_value,
+        })
+    }
+
+    #[test]
+    fn spline_bounds_are_finite_and_contain_samples() {
+        // The coordinate gradient bounds the spline to [-2, 2], past both
+        // end locations, so the linear tails are bounded too. The middle
+        // value is a nested spline over z.
+        let (graph, id) = build_one(serde_json::json!({
+            "type": "spline",
+            "spline": {
+                "coordinate": gradient("x", -4, 4, -2.0, 2.0),
+                "points": [
+                    {"location": -1.0, "derivative": 0.5, "value": -0.25},
+                    {"location": 0.0, "derivative": -1.0, "value": {
+                        "coordinate": gradient("z", -2, 2, -1.0, 1.0),
+                        "points": [
+                            {"location": -0.5, "derivative": 3.0, "value": 10.0},
+                            {"location": 0.5, "derivative": 3.0, "value": -10.0},
+                        ],
+                    }},
+                    {"location": 1.0, "derivative": 2.0, "value": 0.75},
+                ],
+            },
+        }));
+        let (lo, hi) = graph.bounds[id as usize];
+        assert!(lo.is_finite() && hi.is_finite(), "bounds [{lo}, {hi}]");
+        assert!(graph.non_nan[id as usize]);
+        for x in -16..=16 {
+            for z in -16..=16 {
+                let value = graph.sample(id, [x, 0, z], Mode::Point);
+                assert!(
+                    lo <= value && value <= hi,
+                    "spline {value} at [{x}, 0, {z}] outside [{lo}, {hi}]"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spline_bounds_need_bounded_tails() {
+        // An unbounded coordinate (division by a gradient through zero)
+        // with a nonzero end derivative leaves the tail unbounded, while
+        // zero end derivatives keep the bounds finite.
+        let spline = |derivative: f64| {
+            serde_json::json!({
+                "type": "spline",
+                "spline": {
+                    "coordinate": {
+                        "type": "div",
+                        "left": 1.0,
+                        "right": gradient("x", -4, 4, -2.0, 2.0),
+                    },
+                    "points": [
+                        {"location": -1.0, "derivative": derivative, "value": -0.25},
+                        {"location": 1.0, "derivative": derivative, "value": 0.75},
+                    ],
+                },
+            })
+        };
+        let (graph, id) = build_one(spline(0.5));
+        assert_eq!(
+            graph.bounds[id as usize],
+            (f32::NEG_INFINITY, f32::INFINITY)
+        );
+        let (graph, id) = build_one(spline(0.0));
+        let (lo, hi) = graph.bounds[id as usize];
+        assert!(lo.is_finite() && hi.is_finite(), "bounds [{lo}, {hi}]");
+        assert!(lo <= -0.25 && hi >= 0.75);
+    }
+
+    #[test]
+    fn spline_segment_bounds_use_hermite_basis() {
+        // One segment, end values zero, slopes +-1 over a span of one:
+        // the value is t(1-t), peaking at 0.25, and the 4/27 basis bound
+        // puts the upper bound at 8/27.
+        let (graph, id) = build_one(serde_json::json!({
+            "type": "spline",
+            "spline": {
+                "coordinate": gradient("x", 0, 1, 0.0, 1.0),
+                "points": [
+                    {"location": 0.0, "derivative": 1.0, "value": 0.0},
+                    {"location": 1.0, "derivative": -1.0, "value": 0.0},
+                ],
+            },
+        }));
+        let (lo, hi) = graph.bounds[id as usize];
+        assert!((-0.001..=0.0).contains(&lo), "lo {lo}");
+        assert!((0.29..0.30).contains(&hi), "hi {hi}");
+    }
+
+    fn manual_graph(nodes: Vec<Node>, bounds: Vec<(f32, f32)>, non_nan: Vec<bool>) -> Graph {
+        let axes = vec![AXIS_Y; nodes.len()];
+        Graph {
+            nodes,
+            noises: Vec::new(),
+            blended: Vec::new(),
+            axes,
+            bounds,
+            non_nan,
+        }
+    }
+
+    #[test]
+    fn definite_branches_skip_the_input() {
+        // Node 0 panics if evaluated (division by a zero cell height);
+        // its stated bounds decide every choice below, so none of them
+        // may evaluate it, in any of the three evaluation paths.
+        let graph = manual_graph(
+            vec![
+                Node::FindTopSurface {
+                    density: 1,
+                    upper: 1,
+                    lower: -10,
+                    cell: 0,
+                },
+                Node::Constant(0.0),
+                Node::Constant(1.0),
+                Node::Constant(2.0),
+                Node::RangeChoice {
+                    input: 0,
+                    min: 0.0,
+                    max: 1.0,
+                    inside: 2,
+                    outside: 3,
+                },
+                Node::IntervalSelect {
+                    input: 0,
+                    thresholds: vec![0.1, 0.5].into(),
+                    functions: vec![3, 2, 1].into(),
+                },
+                Node::Clamp(0, -1.0, 0.1),
+            ],
+            vec![
+                (0.2, 0.3),
+                (0.0, 0.0),
+                (1.0, 1.0),
+                (2.0, 2.0),
+                (1.0, 2.0),
+                (0.0, 2.0),
+                (-1.0, 0.1),
+            ],
+            vec![true; 7],
+        );
+        let memo = Memo::new(&graph);
+        for (id, expected) in [(4, 1.0), (5, 1.0), (6, 0.1)] {
+            assert_eq!(graph.sample(id, [0, 0, 0], Mode::Point), expected);
+            assert_eq!(
+                graph.sample_with(id, [0, 0, 0], Mode::Volume, &memo),
+                expected
+            );
+            assert_eq!(
+                graph.sample_volume_8y(id, 0, 0, [0, 8, 16, 24, 32, 40, 48, 56], &memo),
+                [expected; 8]
+            );
+        }
+    }
+
+    #[test]
+    fn definite_branches_respect_a_possible_nan() {
+        // The same poison input, but now it may be NaN. The outside and
+        // first-bucket verdicts still hold for NaN and may skip it; the
+        // inside, later-bucket and clamp-constant verdicts may not.
+        let graph = manual_graph(
+            vec![
+                Node::FindTopSurface {
+                    density: 1,
+                    upper: 1,
+                    lower: -10,
+                    cell: 0,
+                },
+                Node::Constant(0.0),
+                Node::Constant(1.0),
+                Node::Constant(2.0),
+                Node::RangeChoice {
+                    input: 0,
+                    min: 10.0,
+                    max: 20.0,
+                    inside: 2,
+                    outside: 3,
+                },
+                Node::IntervalSelect {
+                    input: 0,
+                    thresholds: vec![0.5, 0.9].into(),
+                    functions: vec![3, 2, 1].into(),
+                },
+            ],
+            vec![
+                (0.2, 0.3),
+                (0.0, 0.0),
+                (1.0, 1.0),
+                (2.0, 2.0),
+                (1.0, 2.0),
+                (0.0, 2.0),
+            ],
+            vec![false, true, true, true, true, true],
+        );
+        assert_eq!(graph.sample(4, [0, 0, 0], Mode::Point), 2.0);
+        assert_eq!(graph.sample(5, [0, 0, 0], Mode::Point), 2.0);
+        assert_eq!(graph.range_choice_pick(0, 0.0, 1.0), None);
+        assert_eq!(graph.interval_pick(0, &[0.1, 0.5]), None);
+        assert!(graph.clamp_pick(0, -1.0, 0.1).is_none());
+
+        // A genuinely NaN input with finite stated bounds takes the
+        // outside branch, the first bucket, and passes through clamp.
+        let graph = manual_graph(
+            vec![
+                Node::Binary(Binary::Div, 1, 1),
+                Node::Constant(0.0),
+                Node::Constant(1.0),
+                Node::Constant(2.0),
+                Node::RangeChoice {
+                    input: 0,
+                    min: 0.0,
+                    max: 1.0,
+                    inside: 2,
+                    outside: 3,
+                },
+                Node::IntervalSelect {
+                    input: 0,
+                    thresholds: vec![0.1, 0.5].into(),
+                    functions: vec![3, 2, 1].into(),
+                },
+                Node::Clamp(0, -1.0, 0.1),
+            ],
+            vec![
+                (0.2, 0.3),
+                (0.0, 0.0),
+                (1.0, 1.0),
+                (2.0, 2.0),
+                (1.0, 2.0),
+                (0.0, 2.0),
+                (-1.0, 0.1),
+            ],
+            vec![false, true, true, true, true, true, false],
+        );
+        assert_eq!(graph.sample(4, [0, 0, 0], Mode::Point), 2.0);
+        assert_eq!(graph.sample(5, [0, 0, 0], Mode::Point), 2.0);
+        assert!(graph.sample(6, [0, 0, 0], Mode::Point).is_nan());
+    }
+
+    #[test]
+    fn clamp_identity_keeps_signed_zero() {
+        let graph = manual_graph(
+            vec![Node::Constant(-0.0), Node::Clamp(0, 0.0, 1.0)],
+            vec![(-0.0, -0.0), (0.0, 1.0)],
+            vec![true, true],
+        );
+        assert_eq!(
+            graph.sample(1, [0, 0, 0], Mode::Point).to_bits(),
+            (-0.0f32).to_bits()
+        );
+        // A constant verdict needs strict separation: an input that may
+        // be positive zero clamped to negative zero keeps its sign at
+        // exactly zero and takes the boundary above it, so neither
+        // verdict applies.
+        let graph = manual_graph(vec![Node::Constant(0.0)], vec![(0.0, 0.5)], vec![true]);
+        assert!(graph.clamp_pick(0, -1.0, -0.0).is_none());
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn fill_squeezed_cells_avx2_matches_scalar() {
@@ -3003,6 +3680,215 @@ mod debug {
             };
             let v = builder.graph().sample(id, [p[0], p[1], p[2]], mode);
             println!("{:x}", v.to_bits());
+        }
+    }
+
+    /// Prints bounds statistics for the three dimensions' graphs and a hash
+    /// of every node's sampled bits, for checking that a bounds change
+    /// leaves every value bit-identical.
+    #[test]
+    #[ignore]
+    fn bounds_probe() {
+        let blob = tests::blob();
+        let settings = [
+            ("overworld", "noise_settings", WorldRandom::xoroshiro(42)),
+            (
+                "nether",
+                "nether_noise_settings",
+                WorldRandom::xoroshiro(42),
+            ),
+            ("end", "end_noise_settings", WorldRandom::legacy(42)),
+        ];
+        for (name, key, random) in settings {
+            let mut builder = Builder::new(
+                blob["density_function"].as_object().unwrap(),
+                blob["noise"].as_object().unwrap(),
+                random,
+            );
+            let mut failed = 0;
+            if let Some(router) = blob[key]["noise_router"].as_object() {
+                for value in router.values() {
+                    if builder.build(value).is_err() {
+                        failed += 1;
+                    }
+                }
+            }
+            if let Some(aquifers) = blob[key]["aquifers"].as_object() {
+                for value in aquifers.values() {
+                    if builder.build(value).is_err() {
+                        failed += 1;
+                    }
+                }
+            }
+            let names: Vec<String> = blob["density_function"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            for named in &names {
+                if builder.named(named).is_err() {
+                    failed += 1;
+                }
+            }
+            let graph = builder.finish();
+            let mut kinds: HashMap<&str, (usize, usize)> = HashMap::new();
+            for (node, &(lo, hi)) in graph.nodes.iter().zip(&graph.bounds) {
+                let kind = match node {
+                    Node::Constant(_) => "constant",
+                    Node::Gradient(_) => "gradient",
+                    Node::Noise { .. } => "noise",
+                    Node::ShiftA(_) => "shift_a",
+                    Node::ShiftB(_) => "shift_b",
+                    Node::Blended(_) => "blended",
+                    Node::Distance(_) => "distance",
+                    Node::SliceY(..) => "slice_y",
+                    Node::OuterIslands(_) => "outer_islands",
+                    Node::Binary(op, ..) => match op {
+                        Binary::Add => "add",
+                        Binary::Sub => "sub",
+                        Binary::Mul => "mul",
+                        Binary::Div => "div",
+                        Binary::Min => "min",
+                        Binary::Max => "max",
+                    },
+                    Node::MulConst(..) => "mul_const",
+                    Node::Unary(..) => "unary",
+                    Node::Clamp(..) => "clamp",
+                    Node::Lerp { .. } => "lerp",
+                    Node::RangeChoice { .. } => "range_choice",
+                    Node::IntervalSelect { .. } => "interval_select",
+                    Node::Spline(_) => "spline",
+                    Node::Upscale { .. } => "upscale",
+                    Node::Cache(_) => "cache",
+                    Node::FindTopSurface { .. } => "find_top_surface",
+                };
+                let entry = kinds.entry(kind).or_default();
+                entry.0 += 1;
+                if lo.is_finite() && hi.is_finite() {
+                    entry.1 += 1;
+                }
+            }
+            let finite = graph
+                .bounds
+                .iter()
+                .filter(|(lo, hi)| lo.is_finite() && hi.is_finite())
+                .count();
+            let non_nan = graph.non_nan.iter().filter(|&&n| n).count();
+            let (mut rc_in, mut rc_out, mut is_pick, mut clamp_id, mut clamp_const) =
+                (0, 0, 0, 0, 0);
+            let (mut min_right, mut max_right, mut mul_zero, mut lerp_one) = (0, 0, 0, 0);
+            for node in &graph.nodes {
+                match node {
+                    Node::RangeChoice {
+                        input, min, max, ..
+                    } => match graph.range_choice_pick(*input, *min, *max) {
+                        Some(true) => rc_in += 1,
+                        Some(false) => rc_out += 1,
+                        None => {}
+                    },
+                    Node::IntervalSelect {
+                        input, thresholds, ..
+                    } => {
+                        if graph.interval_pick(*input, thresholds).is_some() {
+                            is_pick += 1;
+                        }
+                    }
+                    Node::Clamp(a, min, max) => match graph.clamp_pick(*a, *min, *max) {
+                        Some(ClampPick::Identity) => clamp_id += 1,
+                        Some(ClampPick::Constant(_)) => clamp_const += 1,
+                        None => {}
+                    },
+                    Node::Binary(Binary::Min, a, b) => {
+                        if graph.bounds[*b as usize].1 < graph.bounds[*a as usize].0
+                            && graph.non_nan[*b as usize]
+                        {
+                            min_right += 1;
+                        }
+                    }
+                    Node::Binary(Binary::Max, a, b) => {
+                        if graph.bounds[*b as usize].0 > graph.bounds[*a as usize].1
+                            && graph.non_nan[*b as usize]
+                        {
+                            max_right += 1;
+                        }
+                    }
+                    Node::Binary(Binary::Mul, a, _) => {
+                        let (lo, hi) = graph.bounds[*a as usize];
+                        if lo == 0.0 && hi == 0.0 && graph.non_nan[*a as usize] {
+                            mul_zero += 1;
+                        }
+                    }
+                    Node::Lerp { alpha, .. } => {
+                        let (lo, hi) = graph.bounds[*alpha as usize];
+                        if lo == 1.0 && hi == 1.0 && graph.non_nan[*alpha as usize] {
+                            lerp_one += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            println!(
+                "{name}: {} nodes, {finite} finite bounds, {non_nan} non-nan, {failed} build failures",
+                graph.nodes.len()
+            );
+            println!(
+                "  definite: range_choice in {rc_in} out {rc_out}, interval {is_pick}, \
+                 clamp identity {clamp_id} constant {clamp_const}, min-right {min_right}, \
+                 max-right {max_right}, mul-zero-left {mul_zero}, lerp-alpha-one {lerp_one}"
+            );
+            let mut kinds: Vec<_> = kinds.into_iter().collect();
+            kinds.sort_unstable();
+            for (kind, (count, finite)) in kinds {
+                println!("  {kind}: {count} ({finite} finite)");
+            }
+            for (id, node) in graph.nodes.iter().enumerate() {
+                if let Node::Spline(spline) = node {
+                    println!(
+                        "  spline {id}: bounds {:?}, coordinate {} bounds {:?}",
+                        graph.bounds[id],
+                        spline.coordinate,
+                        graph.bounds[spline.coordinate as usize]
+                    );
+                }
+            }
+            let start = std::time::Instant::now();
+            let mut violations = 0;
+            let mut hash = 0xcbf29ce484222325u64;
+            let mut mix = |bits: u32| {
+                for byte in bits.to_le_bytes() {
+                    hash ^= u64::from(byte);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+            };
+            for mode in [Mode::Point, Mode::Volume] {
+                let memo = Memo::new(&graph);
+                for x in [-1000, -33, -7, 0, 13, 100, 4099] {
+                    for z in [-999, -17, 0, 29, 12345] {
+                        for y in [-64, -33, -1, 0, 47, 63, 128, 255, 319] {
+                            for id in 0..graph.nodes.len() as NodeId {
+                                let value = graph.sample_with(id, [x, y, z], mode, &memo);
+                                let (lo, hi) = graph.bounds[id as usize];
+                                if !value.is_nan() && !(lo <= value && value <= hi) {
+                                    violations += 1;
+                                    if violations <= 5 {
+                                        println!(
+                                            "  bounds violation node {id} at [{x}, {y}, {z}]: \
+                                             {value} outside [{lo}, {hi}]"
+                                        );
+                                    }
+                                }
+                                mix(value.to_bits());
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                "{name}: sample hash {hash:016x}, {violations} bounds violations, in {:?}",
+                start.elapsed()
+            );
+            assert_eq!(violations, 0, "{name} bounds violations");
         }
     }
 }
