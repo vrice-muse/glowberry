@@ -118,7 +118,12 @@ impl Cycle {
         }
     }
 
-    fn collect_anchors(&mut self, players: &[Player], spectators_load_chunks: bool) {
+    fn collect_anchors(
+        &mut self,
+        players: &[Player],
+        spectators_load_chunks: bool,
+        simulation: u32,
+    ) {
         self.anchors.clear();
         let active = players.iter().filter(|player| !player.credits_pending);
         self.anchors.extend(active.clone().filter_map(|player| {
@@ -139,9 +144,15 @@ impl Cycle {
         self.centres.clear();
         self.centres.extend(centres);
         self.cap_chunks.clear();
+        // Local patch (mc-gonyo): spawn attempts only land in chunks
+        // with abs_diff < simulation (Anchor::ticks), so the cap area
+        // must shrink with simulation distance. At simulation 3 the
+        // full 17x17 cap area concentrated a full mob cap into 5x5
+        // chunks (~11x vanilla density; drowned were conspicuous).
+        let cap_radius = CAP_RADIUS.min(simulation.saturating_sub(1) as i32);
         for centre in &self.centres {
-            for x in centre.x - CAP_RADIUS..=centre.x + CAP_RADIUS {
-                for z in centre.z - CAP_RADIUS..=centre.z + CAP_RADIUS {
+            for x in centre.x - cap_radius..=centre.x + cap_radius {
+                for z in centre.z - cap_radius..=centre.z + cap_radius {
                     self.cap_chunks.insert(ChunkPos { x, z });
                 }
             }
@@ -408,6 +419,7 @@ impl Cycle {
                 .terrain
                 .game_rules()
                 .get_bool("minecraft:spectators_generate_chunks", true),
+            simulation,
         );
         if self.anchors.is_empty() {
             return;

@@ -135,12 +135,27 @@ impl DroppedItem {
         let old_pos = self.pos;
         let old_vel = self.vel;
 
-        match fluid_drag(terrain, self) {
-            Some(drag) => {
-                self.vel[0] *= drag;
-                self.vel[2] *= drag;
-                if self.vel[1] < f64::from(0.06f32) {
-                    self.vel[1] += f64::from(5.0e-4f32);
+        match fluid_effect(terrain, self) {
+            Some(effect) => {
+                // Local patch (mc-gonyo): vanilla pushes every entity
+                // with the fluid current (normalised flow * 0.014 in
+                // water) on both sides. Items had drag and buoyancy
+                // only, so the client predicted downstream drift while
+                // the server kept the item still and each tracker sync
+                // rolled it back.
+                for axis in 0..3 {
+                    self.vel[axis] += effect.flow[axis] * 0.014;
+                }
+                self.vel[0] *= effect.drag;
+                self.vel[2] *= effect.drag;
+                if effect.buoyant {
+                    if self.vel[1] < f64::from(0.06f32) {
+                        self.vel[1] += f64::from(5.0e-4f32);
+                    }
+                } else if !self.saved.no_gravity {
+                    // Too shallow to float, but the current still pushes:
+                    // the 0.1 depth gate is buoyancy's, not the push's.
+                    self.vel[1] -= 0.04;
                 }
             }
             None if !self.saved.no_gravity => self.vel[1] -= 0.04,
@@ -281,18 +296,97 @@ impl DroppedItem {
     }
 }
 
-/// The drag from water or lava the item floats in, if it is deep enough.
-fn fluid_drag(terrain: &dyn Terrain, item: &DroppedItem) -> Option<f64> {
+/// What the fluid at the item's feet does to it this tick.
+struct FluidEffect {
+    drag: f64,
+    /// Normalised current direction; zero when there is no slope.
+    flow: [f64; 3],
+    /// Deep enough to float rather than take gravity.
+    buoyant: bool,
+}
+
+/// The fluid effect for an item standing in water or lava, if its feet
+/// are under the surface. Lava's push is far weaker in vanilla; only
+/// water carries items here.
+fn fluid_effect(terrain: &dyn Terrain, item: &DroppedItem) -> Option<FluidEffect> {
     let [x, y, z] = item.pos;
     let pos = BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
     let (surface, water) = physics::fluid_at(terrain, pos)?;
-    if surface - y <= 0.1 {
+    // Local patch (mc-gonyo): fluid_at reports this block's own surface,
+    // so an item rising through deep water crossed the 0.1 threshold at
+    // every block boundary, took gravity, and sank back instead of
+    // floating up. Same fluid above means fully submerged.
+    let above = terrain
+        .block(BlockPos::new(pos.x, pos.y + 1, pos.z))
+        .data()
+        .fluid;
+    let submerged = if water {
+        above.is_water()
+    } else {
+        above.is_lava()
+    };
+    if !submerged && surface <= y {
         return None;
     }
-    Some(if water {
-        f64::from(0.99f32)
-    } else {
-        f64::from(0.95f32)
+    let fluid = terrain.block(pos).data().fluid;
+    let mut flow = [0.0; 3];
+    if water {
+        // Local patch (mc-gonyo): the slope is read from fluid heights
+        // on every side, source blocks included. The earlier gradient
+        // skipped sources and treated an empty neighbour as the item's
+        // own amount, so items stalled in a channel's source block and
+        // at lips over a drop while the client predicted the push.
+        // An empty neighbour only slopes when lower water sits beneath
+        // it; that water's surface, one block down, is the far height.
+        let own = f64::from(fluid.amount()) / 9.0;
+        let mut walled = false;
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let side = BlockPos::new(pos.x + dx, pos.y, pos.z + dz);
+            let side_state = terrain.block(side);
+            let side_fluid = side_state.data().fluid;
+            walled |= physics::is_full_block(side_state)
+                || physics::is_full_block(terrain.block(BlockPos::new(side.x, side.y + 1, side.z)));
+            let slope = if side_fluid.is_water() {
+                own - f64::from(side_fluid.amount()) / 9.0
+            } else if side_fluid.is_empty() && side_state.data().collision.boxes().is_empty() {
+                let below = terrain
+                    .block(BlockPos::new(side.x, side.y - 1, side.z))
+                    .data()
+                    .fluid;
+                if below.is_water() {
+                    own - (f64::from(below.amount()) / 9.0 - 8.0 / 9.0)
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            flow[0] += f64::from(dx) * slope;
+            flow[2] += f64::from(dz) * slope;
+        }
+        let length = flow[0].hypot(flow[2]);
+        if length > 0.0 {
+            flow[0] /= length;
+            flow[2] /= length;
+        }
+        if fluid.is_falling() && walled {
+            // Falling water against a wall drags mostly downwards; the
+            // horizontal push the client predicts is far weaker there.
+            flow[1] = -6.0;
+            let length = (flow[0] * flow[0] + flow[1] * flow[1] + flow[2] * flow[2]).sqrt();
+            for axis in 0..3 {
+                flow[axis] /= length;
+            }
+        }
+    }
+    Some(FluidEffect {
+        drag: if water {
+            f64::from(0.99f32)
+        } else {
+            f64::from(0.95f32)
+        },
+        flow,
+        buoyant: submerged || surface - y > 0.1,
     })
 }
 
@@ -363,6 +457,121 @@ mod tests {
         entity.on_ground = true;
         entity.tick(&ice, &mut rng);
         assert!((entity.vel[0] - 0.1 * f64::from(0.98f32 * 0.98)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn flowing_water_pushes_items_downstream() {
+        // A channel floor with water shallowing towards +x: the current
+        // should carry a floating item downstream, as vanilla's fluid
+        // pushing does on both sides. Without it the client (which
+        // simulates the push locally) and the server disagree and the
+        // item snaps back at every tracker sync.
+        let mut grid = Grid::floor(block::STONE, 63);
+        for (x, level) in [(-1, "0"), (0, "1"), (1, "2"), (2, "3")] {
+            let state = block::WATER.with_str("level", level).unwrap();
+            grid.0.insert((x, 64, 0), state);
+        }
+        let mut entity = item(64.2, [0.0; 3]);
+        let mut rng = Rng::seeded(1);
+        for _ in 0..20 {
+            entity.tick(&grid, &mut rng);
+        }
+        assert!(
+            entity.vel[0] > 0.05,
+            "expected downstream velocity, got {:?}",
+            entity.vel
+        );
+        assert!(entity.pos[0] > 0.8, "expected drift, got {:?}", entity.pos);
+    }
+
+    #[test]
+    fn source_water_pushes_items_downstream() {
+        // Vanilla's getFlow has no source exclusion: an item dropped in
+        // the source block at the head of a channel is carried out of it.
+        // The first local patch skipped sources, so items sat in the
+        // source while the client predicted the push.
+        let mut grid = Grid::floor(block::STONE, 63);
+        for (x, level) in [(0, "0"), (1, "1"), (2, "2"), (3, "3")] {
+            let state = block::WATER.with_str("level", level).unwrap();
+            grid.0.insert((x, 64, 0), state);
+        }
+        let mut entity = item(64.2, [0.0; 3]);
+        let mut rng = Rng::seeded(1);
+        for _ in 0..20 {
+            entity.tick(&grid, &mut rng);
+        }
+        assert!(
+            entity.vel[0] > 0.05,
+            "expected downstream velocity, got {:?}",
+            entity.vel
+        );
+        assert!(entity.pos[0] > 0.8, "expected drift, got {:?}", entity.pos);
+    }
+
+    #[test]
+    fn water_pushes_items_towards_a_drop() {
+        // At a lip where the neighbour cell is air over lower water,
+        // vanilla's getFlow still gradients towards the drop. Treating
+        // the empty neighbour as the item's own amount gave no push, so
+        // items stalled at waterfall lips and channel ends over a fall.
+        let mut grid = Grid::floor(block::STONE, 60);
+        grid.0.insert((0, 64, 0), block::WATER);
+        grid.0.insert((0, 63, 0), block::STONE);
+        grid.0.insert((1, 63, 0), block::WATER);
+        grid.0.insert((1, 62, 0), block::WATER);
+        let mut entity = item(64.2, [0.0; 3]);
+        let mut rng = Rng::seeded(1);
+        for _ in 0..10 {
+            entity.tick(&grid, &mut rng);
+        }
+        assert!(
+            entity.vel[0] > 0.02,
+            "expected push towards the drop, got {:?}",
+            entity.vel
+        );
+    }
+
+    #[test]
+    fn shallow_stream_end_still_pushes_items() {
+        // The last, shallowest block of a stream (level 7) is below the
+        // 0.1 buoyancy threshold for an item resting on the floor, but
+        // vanilla still applies fluid pushing there.
+        let mut grid = Grid::floor(block::STONE, 63);
+        for (x, level) in [(-1, "6"), (0, "7")] {
+            let state = block::WATER.with_str("level", level).unwrap();
+            grid.0.insert((x, 64, 0), state);
+        }
+        // Beyond +x the stream would continue onto a drop, so the flow
+        // gradient points downstream even at this depth.
+        grid.0.insert((1, 63, 0), block::WATER);
+        let mut entity = item(64.05, [0.0; 3]);
+        let mut rng = Rng::seeded(1);
+        for _ in 0..20 {
+            entity.tick(&grid, &mut rng);
+        }
+        assert!(
+            entity.vel[0] > 0.01,
+            "expected shallow push, got {:?}",
+            entity.vel
+        );
+    }
+
+    #[test]
+    fn floats_up_in_deep_water() {
+        let mut grid = Grid::floor(block::STONE, 60);
+        for y in 61..=64 {
+            grid.0.insert((0, y, 0), block::WATER);
+        }
+        let mut entity = item(61.2, [0.0; 3]);
+        let mut rng = Rng::seeded(1);
+        for _ in 0..200 {
+            entity.tick(&grid, &mut rng);
+        }
+        assert!(
+            entity.pos[1] > 63.0,
+            "expected float up, got {:?}",
+            entity.pos
+        );
     }
 
     #[test]

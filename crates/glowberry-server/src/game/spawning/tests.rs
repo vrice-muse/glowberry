@@ -37,7 +37,7 @@ fn add_flat_anchor(game: &mut Game, x: i32) {
 fn caps_count_the_union_of_player_chunk_squares() {
     let (mut game, _dir) = flat_game();
     join_probe(&mut game, [8.0, -60.0, 8.0]);
-    game.spawning.collect_anchors(&game.players, true);
+    game.spawning.collect_anchors(&game.players, true, 10);
     assert_eq!(game.spawning.cap_chunks.len(), 289);
     assert_eq!(
         game.spawning
@@ -48,16 +48,16 @@ fn caps_count_the_union_of_player_chunk_squares() {
         193
     );
     join_probe(&mut game, [88.0, -60.0, 8.0]);
-    game.spawning.collect_anchors(&game.players, true);
+    game.spawning.collect_anchors(&game.players, true, 10);
     assert_eq!(game.spawning.cap_chunks.len(), 374);
     game.players[1].position[0] += 240.0;
-    game.spawning.collect_anchors(&game.players, true);
+    game.spawning.collect_anchors(&game.players, true, 10);
     assert_eq!(game.spawning.cap_chunks.len(), 578);
     game.players[0].game_mode = GameMode::Spectator;
-    game.spawning.collect_anchors(&game.players, true);
+    game.spawning.collect_anchors(&game.players, true, 10);
     assert_eq!(game.spawning.cap_chunks.len(), 578);
     assert_eq!(game.spawning.anchors.len(), 1);
-    game.spawning.collect_anchors(&game.players, false);
+    game.spawning.collect_anchors(&game.players, false, 10);
     assert_eq!(game.spawning.cap_chunks.len(), 289);
     game.world.shutdown();
 }
@@ -66,11 +66,11 @@ fn caps_count_the_union_of_player_chunk_squares() {
 fn watching_credits_takes_the_player_out_of_natural_spawning() {
     let (mut game, _dir) = flat_game();
     join_probe(&mut game, [8.0, -60.0, 8.0]);
-    game.spawning.collect_anchors(&game.players, true);
+    game.spawning.collect_anchors(&game.players, true, 10);
     assert_eq!(game.spawning.anchors.len(), 1);
     assert_eq!(game.spawning.cap_chunks.len(), 289);
     game.players[0].credits_pending = true;
-    game.spawning.collect_anchors(&game.players, true);
+    game.spawning.collect_anchors(&game.players, true, 10);
     assert!(game.spawning.anchors.is_empty());
     assert!(game.spawning.cap_chunks.is_empty());
     game.world.shutdown();
@@ -124,7 +124,7 @@ fn seeded_zombie_attempt_matches_the_vanilla_column_probe() {
         }
     }
     join_probe(&mut game, [8.0, -60.0, 8.0]);
-    game.spawning.collect_anchors(&game.players, true);
+    game.spawning.collect_anchors(&game.players, true, 10);
     game.spawning.random.reseed(385);
     game.spawning.try_chunk(
         &mut SpawnWorld {
@@ -1825,7 +1825,7 @@ fn aborted_ambient_packs_match_vanilla() {
     let trace = std::fs::read_to_string(path).unwrap();
     let (mut game, _dir) = flat_game();
     join_probe(&mut game, [8., -60., 8.]);
-    game.spawning.collect_anchors(&game.players, true);
+    game.spawning.collect_anchors(&game.players, true, 10);
     for x in 1..=7 {
         for z in -3..=3 {
             load(&mut game, ChunkPos { x, z });
@@ -1895,7 +1895,7 @@ fn live_passes_match_vanilla() {
     let (mut game, _dir) = flat_game();
     game.world.set_difficulty(Difficulty::Normal);
     join_probe(&mut game, [8., -60., 8.]);
-    game.spawning.collect_anchors(&game.players, true);
+    game.spawning.collect_anchors(&game.players, true, 10);
     let biomes = glowberry_data::SyncedRegistry::get("minecraft:worldgen/biome").unwrap();
     for x in 1..=7 {
         for z in -3..=3 {
@@ -2227,7 +2227,7 @@ fn cap_layouts_match_vanilla() {
         let f = row.split_whitespace().collect::<Vec<_>>();
         let n = |i: usize| f[i].parse::<usize>().unwrap();
         game.players[1].position[0] = 8. + n(1) as f64;
-        game.spawning.collect_anchors(&game.players, true);
+        game.spawning.collect_anchors(&game.players, true, 10);
         let category = Category::ALL[n(4)];
         let target = ChunkPos {
             x: n(6) as i32,
@@ -2488,7 +2488,7 @@ fn ambient_pass_places_bats_below_the_surface_on_peaceful() {
         }
     }
     game.world.settle_test_light();
-    game.spawning.collect_anchors(&game.players, true);
+    game.spawning.collect_anchors(&game.players, true, 10);
     let (cycle, mut world) = replay_world(&mut game);
     let mut placed = 0;
     for _ in 0..256 {
