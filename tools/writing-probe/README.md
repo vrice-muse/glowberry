@@ -19,6 +19,8 @@ In a valid list the remaining components follow the first component's
 existing siblings. An interpreted component with a malformed style,
 click event or hover event becomes empty text. Trailing characters after
 a selector or block position invalidate the whole sign face in `messages`.
+Content of the wrong type, such as `{translate:42}`, makes way for other
+content in the same component that can be read, and is invalid on its own.
 An invalid `filtered_messages` list is dropped on its own. Vanilla logs
 warnings for these malformed inputs.
 
@@ -33,7 +35,7 @@ Run from the repository root with Java 25 and the server files from
 ```sh
 work="$(mktemp -d)"
 tools/run-java.sh tools/writing-probe/WritingProbe.java "$work"
-GLOWBERRY_WRITING_PROBE="$work/vanilla.tsv" cargo test -p glowberry-server writing_matches_vanilla
+GLOWBERRY_WRITING_PROBE="$work/vanilla.tsv" cargo test -p glowberry-server --lib writing_matches_vanilla
 ```
 
 The Rust test sends the recorded edits through the packet handlers and
@@ -55,8 +57,9 @@ block entity or held item, the resolver checks its live data against the
 remaining allowance. It charges the larger of the live and saved sizes
 once per source, even if the path is missing. Later lookups in the same
 book or sign reuse that snapshot. Reading a player's position does not
-copy their held item. Resolution stops at 64 component levels or 128
-levels of nested NBT.
+copy their held item. Other reads of a player or an entity take a copy of
+everything it saves. Text stays unread past 64 component levels, and clients
+show nothing for it. Resolution stops at 128 levels of nested NBT.
 
 If a limit is exceeded, Glowberry replaces the current line or page variant
 and all remaining entries with empty text. Completed entries are kept.

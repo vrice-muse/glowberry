@@ -13,10 +13,10 @@ use glowberry_features::{
     value::Bounds,
 };
 use glowberry_nbt::Compound;
-use glowberry_protocol::packets::block::{BlockPos, DIRECTIONS_3D};
+use glowberry_protocol::packets::block::BlockPos;
 
 use crate::{
-    block::{BlockWorld, DirectionExt, flags, level::RIPPLE_BUDGET},
+    block::{BlockWorld, canvas, flags, level::RIPPLE_BUDGET},
     block_entity::BlockEntityData,
     world::chunk::ChunkPos,
 };
@@ -34,6 +34,8 @@ pub(super) struct Plot<'a, 'w> {
     ticks: Vec<Tick>,
     tree: Option<TreeFootprint>,
     missing: Cell<bool>,
+    // Scratch plots without a live level share one stream for the whole plot.
+    scratch_random: glowberry_terrain::random::Legacy,
 }
 
 impl<'a, 'w> Plot<'a, 'w> {
@@ -46,6 +48,7 @@ impl<'a, 'w> Plot<'a, 'w> {
             ticks: Vec::new(),
             tree: None,
             missing: Cell::new(false),
+            scratch_random: glowberry_terrain::random::Legacy::new(43),
         }
     }
 
@@ -130,30 +133,23 @@ impl<'a, 'w> Plot<'a, 'w> {
             }
         }
         if let Some(shape) = self.tree {
-            shape.visit_edges(|[x, y, z], [nx, ny, nz], face| {
-                let a = BlockPos::new(x, y, z);
-                let b = BlockPos::new(nx, ny, nz);
-                let dir = DIRECTIONS_3D[face as usize];
-                self.level.notify_shape(
-                    a,
-                    dir,
-                    self.level.block(b),
-                    flags::SEND,
-                    RIPPLE_BUDGET - 1,
-                );
-                self.level.notify_shape(
-                    b,
-                    dir.opposite(),
-                    self.level.block(a),
-                    flags::SEND,
-                    RIPPLE_BUDGET - 1,
-                );
-            });
+            canvas::settle_tree(self.level, &shape);
         }
     }
 }
 
 impl FeatureWorld for Plot<'_, '_> {
+    fn with_level_random<T>(
+        &mut self,
+        draw: impl FnOnce(&mut dyn glowberry_terrain::random::Rng) -> T,
+    ) -> T {
+        draw(
+            self.level
+                .block_random()
+                .unwrap_or(&mut self.scratch_random),
+        )
+    }
+
     fn block(&self, x: i32, y: i32, z: i32) -> BlockState {
         let pos = BlockPos::new(x, y, z);
         self.blocks
@@ -203,23 +199,13 @@ impl FeatureWorld for Plot<'_, '_> {
     }
 
     fn height(&self, map: Heightmap, x: i32, z: i32) -> i32 {
-        let slot = match map {
-            Heightmap::WorldSurface | Heightmap::WorldSurfaceWg => 0,
-            Heightmap::OceanFloor | Heightmap::OceanFloorWg => 1,
-            Heightmap::MotionBlocking => 2,
-            Heightmap::MotionBlockingNoLeaves => 3,
-        };
         let Some(world) = self.level.world() else {
             return self.level.min_y();
         };
-        let Some(chunk) = world.loaded(ChunkPos {
-            x: x >> 4,
-            z: z >> 4,
-        }) else {
+        canvas::height(world, map, x, z).unwrap_or_else(|| {
             self.missing.set(true);
-            return self.level.min_y();
-        };
-        chunk.height(slot, (x & 15) as usize, (z & 15) as usize)
+            self.level.min_y()
+        })
     }
 
     fn biome(&self, x: i32, y: i32, z: i32) -> u16 {

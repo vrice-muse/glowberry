@@ -1,7 +1,8 @@
 //! Container locks use the item predicate saved on the block entity. A
-//! component patch can add, replace or remove a default. Unknown tests fail closed.
+//! component patch can add, replace or remove a default. Fields vanilla
+//! doesn't know are ignored, as it ignores them.
 
-use std::{borrow::Cow, cell::OnceCell};
+use std::borrow::Cow;
 
 use glowberry_data::{ItemId, StaticRegistry, SyncedRegistry, TagKey};
 use glowberry_nbt::{Compound, Tag};
@@ -19,7 +20,6 @@ pub(in crate::game) fn matches(lock: &Tag, stack: &ItemStack) -> bool {
     if stack.is_empty() {
         return false;
     }
-    let saved = OnceCell::new();
     key.iter().all(|(field, value)| match field {
         "items" => selection(value, |id| {
             if let Some(name) = id.strip_prefix('#') {
@@ -34,33 +34,42 @@ pub(in crate::game) fn matches(lock: &Tag, stack: &ItemStack) -> bool {
             let Some(conditions) = value.as_compound() else {
                 return false;
             };
-            let patch = saved
-                .get_or_init(|| stack.to_nbt(|_| {}).unwrap())
-                .compound("components");
             conditions.iter().all(|(name, expected)| {
                 let id = qualified(name);
-                let default;
-                let actual = if let Some(value) = patch.and_then(|values| values.get(&id)) {
-                    value
-                } else {
-                    if patch.is_some_and(|values| values.contains(&format!("!{id}"))) {
-                        return false;
+                component(stack, &id, |actual| {
+                    if field == "components" {
+                        actual == expected
+                    } else {
+                        predicate(&id, expected, stack, actual)
                     }
-                    let Some(value) = stack.item().default_component(&id) else {
-                        return false;
-                    };
-                    default = commands::json_to_nbt(&value);
-                    &default
-                };
-                if field == "components" {
-                    actual == expected
-                } else {
-                    predicate(&id, expected, stack, actual)
-                }
+                })
             })
         }
-        _ => false,
+        _ => true,
     })
+}
+
+/// Shows `test` the stack's own value of a component, or else its item's.
+/// A stack without one passes nothing.
+pub(in crate::game) fn component(
+    stack: &ItemStack,
+    id: &str,
+    test: impl FnOnce(&Tag) -> bool,
+) -> bool {
+    if stack.patch().is_some() {
+        let saved = stack.to_nbt(|_| {}).unwrap_or_default();
+        let patch = saved.compound("components");
+        if let Some(value) = patch.and_then(|values| values.get(id)) {
+            return test(value);
+        }
+        if patch.is_some_and(|values| values.contains(&format!("!{id}"))) {
+            return false;
+        }
+    }
+    stack
+        .item()
+        .default_component(id)
+        .is_some_and(|value| test(&commands::json_to_nbt(&value)))
 }
 
 pub(in crate::game) fn qualified(name: &str) -> Cow<'_, str> {
@@ -103,7 +112,7 @@ pub(in crate::game) fn range(value: &Tag, actual: impl Into<f64>) -> bool {
         bounds.iter().all(|(bound, n)| match bound {
             "min" => n.as_double().is_some_and(|n| actual >= n),
             "max" => n.as_double().is_some_and(|n| actual <= n),
-            _ => false,
+            _ => true,
         })
     })
 }
@@ -113,7 +122,27 @@ fn fields(test: &Tag, check: impl Fn(&str, &Tag) -> bool) -> bool {
         .is_some_and(|c| c.iter().all(|(key, value)| check(key, value)))
 }
 
-fn predicate(id: &str, test: &Tag, stack: &ItemStack, actual: &Tag) -> bool {
+/// The components with tests of their own. For any other a test only asks
+/// whether there is one.
+pub(in crate::game) const TESTS: [&str; 15] = [
+    "attribute_modifiers",
+    "bundle_contents",
+    "container",
+    "custom_data",
+    "damage",
+    "enchantments",
+    "firework_explosion",
+    "fireworks",
+    "jukebox_playable",
+    "potion_contents",
+    "stored_enchantments",
+    "trim",
+    "villager/variant",
+    "writable_book_content",
+    "written_book_content",
+];
+
+pub(in crate::game) fn predicate(id: &str, test: &Tag, stack: &ItemStack, actual: &Tag) -> bool {
     let data = actual.as_compound();
     let get = |name: &str| data.and_then(|c| c.get(name));
     match id {
@@ -124,19 +153,19 @@ fn predicate(id: &str, test: &Tag, stack: &ItemStack, actual: &Tag) -> bool {
             _ => subset(test, actual),
         },
         "minecraft:damage" => {
-            let Some(max) = stack.integer_component(
-                "minecraft:max_damage",
-                stack.item().max_damage().map(i32::from),
-            ) else {
-                return false;
-            };
+            let max = stack
+                .integer_component(
+                    "minecraft:max_damage",
+                    stack.item().max_damage().map(i32::from),
+                )
+                .unwrap_or(0);
             let Some(damage) = actual.as_int() else {
                 return false;
             };
             fields(test, |field, value| match field {
                 "damage" => range(value, damage),
                 "durability" => range(value, max.saturating_sub(damage)),
-                _ => false,
+                _ => true,
             })
         }
         "minecraft:enchantments" | "minecraft:stored_enchantments" => {
@@ -150,8 +179,8 @@ fn predicate(id: &str, test: &Tag, stack: &ItemStack, actual: &Tag) -> bool {
                 return false;
             };
             fields(test, |field, value| {
-                field == "items"
-                    && collection(value, slots, |matcher, slot| {
+                field != "items"
+                    || collection(value, slots, |matcher, slot| {
                         let Some(slot) = slot.as_compound() else {
                             return false;
                         };
@@ -164,21 +193,21 @@ fn predicate(id: &str, test: &Tag, stack: &ItemStack, actual: &Tag) -> bool {
             let registry = match key {
                 "material" => "minecraft:trim_material",
                 "pattern" => "minecraft:trim_pattern",
-                _ => return false,
+                _ => return true,
             };
             get(key)
                 .and_then(Tag::as_str)
                 .is_some_and(|id| member(registry, value, id))
         }),
         "minecraft:potion_contents" => fields(test, |key, value| {
-            key == "potions"
-                && get("potion")
+            key != "potions"
+                || get("potion")
                     .and_then(Tag::as_str)
                     .is_some_and(|id| member("minecraft:potion", value, id))
         }),
         "minecraft:jukebox_playable" => fields(test, |key, value| {
-            key == "song"
-                && actual
+            key != "song"
+                || actual
                     .as_str()
                     .is_some_and(|id| member("minecraft:jukebox_song", value, id))
         }),
@@ -197,7 +226,7 @@ fn predicate(id: &str, test: &Tag, stack: &ItemStack, actual: &Tag) -> bool {
                 "resolved" => {
                     value.as_bool() == Some(get(key).and_then(Tag::as_bool).unwrap_or(false))
                 }
-                _ => false,
+                _ => true,
             })
         }
         "minecraft:fireworks" => fields(test, |key, value| match key {
@@ -207,16 +236,16 @@ fn predicate(id: &str, test: &Tag, stack: &ItemStack, actual: &Tag) -> bool {
                 get(key).and_then(Tag::as_list).unwrap_or_default(),
                 explosion,
             ),
-            _ => false,
+            _ => true,
         }),
         "minecraft:firework_explosion" => explosion(test, actual),
         "minecraft:attribute_modifiers" => fields(test, |key, value| {
-            key == "modifiers"
-                && actual
+            key != "modifiers"
+                || actual
                     .as_list()
                     .is_some_and(|list| collection(value, list, modifier))
         }),
-        _ => false,
+        _ => true,
     }
 }
 
@@ -251,7 +280,7 @@ fn collection(test: &Tag, list: &[Tag], check: impl Fn(&Tag, &Tag) -> bool) -> b
                 )
             })
         }),
-        _ => false,
+        _ => true,
     })
 }
 
@@ -266,7 +295,7 @@ fn modifier(test: &Tag, actual: &Tag) -> bool {
         "amount" => data.double(key).is_some_and(|amount| range(value, amount)),
         "slot" => Some(data.str(key).unwrap_or("any")) == value.as_str(),
         "id" | "operation" => data.get(key) == Some(value),
-        _ => false,
+        _ => true,
     })
 }
 
@@ -277,7 +306,7 @@ fn explosion(test: &Tag, actual: &Tag) -> bool {
     fields(test, |key, value| match key {
         "shape" => data.get(key) == Some(value),
         "has_trail" | "has_twinkle" => Some(data.bool(key).unwrap_or(false)) == value.as_bool(),
-        _ => false,
+        _ => true,
     })
 }
 
@@ -286,7 +315,7 @@ fn enchantment(condition: &Tag, levels: &Compound) -> bool {
         fields(condition, |field, value| match field {
             "enchantments" => member("minecraft:enchantment", value, name),
             "levels" => level.as_int().is_some_and(|level| range(value, level)),
-            _ => false,
+            _ => true,
         })
     })
 }
@@ -300,9 +329,10 @@ pub(in crate::game) fn subset(expected: &Tag, actual: &Tag) -> bool {
             if fields.is_empty() {
                 return values.is_empty();
             }
-            fields
-                .iter()
-                .all(|field| values.iter().any(|value| subset(field, value)))
+            fields.len() <= values.len()
+                && fields
+                    .iter()
+                    .all(|field| values.iter().any(|value| subset(field, value)))
         }
         _ => expected == actual,
     }

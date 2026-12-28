@@ -2,11 +2,10 @@
 //! and handles packets between ticks, as vanilla's main thread does.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::IpAddr,
     sync::{
         Arc,
-        atomic::Ordering,
         mpsc::{Receiver, TryRecvError},
     },
     time::{Duration, SystemTime},
@@ -41,8 +40,9 @@ use crate::{
     entity::{Entities, mob::vanilla::mounts::Menu as MountMenu},
     experience::Experience,
     host::Instant,
-    inventory::Inventory,
+    inventory::{self, Inventory},
     net::{InboundPermit, Outbound},
+    notices::{self, Notices},
     player_data,
     recipe_book::RecipeBook,
     rng::Rng,
@@ -50,31 +50,55 @@ use crate::{
     world::{
         Dimension, FastSet, View, World,
         chunk::{ChunkPacket, ChunkPos},
+        vibrations::Cause,
     },
 };
 
+/// The blocks of the game's current dimension, for one change to them and all
+/// that comes of it. Blocks near it may ask about the entities around them.
+macro_rules! blocks {
+    ($game:expr) => {
+        crate::block::BlockWorld::new(&mut $game.world, &$game.rules, &mut $game.changes)
+            .with_entities(crate::game::Present {
+                entities: &$game.entities,
+                players: &$game.players,
+            })
+    };
+}
+
 mod advancements;
+pub(crate) mod adventure;
+mod attributes;
 mod beacons;
+pub(crate) use beacons::beacon_grants;
 mod boats;
 mod bows;
 mod brush;
 mod bubbles;
 mod buckets;
 mod carts;
+mod catalysts;
 mod cauldrons;
 mod chat;
 mod combat;
+pub(crate) use combat::can_block;
+mod command_blocks;
 #[path = "commands/mod.rs"]
 mod commands;
 mod filter;
 pub(crate) mod scoreboard;
-pub(crate) use commands::json_to_nbt;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use commands::management;
+pub(crate) use commands::{json_to_nbt, normalise_id, tidy_text};
 mod cooldowns;
 mod crystals;
+mod cushions;
 mod death_protection;
 mod dimensions;
-mod effects;
-#[cfg(feature = "embedded")]
+mod dragon_fight;
+mod edits;
+pub(crate) mod effects;
+#[cfg(any(test, feature = "embedded"))]
 pub mod embedded;
 mod enchantment_effects;
 mod entity_chunks;
@@ -87,7 +111,9 @@ mod farm_tests;
 mod fire_tests;
 mod fireballs;
 mod fishing;
+mod fixtures;
 mod food;
+mod footsteps;
 mod frames;
 mod furnaces;
 mod maps;
@@ -97,35 +123,61 @@ mod paintings;
 mod guest;
 mod hoppers;
 mod items;
-mod leads;
+pub(super) mod leads;
 mod lightning;
 pub(crate) mod mobs;
+pub(crate) use mobs::Guide;
 mod movement;
+mod ominous;
 mod orbs;
+mod pace;
+#[cfg(not(target_arch = "wasm32"))]
+mod pause;
 mod pearls;
+mod peer_motion;
 #[cfg(feature = "plugins")]
 mod plugins;
 mod portals;
 mod potions;
 mod projectiles;
+pub(crate) use projectiles::HitSource;
+mod props;
+mod push;
+mod raids;
 mod random_ticks;
-mod ray;
+pub(crate) mod ray;
 mod recipes;
 mod redstone;
+mod reload;
 pub(crate) use redstone::Present;
 mod respawn;
 mod riding;
+mod shriekers;
 mod sleep;
 mod spawners;
+pub(crate) use spawners::{placed_spawner, spawner_defaults};
 mod spawning;
+mod spectator;
+mod springs;
+mod stands;
 mod statistics;
 mod stats;
 mod storage;
-mod survival;
+mod structure_blocks;
+pub(crate) mod survival;
+pub(crate) mod tables;
+mod tag_queries;
+mod teleport;
 mod tnt;
+mod trials;
+mod utility;
+mod vaults;
 mod vehicle_storage;
 mod villagers;
 mod writing;
+
+pub(crate) use spawning::{ANIMAL_MIN_LIGHT, animal_light_allows};
+pub(crate) use writing::can_treat_sign;
 
 const WORLD_BORDER: f64 = crate::world::border::LIMIT as f64;
 
@@ -141,6 +193,9 @@ pub enum Event {
     Leave {
         conn: ConnId,
     },
+    /// Something waits in another queue, in case the game thread sleeps.
+    #[cfg(not(target_arch = "wasm32"))]
+    Wake,
 }
 
 pub struct Joining {
@@ -155,7 +210,6 @@ pub struct Joining {
     pub out: Outbound,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 const TICK: Duration = Duration::from_millis(50);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_EVENTS_BEFORE_TICK: usize = 4096;
@@ -177,13 +231,33 @@ const CHUNK_BATCH_BYTE_BUDGET: usize = 256 * 1024; // uncompressed body bytes; ~
 /// Rejoin/revisit bursts then skip serialization; compression still runs
 /// per connection in framing. Cleared wholesale past this byte cap.
 const CHUNK_PACKET_CACHE_CAP: usize = 8 * 1024 * 1024;
-/// Vanilla saves the world every five minutes.
-const AUTOSAVE_TICKS: u64 = 6000;
+/// Vanilla saves the world every five minutes, counted in ticks.
+const AUTOSAVE_SECONDS: f64 = 300.0;
+const STATUS_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Why a player is disconnected, by its translation key.
+fn kick(key: &'static str) -> Text {
+    Text::translate(key, [])
+}
+
+/// What the network tasks send the game thread.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct Inbox {
+    pub events: Receiver<Event>,
+    /// `None` when every remote service is off.
+    pub remote: Option<crate::remote::Requests>,
+    /// Lets the console wake the game thread. Weak, since stdin may stay
+    /// open forever and must not keep the event channel alive with it.
+    pub bell: std::sync::Weak<std::sync::mpsc::Sender<Event>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::watchdog::Watched;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run(
     shared: Arc<Shared>,
-    events: Receiver<Event>,
+    inbox: Inbox,
     world: World,
     after_break: Vec<Box<dyn glowberry_mod_api::BreakHandler>>,
     launch_plan: crate::guest_launcher::LaunchPlan,
@@ -208,9 +282,9 @@ pub fn run(
     }
     #[cfg(feature = "plugins")]
     game.load_plugins();
-    // Stdin may stay open forever. Its sender must not keep the network
-    // event channel alive during shutdown.
+    commands::functions::load(&mut game);
     let (lines, console) = std::sync::mpsc::sync_channel(32);
+    let bell = inbox.bell.clone();
     std::thread::Builder::new()
         .name("console".into())
         .spawn(move || {
@@ -218,24 +292,41 @@ pub fn run(
                 if lines.send(line).is_err() {
                     break;
                 }
+                if let Some(events) = bell.upgrade() {
+                    let _ = events.send(Event::Wake);
+                }
             }
         })
         .expect("starting console");
     let _ = started.send(());
     drop(started);
-    if let Err(cause) = catch_unwind(AssertUnwindSafe(|| run_loop(&mut game, &events, console))) {
+    let ended = catch_unwind(AssertUnwindSafe(|| run_loop(&mut game, inbox, console)));
+    // The last save takes as long as it takes.
+    game.watch(Watched::rest);
+    if let Err(cause) = ended {
         let _ = failure.send(true);
         // A tick can unwind halfway through moving a player or changing
         // blocks. Only finish snapshots taken before the interruption.
         game.finish_pending_saves();
         resume_unwind(cause);
     }
-    game.shutdown();
+    if *failure.borrow() {
+        // An IO thread died. Finish the snapshots on the surviving threads
+        // without starting a new save that would need the missing dimension.
+        game.finish_pending_saves();
+    } else {
+        game.shutdown();
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run_loop(game: &mut Game, events: &Receiver<Event>, console: Receiver<String>) {
+fn run_loop(game: &mut Game, inbox: Inbox, console: Receiver<String>) {
+    let Inbox {
+        events, mut remote, ..
+    } = inbox;
     use std::time::Instant;
+    // Only now that everything has loaded.
+    game.watched = game.shared.config.max_tick_time.map(Watched::new);
     let mut next_tick = Instant::now();
     // Time spent on packets and other events since the last tick, which
     // counts towards the next one as it would in vanilla.
@@ -243,13 +334,20 @@ fn run_loop(game: &mut Game, events: &Receiver<Event>, console: Receiver<String>
     loop {
         let now = Instant::now();
         if now >= next_tick {
-            if !game.handle_queued(events) {
+            game.watch(Watched::begin);
+            if !game.handle_queued(&events) {
                 return;
             }
             commands::profiles::poll(game);
             for line in console.try_iter().take(32) {
                 #[cfg(test)]
                 match line.as_str() {
+                    "test-io" => {
+                        game.enter(Dimension::Nether);
+                        game.world.crash_io();
+                        game.enter(Dimension::Overworld);
+                        continue;
+                    }
                     "test-panic" => panic!("injected game panic"),
                     "test-brewing" => {
                         crate::content::damage_test_image();
@@ -259,32 +357,77 @@ fn run_loop(game: &mut Game, events: &Receiver<Event>, console: Receiver<String>
                 }
                 commands::console(game, &line);
             }
+            if let Some(requests) = &mut remote {
+                commands::remote::poll(game, requests);
+            }
             let began_tick = Instant::now();
+            game.consider_pause();
             game.tick();
-            game.record_tick(now.elapsed() + std::mem::take(&mut handling));
-            next_tick += TICK;
+            game.record_tick(now.elapsed(), std::mem::take(&mut handling));
+            let interval = game.pace.interval();
+            next_tick += interval;
             // After a stall, carry on from now rather than racing to catch up.
             if next_tick < began_tick {
-                next_tick = began_tick + TICK;
+                next_tick = began_tick + interval;
+            }
+            if let Some(time) = game.rest() {
+                game.watch(Watched::rest);
+                if !handle_next(game, &events, time, &mut handling) {
+                    return;
+                }
+                next_tick = Instant::now();
+                continue;
+            }
+            game.watch(Watched::end);
+            while game.waits_for_clients(began_tick.elapsed()) {
+                if !handle_next(game, &events, Duration::from_millis(1), &mut handling) {
+                    return;
+                }
             }
             continue;
         }
-        match events.recv_timeout(next_tick - now) {
-            Ok(event) => {
-                let began = Instant::now();
-                game.handle(event);
-                handling += began.elapsed();
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            // The network side has stopped: save and stop too.
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return;
-            }
+        if !handle_next(game, &events, next_tick - now, &mut handling) {
+            return;
+        }
+    }
+}
+
+/// Handles an event if one arrives within `wait`. Only the work counts
+/// towards `handling`. False once the network side has stopped, when the
+/// game saves and stops too.
+#[cfg(not(target_arch = "wasm32"))]
+fn handle_next(
+    game: &mut Game,
+    events: &Receiver<Event>,
+    wait: Duration,
+    handling: &mut Duration,
+) -> bool {
+    use std::sync::mpsc::RecvTimeoutError;
+    let event = if wait == Duration::MAX {
+        events.recv().map_err(RecvTimeoutError::from)
+    } else {
+        events.recv_timeout(wait)
+    };
+    match event {
+        Ok(event) => {
+            let began = std::time::Instant::now();
+            game.watch(Watched::begin);
+            game.receive(event);
+            game.watch(Watched::end);
+            *handling += began.elapsed();
+            true
+        }
+        Err(RecvTimeoutError::Timeout) => true,
+        Err(RecvTimeoutError::Disconnected) => {
+            game.finish_input();
+            false
         }
     }
 }
 
 pub(crate) struct Game {
+    pending_input: VecDeque<Event>,
+    pending_chat: VecDeque<Event>,
     profiles: commands::profiles::Profiles,
     shared: Arc<Shared>,
     /// The dimension the game thread is working in: see `dimensions.rs`.
@@ -292,6 +435,8 @@ pub(crate) struct Game {
     world: World,
     players: Vec<Player>,
     views_changed: bool,
+    /// A long teleport left the old view behind before the next simulation tick.
+    retire_view: bool,
     after_break: Vec<Box<dyn glowberry_mod_api::BreakHandler>>,
     /// The other open dimensions.
     parked: Vec<dimensions::Parked>,
@@ -302,6 +447,15 @@ pub(crate) struct Game {
     travels: Vec<portals::Travel>,
     crossings: Vec<portals::Crossing>,
     trade_draws: crate::entity::mob::villager::Draws,
+    /// Commands waiting for a worker or a chunk.
+    later: Vec<commands::later::Later>,
+    game_tests: Option<Box<commands::structures::instances::Batch>>,
+    test_generation: u64,
+    functions: commands::functions::Functions,
+    /// Requests to the data packs, while there are any.
+    reloads: Option<Box<commands::datapacks::Reloads>>,
+    /// The advancements checked every tick, looked up again after a reload.
+    tick_listeners: Option<&'static [glowberry_data::advancements::Listener]>,
     /// Connections waiting for their player file from the IO thread.
     joining: Vec<Joining>,
     next_entity_id: i32,
@@ -315,10 +469,20 @@ pub(crate) struct Game {
     chunk_cache_misses: u64,
     /// The last minute of tick times, for the status line.
     tick_times: stats::TickTimes,
+    tick_chart: Option<Box<stats::Chart>>,
+    diagnostics: commands::diagnostics::Profiles,
+    pace: pace::Pace,
+    #[cfg(not(target_arch = "wasm32"))]
+    pause: pause::Pause,
+    /// Told when the game thread is at work, if `max-tick-time` is on.
+    #[cfg(not(target_arch = "wasm32"))]
+    watched: Option<Watched>,
+    status_at: Instant,
+    /// When management clients were last sent the server's state.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) heartbeat_at: Instant,
     started: Instant,
     spawn: [f64; 3],
-    overworld_clock_id: i32,
-    end_clock_id: i32,
     player_entity_type: i32,
     #[cfg(not(target_arch = "wasm32"))]
     filter: Option<Box<filter::Worker>>,
@@ -326,6 +490,19 @@ pub(crate) struct Game {
     chat_type: i32,
     signed: Option<(i64, play::Signed)>,
     commands: commands::Commands,
+    /// Set while a command from RCON runs.
+    capture: std::cell::RefCell<Option<commands::remote::Capture>>,
+    /// Set while a command block or cart's command runs.
+    voice: Option<std::rc::Rc<commands::voice::Voice>>,
+    /// Command blocks and carts held up by a command or a chunk.
+    posts: Vec<command_blocks::Waiting>,
+    /// Swings under way that `/swing` started.
+    swings: HashMap<i32, commands::swing::Swing>,
+    /// Numbers the runs of command blocks.
+    command_runs: u32,
+    notices: Notices,
+    /// Management clients have yet to hear that a save ended.
+    saving: bool,
     #[cfg(feature = "plugins")]
     plugins: Option<Box<plugins::Host>>,
     #[cfg(feature = "plugins")]
@@ -340,19 +517,27 @@ pub(crate) struct Game {
     changes: Changes,
     /// Toggled by `/save-on` and `/save-off`.
     autosave: bool,
+    /// The tick the next one is due.
+    next_autosave: u64,
     /// Everything in the world that isn't a player or a block.
     entities: Entities,
     bolts: Vec<lightning::Bolt>,
     pathfinder: crate::entity::mob::navigation::SearchScratch,
     explosion: explosion::Scratch,
     spawning: spawning::Cycle,
+    trials: trials::Configs,
+    /// Vaults that lately turned an item away, and when.
+    vault_refusals: Vec<(BlockPos, i64)>,
     rng: Rng,
     item_entity_type: i32,
     orb_entity_type: i32,
     entity_chunks: HashMap<ChunkPos, entity_chunks::EntityChunkState>,
+    /// Per-tick cache of `minecraft:max_entity_cramming`, populated while
+    /// ticking entities and players so each turn avoids a rule lookup by name.
+    cramming_limit: Option<i32>,
 }
 
-struct Player {
+pub(crate) struct Player {
     conn: ConnId,
     ip: IpAddr,
     entity_id: i32,
@@ -369,8 +554,12 @@ struct Player {
     yaw: f32,
     pitch: f32,
     on_ground: bool,
-    /// Moved since the last tick, so others need an update.
+    /// A position change is pending until the next observer sample.
     moved: bool,
+    stream: Option<peer_motion::Stream>,
+    /// True for play-time teleports, whose accept clears `on_ground` (unlike the
+    /// initial login sync, which keeps the saved flag).
+    teleport_clears_ground: bool,
     view: View,
     chunks: ChunkSender,
     /// Movement is ignored until the client confirms this teleport.
@@ -381,12 +570,15 @@ struct Player {
     /// Ticks until a portal takes the player again.
     portal_cooldown: u32,
     seen_credits: bool,
+    warnings: shriekers::Warnings,
     progress: Box<advancements::Progress>,
     credits_pending: bool,
     sleep: sleep::Sleep,
     statistics: player_data::Statistics,
     beacon: scoreboard::Beacon,
     keep_alive_sent: Instant,
+    /// When the player last did something, for `player-idle-timeout`.
+    last_active: Instant,
     keep_alive_pending: Option<i64>,
     /// Last keepalive round trip, shown as tab-list ping. Vanilla
     /// measures the same way; 0 until the first reply.
@@ -401,12 +593,17 @@ struct Player {
     /// Next container id to assign (cycles 1..=100, as vanilla does).
     next_container_id: i32,
     waiting_chest: Option<BlockPos>,
+    /// The tables of advancements that were stopped, for another go.
+    owed: Vec<&'static str>,
     /// The player's file as last read or saved, with everything Glowberry
     /// doesn't model. `None` if their file couldn't be read: it is left
     /// alone until someone repairs it.
     data: Option<PlayerData>,
+    /// Only used when the saved file could not be read.
+    session_effects: Option<Box<glowberry_nbt::Tag>>,
     /// Holding the sneak key.
     sneaking: bool,
+    step_distance: f32,
     controls: riding::Controls,
     stance: survival::Stance,
     motion: movement::Motion,
@@ -414,9 +611,13 @@ struct Player {
     flying: bool,
     fly_speed: f32,
     walk_speed: f32,
+    /// The `attributes` list, holding only what a command or a save changed.
+    attributes: Option<Box<glowberry_nbt::Compound>>,
     game_mode: GameMode,
     previous_game_mode: Option<GameMode>,
     vitals: Vitals,
+    /// Reaches 20 when the body disappears, then stays there until respawn.
+    death_ticks: u8,
     effects: crate::effects::Effects,
     frozen_ticks: u8,
     air: i16,
@@ -445,14 +646,37 @@ struct Player {
     /// Ticks left in which a newly spawned player can't be hurt.
     spawn_protection: u32,
     digging: survival::Digging,
-    /// Entities this player's client knows of.
+    camera: Option<i32>,
+    /// Players are outside the entity pool and have their own visibility pass.
+    peers: FastSet<i32>,
     tracking: FastSet<i32>,
     bossbars: Vec<(i32, Uuid)>,
     /// The latest block change sequence to acknowledge next tick.
     ack: Option<i32>,
 }
 
+/// A player's hitbox. Only a scaled one is any wider or narrower.
+fn body(position: [f64; 3], height: f32, scale: f32) -> glowberry_data::Aabb {
+    let mut bounds = block::bounding_box(position, height * scale);
+    if scale != 1. {
+        for axis in [0, 2] {
+            let half = f64::from(0.6_f32 * scale) / 2.;
+            bounds.min[axis] = position[axis] - half;
+            bounds.max[axis] = position[axis] + half;
+        }
+    }
+    bounds
+}
+
 impl Player {
+    /// The stack on the cursor, in whichever menu is open.
+    fn cursor(&mut self) -> &mut ItemStack {
+        match &mut self.open_container {
+            Some(menu) => &mut menu.carried,
+            None => &mut self.inventory.carried,
+        }
+    }
+
     fn send<P: Clientbound>(&self, packet: &P) {
         self.send_bytes(encode(packet));
     }
@@ -470,7 +694,11 @@ impl Player {
             pitch,
             relative_flags,
         });
+        if let Some(stream) = &mut self.stream {
+            stream.teleport();
+        }
         self.awaiting_teleport = Some(self.last_teleport_id);
+        self.teleport_clears_ground = true;
     }
 
     /// A sink for packets that ignores a closed connection, as `send` does.
@@ -481,6 +709,12 @@ impl Player {
     /// Crouching lowers the eyes and hitbox; sneaking while flying doesn't.
     fn crouching(&self) -> bool {
         self.sneaking && !self.flying
+    }
+
+    fn menu_valid(&self, world: &World) -> bool {
+        self.open_container
+            .as_ref()
+            .is_none_or(|menu| menu.still_valid(&self.actor(), world))
     }
 
     fn actor(&self) -> Actor<'_> {
@@ -494,8 +728,15 @@ impl Player {
             main_hand: self.inventory.main_hand(),
             off_hand: self.inventory.off_hand(),
             creative: self.game_mode == GameMode::Creative,
+            reach: self.block_range(),
             hungry: self.vitals.food < crate::vitals::MAX_FOOD,
             may_build: self.game_mode.may_build(),
+            can_edit: self.game_mode.may_build()
+                && !self.vitals.is_dead()
+                && self.awaiting_teleport.is_none(),
+            // `Game::is_builder` knows, for the code that asks.
+            operator: false,
+            text_filtering: self.client.text_filtering,
         }
     }
 
@@ -530,7 +771,7 @@ impl Player {
             play::EntityPose::Crouching => 1.5,
             _ => 1.8,
         };
-        block::bounding_box(self.position, height)
+        body(self.position, height, self.scale())
     }
 
     fn send_bytes(&self, body: Bytes) {
@@ -584,6 +825,7 @@ impl Player {
     /// The entity data an observer needs when this player comes into view.
     fn pairing_data(&self) -> Option<Bytes> {
         let mut values = Vec::from(self.hands_metadata());
+        values.push((play::LIVING_HEALTH, EntityData::Float(self.vitals.health)));
         values.extend(self.shoulder_metadata());
         if self.sleep.bed.is_some() {
             values.push((
@@ -645,6 +887,9 @@ impl Player {
 /// how many chunks per tick it can take, and acknowledges each batch.
 struct ChunkSender {
     sent: FastSet<ChunkPos>,
+    /// Last horizontal position, view radius and broadcast percentage checked
+    /// against this set of chunks. Invalidate on delivery and view changes.
+    peer_view: Option<([f64; 2], i32, u16)>,
     /// Waiting to be sent, nearest last so `pop` takes the nearest.
     pending: Vec<ChunkPos>,
     batches_in_flight: u32,
@@ -652,13 +897,21 @@ struct ChunkSender {
 }
 
 impl ChunkSender {
-    fn new() -> Self {
-        Self {
+    fn new(view: View) -> Self {
+        let mut sender = Self {
             sent: FastSet::default(),
-            pending: Vec::new(),
+            pending: view.chunks().collect(),
+            peer_view: None,
             batches_in_flight: 0,
             chunks_per_tick: 4.0, // mc-gonyo: was 9.0
-        }
+        };
+        sender.sort_pending(view);
+        sender
+    }
+
+    fn sent_chunk(&mut self, index: usize) {
+        self.sent.insert(self.pending.remove(index));
+        self.peer_view = None;
     }
 
     /// Whether the client has this chunk but not all eight around it.
@@ -677,7 +930,8 @@ impl ChunkSender {
     }
 
     /// Queues whatever `view` adds and returns chunks the client should forget.
-    fn update(&mut self, view: View) -> Vec<ChunkPos> {
+    fn update(&mut self, previous: View, view: View) -> Vec<ChunkPos> {
+        self.peer_view = None;
         let forget: Vec<_> = self
             .sent
             .iter()
@@ -688,11 +942,15 @@ impl ChunkSender {
             self.sent.remove(pos);
         }
         self.pending.retain(|&pos| view.contains(pos));
-        for pos in view.chunks() {
-            if !self.sent.contains(&pos) && !self.pending.contains(&pos) {
-                self.pending.push(pos);
-            }
-        }
+        // Sending moves a chunk from pending to sent, so together they
+        // cover the previous view even when a batch was only partly ready.
+        self.pending
+            .extend(view.chunks().filter(|&pos| !previous.contains(pos)));
+        self.sort_pending(view);
+        forget
+    }
+
+    fn sort_pending(&mut self, view: View) {
         let distance = |pos: &ChunkPos| {
             let (dx, dz) = (
                 i64::from(pos.x - view.center.x),
@@ -702,22 +960,27 @@ impl ChunkSender {
         };
         self.pending
             .sort_by_key(|pos| std::cmp::Reverse(distance(pos)));
-        forget
     }
 }
 
 impl Game {
     fn new(shared: Arc<Shared>, world: World) -> Self {
-        Self::with_commands(shared, world, commands::Commands::load())
+        let commands = commands::Commands::load(|feature| world.has_feature(feature));
+        let mut game = Self::with_commands(shared, world, commands);
+        game.open_forced_dimensions();
+        game
     }
 
     fn with_commands(shared: Arc<Shared>, world: World, commands: commands::Commands) -> Self {
         let spawning = spawning::Cycle::new();
+        let notices = shared
+            .admin
+            .read()
+            .expect("admin lock poisoned")
+            .notices
+            .clone();
         let [x, y, z] = world.spawn().pos;
         let spawn = [f64::from(x) + 0.5, f64::from(y), f64::from(z) + 0.5];
-        let clocks =
-            SyncedRegistry::get("minecraft:world_clock").expect("vanilla has world clocks");
-        let clock_id = |name| clocks.id_of(name).expect("vanilla world clock") as i32;
         let player_entity_type = StaticRegistry::get("minecraft:entity_type")
             .and_then(|r| r.id_of("minecraft:player"))
             .expect("vanilla has players") as i32;
@@ -732,15 +995,32 @@ impl Game {
             .expect("vanilla has the chat chat type") as i32;
         let entities = Entities::new(world.mob_registry());
         let rules = world.block_rules.clone();
+        let update_limit = shared.config.max_chained_neighbour_updates;
         Self {
             #[cfg(not(target_arch = "wasm32"))]
             filter: filter::Worker::new(&shared.config),
+            pending_input: VecDeque::new(),
+            pending_chat: VecDeque::new(),
             masks: None,
             profiles: Default::default(),
+            capture: Default::default(),
+            voice: None,
+            posts: Vec::new(),
+            swings: HashMap::new(),
+            command_runs: 0,
+            notices,
+            saving: false,
             shared,
+            // Vanilla freezes the debug world each time it starts.
+            pace: pace::Pace::new(world.is_debug()),
+            #[cfg(not(target_arch = "wasm32"))]
+            pause: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            watched: None,
             world,
             players: Vec::new(),
             views_changed: false,
+            retire_view: false,
             after_break: Vec::new(),
             parked: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -748,6 +1028,12 @@ impl Game {
             travels: Vec::new(),
             crossings: Vec::new(),
             trade_draws: Default::default(),
+            later: Vec::new(),
+            game_tests: None,
+            test_generation: 0,
+            reloads: None,
+            tick_listeners: None,
+            functions: Default::default(),
             joining: Vec::new(),
             next_entity_id: 1,
             ticks: 0,
@@ -757,10 +1043,13 @@ impl Game {
             chunk_cache_hits: 0,
             chunk_cache_misses: 0,
             tick_times: stats::TickTimes::new(),
+            tick_chart: None,
+            diagnostics: Default::default(),
+            status_at: Instant::now(),
+            #[cfg(not(target_arch = "wasm32"))]
+            heartbeat_at: Instant::now(),
             started: Instant::now(),
             spawn,
-            overworld_clock_id: clock_id("minecraft:overworld"),
-            end_clock_id: clock_id("minecraft:the_end"),
             player_entity_type,
             chat_type,
             signed: None,
@@ -773,17 +1062,21 @@ impl Game {
             plugin_reload: None,
             guest: None,
             rules,
-            changes: Changes::default(),
+            changes: Changes::with_update_limit(update_limit),
             autosave: true,
+            next_autosave: (AUTOSAVE_SECONDS * f64::from(pace::NORMAL)) as u64,
             entities,
             bolts: Vec::new(),
             pathfinder: Default::default(),
             explosion: Default::default(),
             rng: crate::rng::new(),
             spawning,
+            trials: Default::default(),
+            vault_refusals: Vec::new(),
             item_entity_type,
             orb_entity_type,
             entity_chunks: HashMap::new(),
+            cramming_limit: None,
         }
     }
 
@@ -808,21 +1101,86 @@ impl Game {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn watch(&mut self, what: fn(&mut Watched)) {
+        self.watched.as_mut().map(what);
+    }
+
+    // Commands run between server ticks, even past a client tick boundary.
+    // Keep permits in the queues until dispatch. A full batch must make
+    // progress even during a slow tick or a continuous stream of commands.
+    fn receive(&mut self, event: Event) {
+        use play::Serverbound as Packet;
+        match &event {
+            Event::Packet {
+                packet: packet @ (Packet::ChatCommand(_) | Packet::SignedCommand(_)),
+                ..
+            } => {
+                // Signed commands share an acknowledgement and signature
+                // chain with chat. Filtering also needs wire order.
+                let ordered = matches!(packet, Packet::SignedCommand(_));
+                #[cfg(not(target_arch = "wasm32"))]
+                let ordered = ordered || self.filter.is_some();
+                if ordered {
+                    self.finish_chat();
+                }
+                self.handle(event);
+            }
+            Event::Packet {
+                packet: Packet::Chat(_) | Packet::ChatSession(_) | Packet::ChatAck(_),
+                ..
+            } => self.pending_chat.push_back(event),
+            Event::Packet {
+                packet: Packet::CommandSuggestion { .. },
+                ..
+            } => self.handle(event),
+            // A reconnect must see the inventory saved by the preceding leave.
+            Event::Packet { .. } | Event::Leave { .. } | Event::Join(_) => {
+                self.pending_input.push_back(event);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Event::Wake => {}
+        }
+        if self.pending_input.len() + self.pending_chat.len() == MAX_EVENTS_BEFORE_TICK {
+            self.finish_input();
+        }
+    }
+
+    fn finish_chat(&mut self) {
+        while let Some(event) = self.pending_chat.pop_front() {
+            self.handle(event);
+        }
+    }
+
+    fn finish_input(&mut self) {
+        self.finish_chat();
+        while let Some(event) = self.pending_input.pop_front() {
+            self.handle(event);
+        }
+    }
+
     /// Bound this pass so active connections cannot keep the next tick out.
     /// Returns false once the last sender has gone away.
     fn handle_queued(&mut self, events: &Receiver<Event>) -> bool {
+        let mut connected = true;
         for _ in 0..MAX_EVENTS_BEFORE_TICK {
             match events.try_recv() {
-                Ok(event) => self.handle(event),
+                Ok(event) => self.receive(event),
                 Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return false,
+                Err(TryRecvError::Disconnected) => {
+                    connected = false;
+                    break;
+                }
             }
         }
-        true
+        self.finish_input();
+        connected
     }
 
     fn handle(&mut self, event: Event) {
         match event {
+            #[cfg(not(target_arch = "wasm32"))]
+            Event::Wake => {}
             Event::Join(joining) => self.begin_join(joining),
             Event::Leave { conn } => {
                 self.joining.retain(|j| j.conn != conn);
@@ -857,19 +1215,39 @@ impl Game {
     }
 
     fn apply_packet(&mut self, index: usize, packet: play::Serverbound) {
+        self.world.blame(self.players[index].cause());
         self.handle_packet(index, packet);
+        self.world.blame(Cause::default());
+        commands::functions::run_rewards(self);
         if self.guest.is_some() {
             self.finish_guest_transfers();
         }
     }
 
     fn view_for(&self, center: ChunkPos, requested: u8) -> View {
-        let radius = i32::from(requested.clamp(2, self.shared.config.view_distance));
+        let radius = i32::from(requested.clamp(2, self.shared.config.view_distance.get()));
         View { center, radius }
+    }
+
+    /// Checks again that a player may join, since the lists can change while
+    /// they are configured. Tells them why not. Their older session, which
+    /// they would replace, doesn't count towards the limit.
+    fn admits(&self, joining: &Joining) -> bool {
+        let others = self.all_players().filter(|p| p.uuid != joining.uuid);
+        let access = self.shared.admit(joining.uuid, joining.ip, others.count());
+        if let Err(json) = &access {
+            let reason = serde_json::from_str(json).expect("a text component");
+            let reason = Text::from_nbt(json_to_nbt(&reason));
+            joining.out.send(encode(&play::Disconnect(&reason)));
+        }
+        access.is_ok()
     }
 
     /// Starts a join by asking for the player's file.
     fn begin_join(&mut self, joining: Joining) {
+        if !self.admits(&joining) {
+            return;
+        }
         // Vanilla kicks the older session when someone logs in twice. Its
         // save is queued before the read, so the read sees it.
         let old = self
@@ -877,7 +1255,7 @@ impl Game {
             .find(|p| p.uuid == joining.uuid)
             .map(|p| p.conn);
         if let Some(old) = old {
-            self.leave(old, Some("You logged in from another location"));
+            self.leave(old, Some(kick("multiplayer.disconnect.duplicate_login")));
         }
         // Dropping a waiting connection's queue closes it.
         self.joining.retain(|j| j.uuid != joining.uuid);
@@ -891,6 +1269,11 @@ impl Game {
             let Some(index) = self.joining.iter().position(|j| j.conn == read.conn) else {
                 continue;
             };
+            // Admission can change while the file or exit chunks load.
+            if !self.admits(&self.joining[index]) {
+                self.joining.swap_remove(index);
+                continue;
+            }
             if let Ok(Some(data)) = &mut read.data
                 && !self.wake_on_login(data)
             {
@@ -936,7 +1319,9 @@ impl Game {
 
     #[cfg(test)]
     fn join(&mut self, joining: Joining, read: Result<Option<PlayerData>, String>) {
-        self.join_with_stats(joining, read, Default::default(), Default::default());
+        if self.admits(&joining) {
+            self.join_with_stats(joining, read, Default::default(), Default::default());
+        }
     }
 
     fn join_with_stats(
@@ -946,22 +1331,6 @@ impl Game {
         statistics: player_data::Statistics,
         advancements: crate::advancements::Saved,
     ) {
-        // Several logins may have passed the early check before any finished.
-        if self.online() >= self.shared.config.max_players
-            && !self
-                .shared
-                .admin
-                .read()
-                .expect("admin lock poisoned")
-                .bypasses_player_limit(joining.uuid)
-        {
-            joining.out.send(encode(&play::Disconnect(&Text::translate(
-                "multiplayer.disconnect.server_full",
-                [],
-            ))));
-            return;
-        }
-
         let first_join = matches!(read, Ok(None));
         let data = Self::player_data(&joining.name, joining.uuid, read);
         let mut restored = data
@@ -981,8 +1350,9 @@ impl Game {
         let abilities = restored.as_ref().map(|r| r.abilities).unwrap_or_default();
         let game_mode = restored
             .as_ref()
+            .filter(|_| !self.shared.config.force_game_mode.get())
             .and_then(|r| r.game_mode)
-            .unwrap_or(self.shared.config.game_mode);
+            .unwrap_or_else(|| self.world.default_game_mode());
         let mut inventory = Inventory::new();
         inventory.set_creative_mode(game_mode == GameMode::Creative);
         if let Some(restored) = restored.as_ref() {
@@ -992,7 +1362,7 @@ impl Game {
         let book = inventory.recipe_book_mut();
         *book = RecipeBook::load(saved_book, &joining.name);
         book.limited = self.world.game_rules().limited_crafting();
-        let mut vitals = restored
+        let vitals = restored
             .as_ref()
             .map(|r| r.vitals.clone())
             .unwrap_or_default();
@@ -1009,7 +1379,6 @@ impl Game {
             .map_or_else(crate::effects::Effects::default, |data| {
                 crate::effects::Effects::load(&data.data)
             });
-        vitals.health = vitals.health.min(effects.player_max_health());
         let air = data
             .as_ref()
             .and_then(|data| data.data.short("Air"))
@@ -1024,6 +1393,10 @@ impl Game {
             .and_then(|data| data.data.int("XpSeed"))
             .filter(|&seed| seed != 0)
             .unwrap_or_else(|| self.rng.next_u64() as i32);
+        let attributes = data
+            .as_ref()
+            .and_then(|data| Player::load_attributes(&data.data));
+        let view = self.view_for(center, joining.client.view_distance);
         let mut player = Player {
             conn: joining.conn,
             ip: joining.ip,
@@ -1038,21 +1411,31 @@ impl Game {
             position,
             yaw,
             pitch,
-            on_ground: true,
+            on_ground: data
+                .as_ref()
+                .and_then(|data| data.data.bool("OnGround"))
+                .unwrap_or(false),
             moved: false,
-            view: self.view_for(center, joining.client.view_distance),
-            chunks: ChunkSender::new(),
+            stream: None,
+            teleport_clears_ground: false,
+            view,
+            chunks: ChunkSender::new(view),
             awaiting_teleport: Some(1),
             last_teleport_id: 1,
             portal_time: 0,
             portal_cooldown: 0,
             seen_credits: data.as_ref().is_some_and(PlayerData::seen_credits),
+            warnings: data
+                .as_ref()
+                .map(|data| shriekers::Warnings::load(&data.data))
+                .unwrap_or_default(),
             credits_pending: false,
             progress: Box::new(advancements::Progress::new(advancements)),
             sleep: sleep::Sleep::default(),
             statistics,
             beacon: Default::default(),
             keep_alive_sent: Instant::now(),
+            last_active: Instant::now(),
             keep_alive_pending: None,
             latency_ms: 0,
             command_spam: 0,
@@ -1060,7 +1443,9 @@ impl Game {
             creative_drop_spam: 0,
             inventory,
             data,
+            session_effects: None,
             sneaking: false,
+            step_distance: 0.,
             controls: Default::default(),
             stance: survival::Stance::Standing,
             motion: movement::Motion::default(),
@@ -1072,10 +1457,12 @@ impl Game {
             },
             fly_speed: abilities.fly_speed,
             walk_speed: abilities.walk_speed,
+            attributes,
             game_mode,
             previous_game_mode: restored.as_ref().and_then(|r| r.previous_game_mode),
             vitals,
             effects,
+            death_ticks: 0,
             frozen_ticks,
             air,
             experience: restored
@@ -1103,23 +1490,28 @@ impl Game {
             sent_vitals: None,
             spawn_protection: 60,
             digging: survival::Digging::default(),
+            camera: None,
+            peers: FastSet::default(),
             tracking: FastSet::default(),
             bossbars: Vec::new(),
             ack: None,
             open_container: None,
             next_container_id: 0,
             waiting_chest: None,
+            owed: Vec::new(),
         };
+
+        player.vitals.health = player.vitals.health.min(player.max_health());
 
         let config = &self.shared.config;
         let game_rules = self.world.game_rules();
         player.send(&play::Login {
             entity_id,
-            hardcore: false,
+            hardcore: self.world.hardcore(),
             dimensions: &Dimension::ALL.map(Dimension::id),
-            max_players: config.max_players as i32,
-            view_distance: i32::from(config.view_distance),
-            simulation_distance: i32::from(config.simulation_distance),
+            max_players: config.max_players.get() as i32,
+            view_distance: i32::from(config.view_distance.get()),
+            simulation_distance: i32::from(config.simulation_distance.get()),
             reduced_debug_info: game_rules.reduced_debug_info(),
             show_death_screen: !game_rules.immediate_respawn(),
             limited_crafting: game_rules.limited_crafting(),
@@ -1145,6 +1537,10 @@ impl Game {
         player.send(&player.abilities());
         player.send_effects_on_join();
         self.commands.send_tree(&self.shared, &player);
+        if player.out.tables != glowberry_data::swaps() {
+            // A reload since the client was sent its tags.
+            player.send(&play::UpdateTags);
+        }
         player.send(&UpdateRecipes);
         player
             .inventory
@@ -1152,12 +1548,31 @@ impl Game {
             .send_all(&mut Player::sink(&player.out));
         player.send(&SetHeldSlot(player.inventory.selected() as i32));
 
-        // Tab list: everyone to the newcomer, the newcomer to everyone.
-        // Only those in the same dimension see each other in the world.
-        let mut entries: Vec<_> = self.all_players().map(Player::list_entry).collect();
-        entries.push(player.list_entry());
+        let message = Text::translate(
+            "multiplayer.player.joined",
+            [commands::display_name(self.world.board(), &player).into()],
+        )
+        .color("yellow");
+        // Only players already online hear the announcement. A guest handles
+        // it after the new player is available to its join hook.
+        if self.guest.is_none() {
+            self.announce(&message);
+        }
+        player.send(&play::PlayerPosition {
+            teleport_id: 1,
+            position: player.position,
+            yaw: player.yaw,
+            pitch: player.pitch,
+            relative_flags: 0,
+        });
+        player.restore_post_effects();
+        player.send_post_effects();
+        let entries: Vec<_> = self.all_players().map(Player::list_entry).collect();
         player.send(&play::PlayerInfoAdd(&entries));
-        self.broadcast(&play::PlayerInfoAdd(&[player.list_entry()]));
+        let arrival = encode(&play::PlayerInfoAdd(&[player.list_entry()]));
+        player.send_bytes(arrival.clone());
+        self.all_players()
+            .for_each(|p| p.send_bytes(arrival.clone()));
         let board = self.world.board();
         for (id, team) in board.teams.iter().enumerate() {
             player.send_bytes(team.packet(Some(&board.members(id).collect::<Vec<_>>())));
@@ -1174,29 +1589,21 @@ impl Game {
                 player.send_bytes(bar.add());
             }
         }
-        self.pair_with_others(&player);
         // Vanilla syncs a player's own entity data to them too: their skin
         // layers in third person come from it.
         if let Some(data) = player.pairing_data() {
             player.send_bytes(data);
         }
 
-        player.send(&play::PlayerPosition {
-            teleport_id: 1,
-            position: player.position,
-            yaw: player.yaw,
-            pitch: player.pitch,
-            relative_flags: 0,
-        });
         player.send(&play::GameEvent {
             kind: play::GameEventKind::LevelChunksLoadStart,
             param: 0.0,
         });
+        self.pace.send(&player);
         player.send(&play::SetChunkCacheCenter {
             x: center.x,
             z: center.z,
         });
-        player.chunks.update(player.view);
         let Player { inventory, out, .. } = &mut player;
         inventory.send_all(&mut Player::sink(out));
         player.sync_vitals();
@@ -1214,37 +1621,34 @@ impl Game {
             .guest
             .as_ref()
             .map(|_| (player.conn, player.uuid, player.name.clone()));
-        let message = Text::translate(
-            "multiplayer.player.joined",
-            [commands::display_name(self.world.board(), &player).into()],
-        )
-        .color("yellow");
         player.out.release_login();
         self.restore_pearls(&mut player);
+        self.notices.send_with("players/joined", || {
+            notices::player(player.uuid, &player.name)
+        });
         let index = self.add_player(player);
         self.watch_player(index);
         self.restore_vehicle(index);
         self.tick_advancements(index, true);
-        self.shared.online.store(self.online(), Ordering::Relaxed);
-        if !guest_join
-            .is_some_and(|(conn, uuid, name)| self.guest_player_join(conn, uuid, &name, first_join))
+        self.publish_players();
+        if let Some((conn, uuid, name)) = guest_join
+            && !self.guest_player_join(conn, uuid, &name, first_join)
         {
-            self.broadcast(&play::SystemChat {
-                text: &message,
-                overlay: false,
-            });
+            self.announce(&message);
         }
     }
 
     fn workstation_button(&mut self, index: usize, id: i32, button: i32) {
         let player = &mut self.players[index];
+        if !player.menu_valid(&self.world) {
+            return;
+        }
         let Some(container) = &mut player.open_container else {
             return;
         };
         if container.id() != id
             || player.vitals.is_dead()
             || player.game_mode == GameMode::Spectator
-            || !container.still_valid(player.position, &self.world)
         {
             return;
         }
@@ -1292,12 +1696,14 @@ impl Game {
 
     fn rename_item(&mut self, index: usize, name: &str) {
         let player = &mut self.players[index];
+        if !player.menu_valid(&self.world) {
+            return;
+        }
         let Some(container) = &mut player.open_container else {
             return;
         };
         if player.vitals.is_dead()
             || player.game_mode == GameMode::Spectator
-            || !container.still_valid(player.position, &self.world)
             || !container.rename(name, player.inventory.creative())
         {
             return;
@@ -1343,8 +1749,7 @@ impl Game {
                         .and_then(glowberry_data::BlockId::from_name)
                         .and_then(|block| block.default_state().with_str("facing", facing))
                         .unwrap_or(BlockState::AIR);
-                    let mut level =
-                        BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                    let mut level = blocks!(self);
                     level.set_block(pos, result, flags::DEFAULT);
                     let effects = level.effects;
                     self.apply_effects(effects);
@@ -1402,6 +1807,10 @@ impl Game {
                 &self.world,
                 &mut Player::sink(&player.out),
             ));
+            return;
+        }
+        if self.world.command_block(pos).is_some() {
+            self.show_command_block(index, pos);
             return;
         }
         if let Some(kind) = StationKind::at(name) {
@@ -1506,20 +1915,29 @@ impl Game {
     }
 
     /// Removes a player. With a reason, they are kicked with that message.
-    fn leave(&mut self, conn: ConnId, kick_reason: Option<&str>) {
+    fn leave(&mut self, conn: ConnId, kick_reason: Option<Text>) {
         let Some(index) = self.locate(conn) else {
             return;
         };
         let was_sleeping = self.wake_without_progress(index);
-        // The cursor, open container and crafting grid go back in, or on the floor.
+        // The cursor, open container and crafting grid go back in, or on the
+        // floor. That can earn one more reward.
         self.return_menu_items(index);
+        self.settle_now(index);
         self.players[index]
             .statistics
             .custom(glowberry_data::custom_stat::LEAVE_GAME);
         self.flush_scores();
         let mut player = self.remove_player(index, was_sleeping);
         if let Some(reason) = kick_reason {
-            player.send(&play::Disconnect(&Text::plain(reason.to_owned())));
+            player.send(&play::Disconnect(&reason));
+        }
+        // From here the file is the only home of a mount that leaves too.
+        if let Some(root) = Self::player_tree(&self.entities, &player) {
+            let tree = self.entities.all_slots();
+            let tree = tree.filter(|&slot| self.entities.root(slot) == root);
+            let uuids = tree.map(|slot| self.entities.identity(slot).1);
+            self.world.homes().release(uuids);
         }
         if let Some(root) = self.save_player(&mut player) {
             let gone = self
@@ -1532,32 +1950,26 @@ impl Game {
         self.discard_pearls(player.uuid.as_u128());
         // Dropping `player` drops its queue, which closes the connection.
         info!(name = %player.name, "left");
-        self.shared.online.store(self.online(), Ordering::Relaxed);
+        self.notices.send_with("players/left", || {
+            notices::player(player.uuid, &player.name)
+        });
+        self.publish_players();
         self.broadcast(&play::PlayerInfoRemove(&[player.uuid]));
-        self.broadcast(&play::RemoveEntities(&[player.entity_id]));
         let message = Text::translate(
             "multiplayer.player.left",
             [commands::display_name(self.world.board(), &player).into()],
         )
         .color("yellow");
         if self.guest.is_none() || !self.guest_player_leave(player.conn) {
-            self.broadcast(&play::SystemChat {
-                text: &message,
-                overlay: false,
-            });
+            self.announce(&message);
         }
     }
 
-    /// Queues a player's file to be written, unless their file couldn't be
-    /// read this session.
-    fn save_player(&mut self, player: &mut Player) -> Option<crate::entity::Slot> {
-        let vehicle = self.save_vehicle(player);
-        let Some(data) = player.data.as_mut() else {
-            warn!(name = %player.name, "not saving this player: their file couldn't be read");
-            return None;
-        };
+    /// Writes a player's live fields into `data`, shared between disk saves
+    /// and NBT inspection (`data get entity`, `execute if data`).
+    fn encode_player_fields(dimension: Dimension, player: &Player, data: &mut PlayerData) {
         let current = player_data::Current {
-            dimension: self.world.dimension(),
+            dimension,
             position: player.position,
             rotation: [player.yaw, player.pitch],
             game_mode: player.game_mode,
@@ -1568,9 +1980,20 @@ impl Game {
             inventory: &player.inventory,
         };
         player_data::store(data, current, &player.name);
+        data.data.insert("OnGround", player.on_ground);
+        data.data.insert(
+            "Motion",
+            glowberry_nbt::Tag::list(player.motion.velocity().map(glowberry_nbt::Tag::Double)),
+        );
         data.data.insert("Fire", player.projectile_fire);
         data.data.insert("XpSeed", player.enchantment_seed);
         data.data.insert("Air", player.air);
+        data.data.insert("seenCredits", player.seen_credits);
+        player.warnings.save(&mut data.data);
+        data.data.insert(
+            "HurtTime",
+            (player.vitals.invulnerable_ticks - 10).clamp(0, 10) as i16,
+        );
         if player.frozen_ticks > 0 {
             data.data
                 .insert("TicksFrozen", i32::from(player.frozen_ticks));
@@ -1578,7 +2001,70 @@ impl Game {
             data.data.remove("TicksFrozen");
         }
         player.effects.save(&mut data.data);
+        match player
+            .attributes
+            .as_ref()
+            .and_then(|nbt| nbt.get("attributes"))
+        {
+            Some(list) => data.data.insert("attributes", list.clone()),
+            None => data.data.remove("attributes"),
+        };
+    }
+
+    /// A player's file as it would be saved, but for what they ride and threw,
+    /// with `SelectedItem`.
+    fn player_fields(dimension: Dimension, player: &Player) -> PlayerData {
+        let mut data = player
+            .data
+            .clone()
+            .unwrap_or_else(|| PlayerData::new(player.uuid.as_u128(), WORLD_VERSION));
+        Self::encode_player_fields(dimension, player, &mut data);
+        player.sleep.save(&mut data);
+        if let Some(item) = player.inventory.main_hand().to_nbt(|_| {}) {
+            data.data.insert("SelectedItem", item);
+            // Vanilla counts the held item as worn here, but never writes it.
+            if !data.data.contains("equipment") {
+                data.data
+                    .insert("equipment", glowberry_nbt::Compound::new());
+            }
+        } else {
+            data.data.remove("SelectedItem");
+        }
+        data
+    }
+
+    /// Encodes a player's live NBT for `data get entity` and `execute if data`,
+    /// using the same encoder as `save_player` plus `SelectedItem`.
+    pub(crate) fn snapshot_player(&self, conn: ConnId) -> Option<glowberry_nbt::Compound> {
+        let (dimension, player, entities) =
+            self.entity_sets()
+                .find_map(|(dimension, players, entities)| {
+                    let player = players.iter().find(|p| p.conn == conn)?;
+                    Some((dimension, player, entities))
+                })?;
+        let mut data = Self::player_fields(dimension, player);
+        self.save_pearls(player.uuid.as_u128(), &mut data);
+        if let Some((_, tree)) = Self::save_vehicle(entities, player) {
+            data.data.insert("RootVehicle", tree);
+        }
+        if let Some(mount) = entities.by_id(player.controls.vehicle) {
+            let at = entities.identity(mount).2;
+            crate::entity::riding::show_aboard(&mut data.data, at);
+        }
+        Some(data.data)
+    }
+
+    /// Queues a player's file to be written, unless their file couldn't be
+    /// read this session.
+    fn save_player(&mut self, player: &mut Player) -> Option<crate::entity::Slot> {
+        let vehicle = Self::save_vehicle(&self.entities, player);
+        let Some(mut data) = player.data.take() else {
+            warn!(name = %player.name, "not saving this player: their file couldn't be read");
+            return None;
+        };
+        Self::encode_player_fields(self.world.dimension(), player, &mut data);
         let mut snapshot = data.clone();
+        player.data = Some(data);
         player.sleep.save(&mut snapshot);
         self.save_pearls(player.uuid.as_u128(), &mut snapshot);
         let root = vehicle.map(|(root, tree)| {
@@ -1604,22 +2090,49 @@ impl Game {
         self.players = players;
     }
 
+    fn announce(&self, text: &Text) {
+        commands::log_message(text);
+        self.broadcast(&play::SystemChat {
+            text,
+            overlay: false,
+        });
+    }
+
     /// Sends a packet to everyone online, in every dimension.
     fn broadcast<P: Clientbound>(&self, packet: &P) {
         let body = encode(packet);
         self.all_players().for_each(|p| p.send_bytes(body.clone()));
     }
 
-    fn time_packet(&self) -> [(i32, i64, f32, f32); 2] {
-        let rate = if self.world.game_rules().advance_time() {
-            1.0
-        } else {
-            0.0
-        };
-        [
-            (self.overworld_clock_id, self.world.day_time(), 0.0, rate),
-            (self.end_clock_id, self.world.end_time(), 0.0, rate),
-        ]
+    fn time_packet(&self) -> smallvec::SmallVec<[(i32, i64, f32, f32); 4]> {
+        let advance = self.world.game_rules().advance_time();
+        self.world
+            .clocks()
+            .iter()
+            .enumerate()
+            .map(|(id, clock)| {
+                (
+                    id as i32,
+                    clock.total_ticks,
+                    clock.partial_tick,
+                    clock.effective_rate(advance),
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn broadcast_clock(&self, clock_id: u32) {
+        self.broadcast_clock_at(clock_id, self.world.game_time());
+    }
+
+    fn broadcast_clock_at(&self, clock_id: u32, game_time: i64) {
+        let clock = self.world.clock(clock_id);
+        let rate = clock.effective_rate(self.world.game_rules().advance_time());
+        let entry = [(clock_id as i32, clock.total_ticks, clock.partial_tick, rate)];
+        self.broadcast(&play::SetTime {
+            game_time,
+            clocks: &entry,
+        });
     }
 
     fn send_time(&self, player: &Player) {
@@ -1628,6 +2141,99 @@ impl Game {
             game_time: self.world.game_time(),
             clocks: &clocks,
         });
+    }
+
+    /// Updates a game rule on the level and notifies clients of any rule with
+    /// immediate client-side effects across every open dimension.
+    pub(super) fn apply_game_rule(
+        &mut self,
+        rule: &glowberry_anvil::RuleDef,
+        value: glowberry_anvil::RuleValue,
+    ) {
+        self.world.set_game_rule(rule, value);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.notices
+            .send_with("gamerules/updated", || management::game_rule(rule, value));
+        match (rule.name, value) {
+            ("spectators_generate_chunks", _) => {
+                self.views_changed = true;
+                for parked in &mut self.parked {
+                    parked.views_changed = true;
+                }
+            }
+            ("advance_time", _) => self.broadcast_time(),
+            ("reduced_debug_info", glowberry_anvil::RuleValue::Bool(reduced)) => {
+                let event = if reduced { 22 } else { 23 };
+                for player in self.all_players() {
+                    player.send(&play::EntityEvent {
+                        entity_id: player.entity_id,
+                        event,
+                    });
+                }
+            }
+            ("immediate_respawn", glowberry_anvil::RuleValue::Bool(immediate)) => {
+                self.broadcast(&play::GameEvent {
+                    kind: play::GameEventKind::ImmediateRespawn,
+                    param: if immediate { 1.0 } else { 0.0 },
+                });
+            }
+            ("limited_crafting", glowberry_anvil::RuleValue::Bool(limited)) => {
+                for player in self.all_players_mut() {
+                    player.inventory.recipe_book_mut().limited = limited;
+                }
+                self.broadcast(&play::GameEvent {
+                    kind: play::GameEventKind::LimitedCrafting,
+                    param: if limited { 1.0 } else { 0.0 },
+                });
+            }
+            ("locator_bar", _) => self.track_waypoints(),
+            _ => {}
+        }
+    }
+
+    fn send_game_rule_values(&self, index: usize) {
+        let rules = self.world.game_rules();
+        let values: Vec<(&str, String)> = glowberry_anvil::VANILLA_RULES
+            .iter()
+            .filter(|rule| rule.enabled(|feature| self.world.has_feature(feature)))
+            .map(|rule| (rule.id, rules.get(rule).to_string()))
+            .collect();
+        self.players[index].send(&play::GameRuleValues(&values));
+    }
+
+    fn handle_set_game_rule(&mut self, index: usize, entries: Vec<(String, String)>) {
+        let player = &self.players[index];
+        if self.commands.permission(&self.shared, player.uuid) < 2 {
+            warn!(
+                player = %player.name,
+                "player tried to set game rule values without required permissions"
+            );
+            return;
+        }
+        for (key, raw_value) in entries {
+            let Some(rule) = glowberry_anvil::gamerules::find_rule(&key) else {
+                warn!(key, "Received request to set unknown game rule");
+                continue;
+            };
+            let Some(value) = rule.parse(&raw_value) else {
+                continue;
+            };
+            self.apply_game_rule(rule, value);
+            let text = Text::translate(
+                "commands.gamerule.set",
+                [rule.name.to_owned().into(), value.to_string().into()],
+            );
+            let body = encode(&play::SystemChat {
+                text: &text,
+                overlay: false,
+            });
+            let admin = self.shared.admin.read().expect("admin lock poisoned");
+            for viewer in self.all_players() {
+                if admin.is_operator(viewer.uuid) {
+                    viewer.send_bytes(body.clone());
+                }
+            }
+        }
     }
 
     fn broadcast_time(&self) {
@@ -1639,9 +2245,6 @@ impl Game {
     }
 
     fn apply_time_weather(&self, step: crate::world::TimeWeatherStep) {
-        if step.sync_time {
-            self.broadcast_time();
-        }
         use play::GameEventKind::{RainLevelChange, StartRaining, StopRaining, ThunderLevelChange};
         let send =
             |kind, param| self.broadcast_in(Dimension::Overworld, &play::GameEvent { kind, param });
@@ -1660,6 +2263,19 @@ impl Game {
         }
     }
 
+    fn send_difficulty(&self) {
+        self.broadcast(&play::ChangeDifficulty {
+            difficulty: self.world.difficulty() as u8,
+            locked: self.world.difficulty_locked(),
+        });
+    }
+
+    fn change_difficulty(&mut self, target: glowberry_anvil::Difficulty) {
+        self.world.set_difficulty(target);
+        self.difficulty_changed();
+        self.send_difficulty();
+    }
+
     fn set_sneaking(&mut self, index: usize, sneaking: bool) {
         let player = &mut self.players[index];
         if player.sneaking != sneaking {
@@ -1670,7 +2286,26 @@ impl Game {
     }
 
     fn handle_packet(&mut self, index: usize, packet: play::Serverbound) {
+        match packet {
+            play::Serverbound::ClientTickEnd => {
+                self.players[index].motion.end_client_tick();
+                return;
+            }
+            play::Serverbound::MovePlayer(movement) => {
+                if movement.position.is_some() && !self.record_position_packet(index) {
+                    return;
+                }
+                if !self.players[index].credits_pending {
+                    self.move_player(index, movement);
+                }
+                return;
+            }
+            _ => {}
+        }
         let player = &mut self.players[index];
+        if packet.is_activity() {
+            player.last_active = Instant::now();
+        }
         if player.credits_pending {
             match packet {
                 play::Serverbound::ClientCommand(play::ClientCommand::Respawn) => {
@@ -1685,9 +2320,16 @@ impl Game {
             play::Serverbound::AcceptTeleportation(id) => {
                 if player.awaiting_teleport == Some(id) {
                     player.awaiting_teleport = None;
+                    if std::mem::take(&mut player.teleport_clears_ground) {
+                        player.on_ground = false;
+                    }
                 }
             }
-            play::Serverbound::MovePlayer(movement) => self.move_player(index, movement),
+            // Handled before the credits filter above.
+            play::Serverbound::ClientTickEnd | play::Serverbound::MovePlayer(_) => {}
+            play::Serverbound::DebugSubscriptions { tick_chart } => {
+                self.subscribe_chart(index, tick_chart);
+            }
             play::Serverbound::KeepAlive(id) => {
                 if player.keep_alive_pending == Some(id) {
                     player.keep_alive_pending = None;
@@ -1697,7 +2339,7 @@ impl Game {
                     self.broadcast(&play::PlayerInfoLatency(&[entry]));
                 } else {
                     let conn = player.conn;
-                    self.leave(conn, Some("Invalid keepalive reply"));
+                    self.leave(conn, Some(Text::plain("Invalid keepalive reply")));
                 }
             }
             play::Serverbound::ChunkBatchReceived { chunks_per_tick } => {
@@ -1712,11 +2354,15 @@ impl Game {
             play::Serverbound::ClientInformation(info) => {
                 let old = std::mem::replace(&mut player.client, info);
                 if let Some(data) = player.entity_data_since(&old) {
-                    self.players.iter().for_each(|p| p.send_bytes(data.clone()));
+                    let id = player.entity_id;
+                    self.broadcast_player(id, data);
                 }
                 let center = self.players[index].view.center;
                 let view = self.view_for(center, info.view_distance);
                 self.set_view(index, view);
+                if info.listed != old.listed {
+                    self.publish_players();
+                }
             }
             play::Serverbound::Chat(input) => {
                 self.chat_input(index, &input.text, false, Some(&input))
@@ -1739,6 +2385,7 @@ impl Game {
                     return;
                 }
                 let Player { inventory, out, .. } = player;
+                let before = inventory.worn();
                 if !inventory.set_creative(set.slot, set.item, &mut Player::sink(out)) {
                     debug!(slot = set.slot, "ignored creative slot");
                     return;
@@ -1746,30 +2393,28 @@ impl Game {
                 if dropping {
                     player.creative_drop_spam += SPAM_COST;
                 }
+                self.wardrobe_events(index, before);
                 self.throw_from_inventory(index);
             }
             play::Serverbound::SetCommandMinecart {
                 entity,
                 command,
                 track_output,
-            } => {
-                if player.game_mode == GameMode::Creative
-                    && self.commands.permission(&self.shared, player.uuid) >= 2
-                    && let Some(slot) = self.reachable_vehicle(index, entity)
-                    && slot.pool() == crate::entity::CARTS
-                {
-                    let cart = self.entities.cart_mut(slot);
-                    if cart.kind == crate::entity::cart::Kind::Command {
-                        let data = cart.data_mut();
-                        data.insert("Command", command);
-                        data.insert("TrackOutput", track_output);
-                        if !track_output {
-                            data.remove("LastOutput");
-                        }
-                        cart.sync.dirty = true;
-                    }
-                }
+            } => self.edit_command_cart(index, entity, &command, track_output),
+            play::Serverbound::SetCommandBlock(edit) => self.edit_command_block(index, edit),
+            play::Serverbound::SetStructureBlock(edit) => self.edit_structure_block(index, &edit),
+            play::Serverbound::TagQuery {
+                transaction,
+                target,
+            } => self.answer_query(index, transaction, target),
+            play::Serverbound::TestInstance(edit) => {
+                commands::structures::instances::edit(self, index, *edit)
             }
+            play::Serverbound::SetTestBlock { pos, mode, message } => {
+                self.edit_test_block(index, pos, mode, message)
+            }
+            play::Serverbound::SetJigsawBlock(edit) => self.edit_jigsaw_block(index, *edit),
+            play::Serverbound::JigsawGenerate(ask) => self.generate_jigsaw(index, ask),
             play::Serverbound::SignUpdate { pos, lines, front } => {
                 self.finish_sign(index, pos, front, *lines)
             }
@@ -1799,11 +2444,39 @@ impl Game {
                     player.inventory.sync.select_bundle(slot, index);
                 }
             }
+            play::Serverbound::ContainerClick(_) if player.game_mode == GameMode::Spectator => {
+                let mut send = Player::sink(&player.out);
+                if let Some(container) = &mut player.open_container {
+                    if let Some(id) = container.vehicle_id() {
+                        if let Some(slot) = self.entities.by_id(id) {
+                            if slot.is_mob() {
+                                container.send_all(
+                                    &player.inventory,
+                                    &MountMenu::read(self.entities.mob(slot)),
+                                    &mut send,
+                                );
+                            } else {
+                                container.send_all(
+                                    &player.inventory,
+                                    self.entities.cargo(slot),
+                                    &mut send,
+                                );
+                            }
+                        }
+                    } else {
+                        container.send_all(&player.inventory, &self.world, &mut send);
+                    }
+                } else {
+                    player.inventory.send_all(&mut send);
+                }
+            }
             play::Serverbound::ContainerClick(click) => {
                 let trader_ok = self.trader_in_reach(index);
                 let vehicle = self.menu_vehicle(index);
                 let mut changed_mount = None;
                 let player = &mut self.players[index];
+                let valid = player.menu_valid(&self.world);
+                let before = player.inventory.worn();
                 let (result, workstation_use) = if let Some(container) =
                     player.open_container.as_mut()
                     && click.container_id == container.id()
@@ -1816,9 +2489,8 @@ impl Game {
                         | ContainerKind::Storage { .. }
                         | ContainerKind::Furnace { .. } => {
                             !player.vitals.is_dead()
-                                && player.game_mode != GameMode::Spectator
                                 && (container.vehicle_id().is_none() || vehicle.is_some())
-                                && container.still_valid(player.position, &self.world)
+                                && valid
                         }
                         ContainerKind::Merchant(_) => trader_ok,
                         _ => true,
@@ -1826,6 +2498,7 @@ impl Game {
                     if eligible {
                         let result = if let Some(slot) = vehicle.filter(|s| s.is_mob()) {
                             let mob = self.entities.mob_mut(slot);
+                            let before = ["saddle", "body"].map(|name| mob.equipment(name));
                             let mut menu = MountMenu::read(mob);
                             let result = container.click(
                                 &mut player.inventory,
@@ -1834,7 +2507,7 @@ impl Game {
                                 &mut Player::sink(&player.out),
                             );
                             if menu.write(mob) {
-                                changed_mount = Some(slot);
+                                changed_mount = Some((slot, before));
                             }
                             result
                         } else if let Some(slot) = vehicle {
@@ -1876,7 +2549,9 @@ impl Game {
                         None,
                     )
                 };
-                if let Some(slot) = changed_mount {
+                self.wardrobe_events(index, before);
+                if let Some((slot, before)) = changed_mount {
+                    self.mount_menu_events(slot, before);
                     self.sync_mount_equipment(slot);
                 }
                 if let Some(sound) = result.sound {
@@ -1945,6 +2620,12 @@ impl Game {
             }
             play::Serverbound::PlayerAction(action) => self.player_action(index, action),
             play::Serverbound::UseItemOn(packet) => self.use_item_on(index, packet),
+            play::Serverbound::SpectatorAction(target) => {
+                if let Some(id) = target {
+                    self.aim_camera(index, id);
+                }
+            }
+            play::Serverbound::TeleportToEntity(uuid) => self.spectator_jump(index, uuid),
             play::Serverbound::Attack(id) => {
                 if !self.use_knot(index, id, true) {
                     self.attack(index, id);
@@ -1957,10 +2638,15 @@ impl Game {
             play::Serverbound::Interact {
                 entity_id,
                 hand,
+                location,
                 secondary,
             } => {
                 self.set_sneaking(index, secondary);
-                self.interact_mob(index, entity_id, hand);
+                if !self.use_prop(index, entity_id, hand)
+                    && !self.use_stand(index, entity_id, hand, location)
+                {
+                    self.interact_mob(index, entity_id, hand);
+                }
             }
             play::Serverbound::UseItem(packet) => self.use_equipped_item(index, packet),
             play::Serverbound::PickItemFromBlock(packet) => self.pick_block(index, packet),
@@ -1974,6 +2660,7 @@ impl Game {
                 player.controls.input = input;
                 self.set_sneaking(index, input.shift());
                 if input.shift() {
+                    self.release_camera(index);
                     self.dismount(index);
                 }
             }
@@ -1994,17 +2681,57 @@ impl Game {
                 play::PlayerCommand::StopSprinting => self.set_sprinting(index, false),
                 _ => {}
             },
+            play::Serverbound::ChangeGameMode(mode) => {
+                if self.commands.permission(&self.shared, player.uuid) >= 2 {
+                    let conn = player.conn;
+                    commands::change_game_mode(self, index.into(), mode, [conn]);
+                }
+            }
+            play::Serverbound::LockDifficulty(locked) => {
+                if self.commands.permission(&self.shared, player.uuid) >= 2 {
+                    self.world.set_difficulty_locked(locked);
+                    self.send_difficulty();
+                }
+            }
+            play::Serverbound::ChangeDifficulty(id) => {
+                use glowberry_anvil::Difficulty;
+                if self.commands.permission(&self.shared, player.uuid) >= 2
+                    && !self.world.difficulty_locked()
+                    && let Some(&difficulty) = [
+                        Difficulty::Peaceful,
+                        Difficulty::Easy,
+                        Difficulty::Normal,
+                        Difficulty::Hard,
+                    ]
+                    .get(usize::from(id))
+                {
+                    self.change_difficulty(difficulty);
+                }
+            }
+            play::Serverbound::SetGameRule(entries) => self.handle_set_game_rule(index, entries),
             play::Serverbound::ClientCommand(play::ClientCommand::Respawn) => self.respawn(index),
             play::Serverbound::ClientCommand(play::ClientCommand::RequestStats) => {
                 let changes = player.statistics.take_changes();
                 player.send(&play::AwardStats(&changes));
             }
-            play::Serverbound::ClientCommand(_) => {}
+            play::Serverbound::ClientCommand(play::ClientCommand::RequestGameRules) => {
+                if self.commands.permission(&self.shared, player.uuid) >= 2 {
+                    self.send_game_rule_values(index);
+                } else {
+                    warn!(
+                        player = %player.name,
+                        "player tried to request game rule values without required permissions"
+                    );
+                }
+            }
             play::Serverbound::CustomPayload { channel, data } => {
                 let conn = player.conn;
                 self.guest_payload(conn, &channel, &data);
             }
-            play::Serverbound::ModList => {}
+            // The connection task answers for these.
+            play::Serverbound::ModList
+            | play::Serverbound::ResourcePack(_)
+            | play::Serverbound::CookieResponse => {}
             play::Serverbound::Other(id) => debug!(id, "unhandled play packet"),
         }
     }
@@ -2015,6 +2742,17 @@ impl Game {
         position: [f64; 3],
         rotation: [f32; 2],
         relative: [bool; 5],
+    ) {
+        self.teleport_player_with(index, position, rotation, relative, 0);
+    }
+
+    fn teleport_player_with(
+        &mut self,
+        index: usize,
+        position: [f64; 3],
+        rotation: [f32; 2],
+        relative: [bool; 5],
+        also: i32,
     ) {
         self.unseat(self.players[index].entity_id);
         if self.players[index].sleep.bed.is_some() {
@@ -2034,7 +2772,7 @@ impl Game {
             .enumerate()
             .fold(0, |flags, (index, set)| flags | (i32::from(set) << index));
         // Relative position also retains the client's velocity along that axis.
-        let relative_flags = relative_flags | ((relative_flags & 7) << 5);
+        let relative_flags = relative_flags | ((relative_flags & 7) << 5) | also;
         player.send_teleport(delta, angles, relative_flags);
         player.wind_origin = None;
         player.position = position;
@@ -2044,7 +2782,6 @@ impl Game {
         player.yaw = angles[0] + if relative[3] { previous[0] } else { 0.0 };
         player.pitch = (angles[1] + if relative[4] { previous[1] } else { 0.0 }).clamp(-90.0, 90.0);
         player.moved = true;
-        player.on_ground = true;
 
         let center = ChunkPos::containing(position[0], position[2]);
         if center != player.view.center {
@@ -2066,7 +2803,7 @@ impl Game {
         let player = &mut self.players[index];
         if sequence < 0 {
             let conn = player.conn;
-            self.leave(conn, Some("Network Protocol Error"));
+            self.leave(conn, Some(Text::plain("Network Protocol Error")));
             return;
         }
         player.ack = Some(player.ack.map_or(sequence, |ack| ack.max(sequence)));
@@ -2090,6 +2827,13 @@ impl Game {
             }
             PlayerActionKind::SwapItemWithOffhand if !spectator => {
                 player.inventory.swap_hands();
+                let stack = player.inventory.off_hand();
+                if inventory::equipment_slot(stack) == Some(glowberry_data::EquipmentSlot::Offhand)
+                    && let Some(sound) = inventory::equipment::sound(stack)
+                {
+                    let pos = player.position;
+                    self.entity_sound_from(sound.name(), pos, 1., 1., 7);
+                }
                 self.cancel_bow(index);
             }
             PlayerActionKind::Stab if !spectator => self.jab(index),
@@ -2110,7 +2854,7 @@ impl Game {
         let (min_y, max_y) = (self.world.min_y(), self.world.max_y());
         let hit = packet.hit;
         let pos = hit.pos;
-        let Some(player) = self.players.get(index) else {
+        let Some(player) = self.players.get_mut(index) else {
             return;
         };
         if !player.actor().can_reach(pos) {
@@ -2122,6 +2866,8 @@ impl Game {
             warn!(name = %player.name, ?location, ?pos, "rejected a click too far from its block");
             return;
         }
+        player.last_active = Instant::now();
+        let player = &*player;
         let too_high = || build_limit_message("build.tooHigh", max_y);
         let mut messages = Vec::new();
         let mut effects_out = Vec::new();
@@ -2137,13 +2883,10 @@ impl Game {
         }
         let can_use = messages.is_empty() && self.world.border().contains(pos);
         if can_use && player.game_mode == GameMode::Spectator {
-            let block = self.world.block(pos).block();
-            if crate::block_entity::StorageKind::for_block(block).is_some()
-                || crate::block_entity::furnace::FurnaceKind::from_id(block.name()).is_some()
-                || block.name() == "minecraft:beacon"
-            {
+            if self.world.command_block(pos).is_none() {
                 self.open_menu(index, pos);
             }
+            self.show_clicked(index, pos, hit.face);
             return;
         }
         let (index, handled) = if can_use && self.guest.is_some() {
@@ -2160,23 +2903,38 @@ impl Game {
         if can_use && !handled && self.use_navigation(index, pos, packet.hand) {
             return;
         }
+        if can_use && !handled && self.use_vault(index, pos, packet.hand) {
+            return;
+        }
         if can_use && !handled && self.place_cart(index, pos, packet.hand) {
             return;
         }
         if can_use && !handled && self.tie_fence(index, pos) {
             return;
         }
+        if can_use
+            && !handled
+            && glowberry_data::tags::block::ALL_SIGNS.contains(self.world.block(pos).block().0)
+        {
+            self.release_sign_editors();
+        }
+        if index >= self.players.len() {
+            return;
+        }
+        let operator = self.is_builder(index);
         let Game {
             players,
             world,
+            entities,
             rules,
             changes,
             ..
         } = self;
-        let Some(player) = players.get(index) else {
-            return;
+        let player = &players[index];
+        let actor = Actor {
+            operator,
+            ..player.actor()
         };
-        let actor = player.actor();
         let item = match packet.hand {
             Hand::Main => actor.main_hand,
             Hand::Off => actor.off_hand,
@@ -2189,22 +2947,21 @@ impl Game {
         let mut pass = false;
         let mut wear = 0;
         if can_use && !handled {
-            let obstacles: Vec<Aabb> = players.iter().map(Player::hitbox).collect();
+            let obstacles = obstacles(players, entities, pos);
             let before = world.block(pos);
-            let mut level = BlockWorld::new(world, rules, changes);
+            let mut level =
+                BlockWorld::new(world, rules, changes).with_entities(Present { entities, players });
             let result = block::use_item_on(&mut level, &actor, item, packet.hand, hit, &obstacles);
             if let UseResult::Placed(at) = result {
                 placed = Some(at);
-                if item.patch().is_some() {
-                    placed_stack = Some(item.clone());
-                }
+                placed_stack = item.patch().map(|_| item.clone());
                 if powder_bucket {
                     level.play_sound(
                         Some(actor.entity_id),
                         at,
                         "minecraft:item.bucket.empty_powder_snow",
                         1.0,
-                        1.0,
+                        0.8,
                     );
                 }
             }
@@ -2235,14 +2992,18 @@ impl Game {
                 overlay: true,
             });
         }
-        for pos in [pos, block::relative(pos, hit.face)] {
-            player.send(&BlockUpdate {
-                pos,
-                state: world.block(pos),
-            });
+        let held = item.clone();
+        if let Some(at) = placed {
+            self.furnish_block(at, placed_stack.as_ref(), operator);
+            let state = self.world.block(at);
+            if glowberry_data::tags::block::ALL_SIGNS.contains(state.block().0) {
+                // The editor needs its sign before the normal two click corrections.
+                self.players[index].send(&BlockUpdate { pos: at, state });
+                self.open_sign(index, at, true);
+            }
         }
+        self.show_clicked(index, pos, hit.face);
         if let Some((before, result)) = interaction {
-            let held = item.clone();
             self.players[index].statistics.interaction(&held, result);
             self.block_criteria(index, pos, before, &held, result);
         }
@@ -2261,16 +3022,16 @@ impl Game {
             } else {
                 self.players[index].inventory.consume(off_hand, 1);
             }
-            self.place_container(at, placed_stack.as_ref());
+            self.furnish_structure_block(index, at, placed_stack.as_ref());
         }
         self.apply_effects(effects_out);
-        if let Some(pos) = placed
-            && glowberry_data::tags::block::ALL_SIGNS.contains(self.world.block(pos).block().0)
-        {
-            self.open_sign(index, pos, true);
-        }
         if pass {
-            if self.place_wall_entity(index, pos, hit.face, packet.hand) {
+            if self.debug_stick(index, pos, packet.hand, false)
+                || self.place_wall_entity(index, pos, hit.face, packet.hand)
+                || self.place_cushion(index, hit, packet.hand)
+                || self.place_crystal(index, pos, packet.hand)
+                || self.place_stand(index, hit, packet.hand)
+            {
                 return;
             }
             let slot = bows::hand_slot(&self.players[index], packet.hand);
@@ -2298,23 +3059,39 @@ impl Game {
         }
     }
 
+    /// Sends a player the block they clicked and the one beyond, in case
+    /// their client guessed wrong.
+    fn show_clicked(&mut self, index: usize, pos: BlockPos, face: Direction) {
+        for pos in [pos, block::relative(pos, face)] {
+            let state = self.world.block(pos);
+            self.players[index].send(&BlockUpdate { pos, state });
+        }
+    }
+
     /// Pick block: the block's item into the hand, from the inventory or
     /// out of nowhere.
     fn pick_block(&mut self, index: usize, packet: PickItemFromBlock) {
-        let player = &mut self.players[index];
+        let player = &self.players[index];
         if !player.actor().can_reach(packet.pos) {
             return;
         }
         if self.world.loaded(ChunkPos::of_block(packet.pos)).is_none() {
             return;
         }
-        // Block entity data would come along with `include_data`; there are
-        // no block entities yet.
         let item = self.world.block(packet.pos).block().as_item();
-        let stack = ItemStack::new(item, 1, None);
+        let mut stack = ItemStack::new(item, 1, None);
         if stack.is_empty() {
             return;
         }
+        // Only these bring their data along so far. Vanilla gives a command
+        // block's to anyone in creative too, which shows them the command.
+        if packet.include_data && player.game_mode == GameMode::Creative {
+            stack = self.copy_structure_block(packet.pos, stack);
+            if self.is_builder(index) {
+                stack = self.copy_command_block(packet.pos, stack);
+            }
+        }
+        let player = &mut self.players[index];
         let selected = player.inventory.pick(stack);
         player.send(&SetHeldSlot(selected as i32));
         let Player { inventory, out, .. } = player;
@@ -2331,6 +3108,13 @@ impl Game {
         // Vanilla flushes block changes before player use. A stroke appears
         // in the next batch, whereas scheduled decay appears in this one.
         let batch = std::mem::take(&mut self.changes.chunks);
+        if let Some(pos) = self.changes.take_dropped() {
+            warn!(
+                "one block change set off more than max-chained-neighbor-updates allows. Skipped \
+                 the rest, starting at {}, {}, {}",
+                pos.x, pos.y, pos.z
+            );
+        }
         for pos in self.world.brush_previews.drain(..) {
             self.changes.record(pos, true);
         }
@@ -2412,32 +3196,69 @@ impl Game {
         }
     }
 
+    /// Fits everyone's view to a new `view-distance`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn view_distance_changed(&mut self) {
+        let distance = self.shared.config.view_distance.get();
+        self.broadcast(&play::SetChunkCacheRadius(distance.into()));
+        let here = self.dimension();
+        for dimension in Dimension::ALL {
+            if self.is_open(dimension) {
+                self.enter(dimension);
+                for index in 0..self.players.len() {
+                    let player = &self.players[index];
+                    let view = self.view_for(player.view.center, player.client.view_distance);
+                    self.set_view(index, view);
+                }
+            }
+        }
+        self.enter(here);
+    }
+
     fn set_view(&mut self, index: usize, view: View) {
         let player = &mut self.players[index];
         if view == player.view {
             return;
         }
-        player.view = view;
+        let previous = std::mem::replace(&mut player.view, view);
         self.views_changed = true;
-        for pos in player.chunks.update(view) {
+        self.retire_view |= !view.contains(previous.center);
+        for pos in player.chunks.update(previous, view) {
             player.send(&play::ForgetLevelChunk { x: pos.x, z: pos.z });
         }
     }
 
-    /// Feeds the status line, and the player list footer if it's on.
-    fn record_tick(&mut self, took: Duration) {
+    /// Counts work between ticks separately for the client's chart.
+    fn record_tick(&mut self, tick: Duration, tasks: Duration) {
+        self.send_chart(tick, tasks);
+        let took = tick + tasks;
         self.tick_times.record(took);
+        commands::diagnostics::record(self, took);
         if !self.shared.config.tab_stats {
             return;
         }
+        // Jitter can't show more than the server aims for.
+        let most = if self.pace.sprinting() {
+            f64::INFINITY
+        } else {
+            f64::from(self.pace.rate())
+        };
         let stats = self
             .tab_stats
             .get_or_insert_with(|| stats::TabStats::new(&self.world));
-        if let Some(footer) = stats.record(took, &self.world) {
+        if let Some(footer) = stats.record(took, &self.world, most) {
             self.broadcast(&play::TabList {
                 header: &Text::plain(""),
                 footer: &footer,
             });
+        }
+    }
+
+    /// Retire the old chunks before advancing time. Hopper cooldowns are
+    /// stored as deadlines until the chunk leaves the world.
+    fn retire_old_view(&mut self) {
+        if std::mem::take(&mut self.retire_view) {
+            self.unload_chunks();
         }
     }
 
@@ -2449,23 +3270,46 @@ impl Game {
             self.finish_plugin_reload();
         }
         self.ticks += 1;
+        tables::refill();
         if self.guest.is_some() {
             self.guest_tick_start();
         }
         // Vanilla ticks its levels in this order, the overworld first.
         self.enter(Dimension::Overworld);
-        self.world.tick();
+        self.advance_pace();
+        let still = self.pace.is_still();
+        if !still {
+            commands::functions::tick(self);
+        }
+        // The time goes out on the server's own count, even in a freeze, after the
+        // tick functions and before the game time advances.
+        if self.ticks.is_multiple_of(20) {
+            self.broadcast(&play::SetTime {
+                game_time: self.world.game_time(),
+                clocks: &[],
+            });
+        }
+        self.retire_old_view();
+        if still {
+            self.world.stand_still();
+        } else {
+            self.world.tick();
+        }
         let time = self.world.game_time();
         for dimension in Dimension::ALL {
             if dimension != Dimension::Overworld {
                 if !self.is_open(dimension) {
-                    self.world.tick_border(dimension, time);
+                    if !still {
+                        self.world.tick_border(dimension, time);
+                    }
                     continue;
                 }
                 self.enter(dimension);
-                self.world.tick_at(time);
-                if self.world.needs_end_exit() && !self.players.is_empty() {
-                    self.prepare_end_exit();
+                self.retire_old_view();
+                if still {
+                    self.world.stand_still();
+                } else {
+                    self.world.tick_at(time);
                 }
             }
             self.tick_dimension();
@@ -2475,21 +3319,27 @@ impl Game {
             // A join can leave the game thread in the newcomer's dimension.
             self.enter(dimension);
             self.finish_dimension_tick();
+            commands::functions::run_rewards(self);
         }
         self.finish_maps();
+        self.run_later();
         self.run_crossings();
         self.run_travels();
         if self.guest.is_some() {
             self.guest_tick_end();
         }
-        if self.autosave && self.ticks.is_multiple_of(AUTOSAVE_TICKS) {
-            self.save();
+        if self.ticks >= self.next_autosave {
+            self.next_autosave = self.ticks + self.autosave_ticks();
+            if self.autosave {
+                self.save();
+            }
         }
         self.enter(Dimension::Overworld);
         self.close_idle_dimensions();
-        if self.ticks.is_multiple_of(20 * 60) {
+        if self.status_at.elapsed() >= STATUS_INTERVAL {
+            self.status_at = Instant::now();
             let (chunks, entities) = self.totals();
-            // The minute before this tick.
+            // The minute before this tick, at the normal rate.
             let times = self.tick_times.summary();
             info!(
                 players = self.online(),
@@ -2507,14 +3357,17 @@ impl Game {
     /// One tick of the dimension the game thread is in, after its chunks
     /// have been installed.
     fn tick_dimension(&mut self) {
+        let still = self.pace.is_still();
         self.install_entities();
         self.finish_map_trades();
-        for (pos, storage) in self.world.finish_map_chests() {
+        let cast = tables::Cast::around(&self.players, &self.entities);
+        for (pos, storage) in self.world.finish_map_chests(cast) {
             for stack in storage.into_items() {
                 self.spawn_block_drop(pos, stack);
             }
         }
         for i in 0..self.players.len() {
+            self.settle_rewards(i);
             if let Some(pos) = self.players[i].waiting_chest.take()
                 && self.players[i].actor().can_reach(pos)
                 && self.players[i].open_container.is_none()
@@ -2524,23 +3377,53 @@ impl Game {
             }
         }
         if self.dimension() == Dimension::Overworld {
+            // Vanilla skips the night after the clocks and weather advance.
+            let step = if still {
+                crate::world::TimeWeatherStep::default()
+            } else {
+                self.world.step_time_and_weather()
+            };
             self.skip_night();
-            let step = self.world.step_time_and_weather();
             self.apply_time_weather(step);
             self.finish_joins();
             self.enter(Dimension::Overworld);
+            if !still {
+                commands::functions::run_scheduled(self);
+            }
         }
         self.send_light_updates();
-        self.run_scheduled_ticks();
-        self.spawn_natural_mobs();
-        self.run_random_ticks();
-        self.run_block_events();
-        self.tick_entities();
-        self.tick_lightning();
+        // What players did to containers since the last tick.
+        self.notify_container_changes();
+        if !still {
+            self.run_scheduled_ticks();
+            self.tick_raids();
+            self.spawn_natural_mobs();
+            self.run_random_ticks();
+            self.run_block_events();
+        }
+        if self.game_tests.is_some() {
+            self.tick_game_tests(still);
+        }
+        let prev_cramming = self.cramming_limit.replace(
+            self.world
+                .game_rules()
+                .get_int("minecraft:max_entity_cramming", 24),
+        );
+        if still {
+            self.tick_player_mounts();
+        } else {
+            self.tick_fight();
+            self.tick_entities();
+            self.tick_lightning();
+        }
+        for player in &mut self.players {
+            player.warnings.tick();
+        }
         for i in 0..self.players.len() {
             if self.players[i].credits_pending {
                 continue;
             }
+            self.world.blame(self.players[i].cause());
             self.tick_combat(i);
             self.players[i].tick_statistics(&self.entities);
             self.tick_sleep(i);
@@ -2551,39 +3434,33 @@ impl Game {
             self.tick_vitals(i);
             self.tick_player_use(i);
             self.tick_player_projectiles(i);
-            self.tick_player_contact(i);
+            if self.players[i].game_mode == GameMode::Spectator {
+                if self.players[i].camera.is_some() {
+                    self.follow_camera(i);
+                }
+            } else {
+                self.tick_player_contact(i);
+            }
+            self.push_player_entities(i);
             self.tick_player_footing(i);
             self.tick_player_bubbles(i);
             self.tick_portal(i);
             self.pick_up_items(i);
             self.pick_up_arrows(i);
         }
+        self.world.blame(Cause::default());
+        self.praise_sneaks();
+        self.cramming_limit = prev_cramming;
         self.pick_up_orbs();
         self.step_on_plates();
         self.sync_entities();
         self.sweep_entities();
         self.sync_orb_movement();
-        self.tick_block_entities();
-
-        // Others see movement once per tick, however many packets arrived.
-        for i in 0..self.players.len() {
-            if !std::mem::take(&mut self.players[i].moved) {
-                continue;
-            }
-            let player = &self.players[i];
-            let position = encode(&play::EntityPositionSync {
-                entity_id: player.entity_id,
-                path: play::PositionPath::Linear(player.position),
-                yaw: player.yaw,
-                pitch: player.pitch,
-                head_yaw: player.yaw,
-                on_ground: player.on_ground,
-            });
-            for other in self.players.iter().filter(|p| p.conn != player.conn) {
-                other.send_bytes(position.clone());
-            }
+        if !still {
+            self.tick_block_entities();
         }
 
+        self.sync_peers();
         self.release_sign_editors();
         self.send_block_changes();
         // Validate and sync open containers before syncing player inventories.
@@ -2592,7 +3469,7 @@ impl Game {
                 && self.players[i].open_container.as_ref().is_none_or(|c| {
                     let world = &self.world;
                     (c.vehicle_id().is_none() || self.menu_vehicle(i).is_some())
-                        && c.still_valid(self.players[i].position, world)
+                        && c.still_valid(&self.players[i].actor(), world)
                 });
             if !valid {
                 self.close_open_container(i, true);
@@ -2653,10 +3530,17 @@ impl Game {
         self.entities
             .portal_exits
             .retain(|&(_, expires)| expires > self.ticks);
-        let hold_exit = self.world.needs_end_exit() && !self.players.is_empty();
-        if std::mem::take(&mut self.views_changed) {
+        let fight = self.fight_view();
+        // Only one dolphin's search is out at a time.
+        let guide = self.entities.guides.values().find_map(Guide::load_view);
+        if self.entities.guide_view != guide {
+            self.entities.guide_view = guide;
+            self.views_changed = true;
+        }
+        let changed = std::mem::take(&mut self.views_changed) | self.world.forced.is_stale();
+        if self.world.plan_forced_loads() || changed {
             // Updating player views cancels pending loads outside them. Keep
-            // the chunks needed by pearls and cartographers too.
+            // the chunks needed by pearls, cartographers and dolphins too.
             let pearls = self
                 .entities
                 .player_pearls()
@@ -2666,40 +3550,61 @@ impl Game {
                 .iter()
                 .filter(|draw| draw.dimension == self.dimension())
                 .filter_map(|draw| draw.load_view());
+            let spectators = self.spectators_generate_chunks();
             let views = self
                 .players
                 .iter()
+                .filter(|player| player.loads_chunks(spectators))
                 .map(|player| player.view)
                 .chain(pearls)
                 .chain(self.entities.exit_views())
                 .chain(maps)
+                .chain(self.later.iter().flat_map(|c| c.views(self.dimension())))
+                .chain(
+                    self.game_tests
+                        .iter()
+                        .flat_map(|batch| batch.views(self.dimension())),
+                )
+                .chain(self.sleeping_joins())
+                .chain(guide)
                 .chain(self.world.chest_views());
-            // Keep outstanding fountain requests through player view changes.
-            let exit = hold_exit.then_some(View {
-                center: ChunkPos { x: 0, z: 0 },
-                radius: 1,
-            });
-            self.world.set_views(views.chain(exit).collect());
+            // Keep the fight's outstanding requests through player view changes.
+            let mut views: Vec<_> = views.chain(fight).collect();
+            if changed {
+                self.world.forced.refresh(&views);
+            }
+            views.extend(self.world.forced.load_views());
+            self.world.set_views(views);
         }
+        self.world.request_forced();
+        // No chunk changes between players. Release our references before unloading.
+        let mut shared = Vec::new();
         for i in 0..self.players.len() {
-            self.send_chunks(i);
+            self.send_chunks(i, &mut shared);
         }
+        drop(shared);
 
         let now = Instant::now();
         let mut timed_out = Vec::new();
+        let idle = u64::try_from(self.shared.config.player_idle_timeout.get()).unwrap_or(0);
+        let idle = Duration::from_secs(idle * 60);
         for player in &mut self.players {
             player.command_spam = (player.command_spam - 1).max(0);
             player.chat_spam = (player.chat_spam - 1).max(0);
             player.creative_drop_spam = player.creative_drop_spam.saturating_sub(1);
-            if player.floating_too_long(self.shared.config.allow_flight) {
-                timed_out.push((player.conn, "Flying is not enabled on this server"));
+            if player.floating_too_long(self.shared.config.allow_flight.get()) {
+                timed_out.push((player.conn, "multiplayer.disconnect.flying"));
+                continue;
+            }
+            if !idle.is_zero() && now - player.last_active > idle {
+                timed_out.push((player.conn, "multiplayer.disconnect.idling"));
                 continue;
             }
             if now - player.keep_alive_sent < KEEP_ALIVE_INTERVAL {
                 continue;
             }
             if player.keep_alive_pending.is_some() {
-                timed_out.push((player.conn, "Timed out"));
+                timed_out.push((player.conn, "disconnect.timeout"));
             } else {
                 let id = (now - self.started).as_millis() as i64;
                 player.keep_alive_pending = Some(id);
@@ -2708,21 +3613,11 @@ impl Game {
             }
         }
         for (conn, reason) in timed_out {
-            self.leave(conn, Some(reason));
+            self.leave(conn, Some(kick(reason)));
         }
 
         if self.ticks.is_multiple_of(20) {
-            self.unload_entities();
-            let (players, travels) = (&self.players, &self.travels);
-            let dimension = self.world.dimension();
-            self.world.unload_unless(|pos| {
-                players.iter().any(|p| p.view.contains(pos))
-                    || self.entities.held_by_pearl(pos)
-                    || self.entities.exit_views().any(|view| view.contains(pos))
-                    || (hold_exit && crate::world::EXIT_CHUNKS.contains(&pos))
-                    || self.crossings.iter().any(|trip| trip.holds(dimension, pos))
-                    || travels.iter().any(|travel| travel.holds(dimension, pos))
-            });
+            self.unload_chunks();
         }
         self.world.continue_save();
     }
@@ -2734,16 +3629,26 @@ impl Game {
     /// and the level's files are handed over now; the chunks follow a few
     /// a tick, each as it stands now (see `world/chunks.rs`).
     pub(crate) fn save(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.saved_in_pause();
+        self.notices.send("server/saving");
+        self.saving = true;
         let here = self.dimension();
         for dimension in Dimension::ALL {
             if self.is_open(dimension) {
                 self.enter(dimension);
                 self.flush_scores();
+                for index in 0..self.players.len() {
+                    self.settle_now(index);
+                }
                 self.save_players();
+                // As after a reload, a fed dolphin looks for its landmark anew.
+                self.entities.guides.clear();
                 self.save_entities();
                 self.world.begin_save();
             }
         }
+        self.entities_saved();
         self.world.save_level_files();
         self.enter(here);
     }
@@ -2754,7 +3659,18 @@ impl Game {
     /// its server thread until the writes are through. The autosave and a
     /// plain `save-all` never wait like this.
     pub(crate) fn save_and_flush(&mut self) {
+        // However long the disk takes, it isn't a hung tick.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.watch(Watched::end);
         self.save();
+        self.flush_dimensions();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.watch(Watched::begin);
+        self.drop_left_copies();
+    }
+
+    /// Waits until every dimension has written all it has been sent.
+    fn flush_dimensions(&mut self) {
         let here = self.dimension();
         let mut flushed = Vec::new();
         for dimension in Dimension::ALL {
@@ -2765,7 +3681,7 @@ impl Game {
         }
         self.enter(here);
         for flushed in flushed {
-            #[cfg(feature = "embedded")]
+            #[cfg(any(test, feature = "embedded"))]
             if self.world.is_embedded() {
                 flushed
                     .try_recv()
@@ -2793,15 +3709,18 @@ impl Game {
 
     /// Sends the next batch of chunks if the client is keeping up. Chunks
     /// still loading wait for a later tick; the nearest ready ones go first.
-    fn send_chunks(&mut self, index: usize) {
-        let player = &mut self.players[index];
-        let Player { chunks, out, .. } = player;
-        if chunks.pending.is_empty()
-            || chunks.batches_in_flight >= MAX_BATCHES_IN_FLIGHT
-            || !out.can_send_bulk()
+    fn send_chunks(&mut self, index: usize, shared: &mut Vec<(ChunkPos, Bytes)>) {
+        let more_players = index + 1 < self.players.len();
+        let player = &self.players[index];
+        if player.chunks.pending.is_empty()
+            || player.chunks.batches_in_flight >= MAX_BATCHES_IN_FLIGHT
+            || !player.out.can_send_bulk()
         {
             return;
         }
+        let load = player.game_mode != GameMode::Spectator || self.spectators_generate_chunks();
+        let player = &mut self.players[index];
+        let Player { chunks, out, .. } = player;
         let count = (chunks.chunks_per_tick.floor() as i32).max(1);
         let mut batch_size = 0;
         let mut batch_bytes = 0usize;
@@ -2812,7 +3731,12 @@ impl Game {
             }
             i -= 1;
             let pos = chunks.pending[i];
-            if let Some(chunk) = self.world.chunk(pos) {
+            let chunk = if load {
+                self.world.chunk(pos)
+            } else {
+                self.world.loaded(pos)
+            };
+            if let Some(chunk) = chunk {
                 if batch_size == 0 {
                     out.send(encode(&play::ChunkBatchStart));
                 }
@@ -2824,7 +3748,19 @@ impl Game {
                     }
                     _ => {
                         self.chunk_cache_misses += 1;
-                        let body = encode(&ChunkPacket { pos, chunk });
+                        // Reuse a body another player encoded this tick
+                        // before paying for serialization again.
+                        let body = if let Some((_, body)) = shared.iter().find(|(at, _)| *at == pos)
+                        {
+                            body.clone()
+                        } else {
+                            let body = encode(&ChunkPacket { pos, chunk });
+                            // Bound both the search and the bytes held for disjoint views.
+                            if more_players && shared.len() < 32 && body.len() <= 128 * 1024 {
+                                shared.push((pos, body.clone()));
+                            }
+                            body
+                        };
                         if self.chunk_packet_cache_bytes + body.len() > CHUNK_PACKET_CACHE_CAP {
                             self.chunk_packet_cache.clear();
                             self.chunk_packet_cache_bytes = 0;
@@ -2841,20 +3777,39 @@ impl Game {
                 };
                 batch_bytes += packet.len();
                 out.send(packet);
-                chunks.pending.remove(i);
-                chunks.sent.insert(pos);
+                chunks.sent_chunk(i);
                 batch_size += 1;
             }
         }
         // Ask for the rest too, so the IO thread can work ahead.
-        for &pos in &chunks.pending[..i] {
-            self.world.chunk(pos);
+        if load {
+            for &pos in &chunks.pending[..i] {
+                self.world.chunk(pos);
+            }
         }
         if batch_size != 0 {
             chunks.batches_in_flight += 1;
             out.send(encode(&play::ChunkBatchFinished { batch_size }));
         }
     }
+}
+
+/// The boxes a player's new block at or beside `pos` must stay clear of.
+fn obstacles(players: &[Player], entities: &Entities, pos: BlockPos) -> Vec<Aabb> {
+    let near = Aabb {
+        min: [pos.x, pos.y, pos.z].map(|v| f64::from(v) - 1.0),
+        max: [pos.x, pos.y, pos.z].map(|v| f64::from(v) + 3.0),
+    };
+    let mut boxes: Vec<_> = players
+        .iter()
+        .filter(|player| player.game_mode != GameMode::Spectator)
+        .map(Player::hitbox)
+        .collect();
+    entities.visit_sections(&near, |slot| {
+        let bounds = entities.blocks_building(slot);
+        boxes.extend(bounds.filter(|bounds| crate::entity::intersects(bounds, &near)));
+    });
+    boxes
 }
 
 /// Sends `level_event`s to players within 64 blocks, and sounds to those
@@ -2871,6 +3826,19 @@ fn send_effects(players: &[Player], rng: &mut Rng, effects: impl IntoIterator<It
                 sound.seed = rng.next_u64() as i64;
                 let range = 16.0 * f64::from(sound.volume.max(1.0));
                 (except, encode(&sound), sound.position, range)
+            }
+            Effect::NamedNote { pos, name } => {
+                let at = [pos.x, pos.y, pos.z].map(|axis| f64::from(axis) + 0.5);
+                let body = encode(&play::Sound {
+                    id: &name,
+                    fixed_range: None,
+                    source: glowberry_protocol::packets::block::Sound::RECORDS,
+                    position: at,
+                    volume: 3.,
+                    pitch: 1.,
+                    seed: rng.next_u64() as i64,
+                });
+                (None, body, at, 48.)
             }
             Effect::PotInsert(pos) => {
                 let at = [
@@ -2923,11 +3891,16 @@ fn send_effects(players: &[Player], rng: &mut Rng, effects: impl IntoIterator<It
             Effect::ScheduleTick { .. }
             | Effect::ScheduleFluid { .. }
             | Effect::Drops { .. }
+            | Effect::EntityDrops { .. }
             | Effect::DropItem { .. }
+            | Effect::CarvedDrop { .. }
+            | Effect::FaceDrop { .. }
             | Effect::LiftEntities { .. }
             | Effect::FallingBlock { .. }
             | Effect::PrimeTnt { .. }
             | Effect::Dispense { .. }
+            | Effect::Command { .. }
+            | Effect::Structure { .. }
             | Effect::HarvestHive { .. }
             | Effect::OpenMenu { .. }
             | Effect::SwapShelves { .. }
@@ -2936,9 +3909,12 @@ fn send_effects(players: &[Player], rng: &mut Rng, effects: impl IntoIterator<It
             | Effect::CopperGolem { .. }
             | Effect::BuildWither { .. }
             | Effect::BuildDefender { .. }
+            | Effect::Hatch { .. }
             | Effect::UseRespawnBlock { .. }
             | Effect::AwardStat { .. }
+            | Effect::CausedEvent { .. }
             | Effect::EatCake { .. }
+            | Effect::Shrieked(_)
             | Effect::ChangeHeldItem { .. } => {
                 continue;
             }
@@ -2973,23 +3949,115 @@ fn is_placement_attempt(item: &ItemStack, mobs: &crate::entity::mob::MobRegistry
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod admin;
     mod archaeology;
     mod border;
+    mod command_blocks;
+    mod cubes;
+    mod decor;
+    mod displays;
+    mod events;
     mod fluids;
+    mod footsteps;
+    mod gamerules;
+    mod mannequins;
     mod paintings;
+    mod peers;
+    mod rivers;
     mod scoreboard;
+    mod selectors;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod settings;
     #[cfg(not(target_arch = "wasm32"))]
     mod signed_chat;
+    mod springs;
+    mod stands;
+    mod status;
     pub(super) mod storage;
+    mod streams;
+    mod structure_blocks;
+    mod surface;
     mod workstations;
     mod writing;
     use super::*;
     use crate::net::{OutboundReceiver, play_channel};
     use entity_chunks::tests::{TestWorld, open_game};
 
-    fn join_reader(game: &mut Game, conn: ConnId, name: &str) -> OutboundReceiver {
+    #[test]
+    fn chunk_queue_after_a_partial_batch() {
+        let pos = |x, z| ChunkPos { x, z };
+        let view = View {
+            center: pos(0, 0),
+            radius: 2,
+        };
+        let mut chunks = ChunkSender::new(view);
+        let sent = [view.center, pos(-2, 0)];
+        chunks.pending.retain(|p| !sent.contains(p));
+        chunks.sent.extend(sent);
+
+        let moved = View {
+            center: pos(1, 0),
+            ..view
+        };
+        assert_eq!(chunks.update(view, moved), [pos(-2, 0)]);
+        assert_eq!(chunks.pending.len() + 1, moved.chunks().count());
+        for p in moved.chunks() {
+            assert_eq!(chunks.pending.contains(&p), p != view.center);
+        }
+        // Equidistant survivors keep their old delivery order.
+        let next: Vec<_> = chunks.pending.iter().rev().take(4).copied().collect();
+        assert_eq!(next, [pos(1, 0), pos(1, 1), pos(1, -1), pos(2, 0)]);
+
+        let far = View {
+            center: pos(100, 0),
+            ..view
+        };
+        assert_eq!(chunks.update(moved, far), [view.center]);
+        assert_eq!(chunks.pending, ChunkSender::new(far).pending);
+    }
+
+    /// A game for the network's tests to join over a socket.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) struct Joinable {
+        game: Game,
+        _dir: tempfile::TempDir,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Joinable {
+        pub(crate) fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            Self {
+                game: open_game(dir.path()),
+                _dir: dir,
+            }
+        }
+
+        pub(crate) fn shared(&self) -> Arc<Shared> {
+            self.game.shared.clone()
+        }
+
+        /// The connections of the players in the world.
+        pub(crate) fn conns(&self) -> Vec<ConnId> {
+            self.game.all_players().map(|p| p.conn).collect()
+        }
+
+        /// Handles joins and packets for as long as it is polled.
+        pub(crate) async fn run(&mut self, events: &Receiver<Event>) {
+            while self.game.handle_queued(events) {
+                self.game.world.tick();
+                self.game.finish_joins();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        pub(crate) fn shutdown(self) {
+            self.game.shutdown();
+        }
+    }
+
+    pub(super) fn join_reader(game: &mut Game, conn: ConnId, name: &str) -> OutboundReceiver {
         let (out, reader) = play_channel();
         game.join(
             Joining {
@@ -3006,7 +4074,7 @@ mod tests {
         reader
     }
 
-    fn joined_game() -> (TestWorld, Game, OutboundReceiver) {
+    pub(super) fn joined_game() -> (TestWorld, Game, OutboundReceiver) {
         let dir = TestWorld(
             std::env::temp_dir().join(format!("glowberry-play-limits-{}", Uuid::new_v4())),
         );
@@ -3025,6 +4093,153 @@ mod tests {
             Ok(None),
         );
         (dir, game, packets)
+    }
+
+    fn queued_join(conn: ConnId, uuid: Uuid, name: &str) -> (Event, OutboundReceiver) {
+        let (out, reader) = play_channel();
+        (
+            Event::Join(Joining {
+                conn,
+                ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                uuid,
+                name: name.into(),
+                properties: vec![],
+                client: ClientInformation::default(),
+                out,
+            }),
+            reader,
+        )
+    }
+
+    fn finish_join(game: &mut Game, conn: ConnId) {
+        let mut wait = crate::world::wait::Wait::new("queued join");
+        while game.locate(conn).is_none() {
+            assert!(game.joining.iter().any(|j| j.conn == conn));
+            wait.on_world(&game.world);
+            game.world.tick();
+            game.finish_joins();
+        }
+    }
+
+    #[test]
+    fn leave_frees_a_full_server_slot_before_the_next_join() {
+        let (_dir, mut game, _alice) = joined_game();
+        game.shared.config.max_players.set(1);
+        let (join, _bob) = queued_join(2, Uuid::new_v4(), "bob");
+        game.receive(Event::Leave { conn: 1 });
+        game.receive(join);
+        game.finish_input();
+        finish_join(&mut game, 2);
+        assert_eq!(game.online(), 1);
+    }
+
+    #[test]
+    fn reconnect_sees_the_last_queued_inventory_swap() {
+        use glowberry_protocol::{
+            item::HashedStack,
+            packets::inventory::{ContainerClick, ContainerInput},
+        };
+        let (_dir, mut game, alice) = joined_game();
+        commands::console(&mut game, "item replace entity alice hotbar.1 with stone");
+        let (join, _next) = queued_join(2, game.players[0].uuid, "alice");
+        game.receive(Event::Packet {
+            conn: 1,
+            packet: play::Serverbound::ContainerClick(ContainerClick {
+                container_id: 0,
+                state_id: game.players[0].inventory.sync.state_id,
+                slot: 37,
+                button: 0,
+                input: ContainerInput::Swap,
+                changed_slots: Default::default(),
+                carried_item: HashedStack::from_stack(&ItemStack::EMPTY).unwrap(),
+            }),
+            permit: alice.try_admit(64).unwrap(),
+        });
+        game.receive(Event::Leave { conn: 1 });
+        game.receive(join);
+        game.finish_input();
+        finish_join(&mut game, 2);
+        assert!(!game.players[0].inventory.main_hand().is_empty());
+    }
+
+    #[test]
+    fn suggestions_answer_before_the_tick() {
+        let (_dir, mut game, mut reader) = joined_game();
+        while reader.try_recv().is_ok() {}
+        game.receive(Event::Packet {
+            conn: 1,
+            packet: play::Serverbound::CommandSuggestion {
+                id: 1,
+                command: "/li".into(),
+            },
+            permit: reader.try_admit(64).unwrap(),
+        });
+        assert!(reader.try_recv().unwrap().windows(4).any(|w| w == b"list"));
+    }
+
+    #[test]
+    fn commands_see_the_slot_before_queued_input_even_across_client_ticks() {
+        let (_dir, mut game, reader) = joined_game();
+        let uuid = game.players[0].uuid;
+        game.shared.admin.write().unwrap().op(uuid, "alice".into());
+        let (send, events) = std::sync::mpsc::channel();
+        for packet in [
+            play::Serverbound::SetCarriedItem(1),
+            play::Serverbound::ClientTickEnd,
+            play::Serverbound::ChatCommand(
+                "item replace entity @s weapon.mainhand with stone".into(),
+            ),
+            play::Serverbound::SetCarriedItem(2),
+        ] {
+            send.send(Event::Packet {
+                conn: 1,
+                packet,
+                permit: reader.try_admit(64).unwrap(),
+            })
+            .unwrap();
+        }
+        drop(send);
+        assert!(!game.handle_queued(&events));
+        let inventory = &mut game.players[0].inventory;
+        assert_eq!(inventory.selected(), 2);
+        assert!(inventory.main_hand().is_empty());
+        inventory.select(0);
+        assert!(!inventory.main_hand().is_empty());
+    }
+
+    #[test]
+    fn signed_commands_keep_chat_order_and_unsigned_commands_answer_first() {
+        use play::Serverbound::{Chat, ChatCommand, SignedCommand};
+        let (_dir, mut game, mut reader) = joined_game();
+        let message = |text: &str| {
+            Box::new(play::ChatInput {
+                text: text.into(),
+                ..Default::default()
+            })
+        };
+        let reply = "commands.list.players";
+        for (command, labels) in [
+            (ChatCommand("list".into()), [reply, "first", "second"]),
+            (SignedCommand(message("list")), ["first", reply, "second"]),
+        ] {
+            for packet in [Chat(message("first")), command, Chat(message("second"))] {
+                game.receive(Event::Packet {
+                    conn: 1,
+                    packet,
+                    permit: reader.try_admit(64).unwrap(),
+                });
+            }
+            game.finish_input();
+            let observed: Vec<_> = std::iter::from_fn(|| reader.try_recv().ok())
+                .filter_map(|body| {
+                    labels
+                        .iter()
+                        .copied()
+                        .find(|label| body.windows(label.len()).any(|w| w == label.as_bytes()))
+                })
+                .collect();
+            assert_eq!(observed, labels);
+        }
     }
 
     #[test]
@@ -3075,6 +4290,61 @@ mod tests {
         game.finish_dimension_tick();
         drop_stack(&mut game);
         assert_eq!(game.entities.len(), 76);
+    }
+
+    #[test]
+    fn chunk_batches_share_only_this_ticks_data_and_respect_backpressure() {
+        let (_dir, mut game, mut alice) = joined_game();
+        let mut bob = join_reader(&mut game, 2, "bob");
+        let mut slow = join_reader(&mut game, 3, "slow");
+        drop(join_reader(&mut game, 4, "gone"));
+        let pos = game.players[0].view.center;
+        entity_chunks::tests::load(&mut game, pos);
+        for player in &mut game.players {
+            player.chunks.chunks_per_tick = 1.0;
+        }
+        game.players[2].out.send(Bytes::from(vec![0; 1024 * 1024]));
+
+        let first_chunk = |reader: &mut OutboundReceiver| {
+            let mut packets = std::iter::from_fn(|| reader.try_recv().ok());
+            let start = encode(&play::ChunkBatchStart);
+            packets.find(|p| *p == start).unwrap();
+            let body = packets.next().unwrap();
+            assert_eq!(
+                packets.next().unwrap(),
+                encode(&play::ChunkBatchFinished { batch_size: 1 })
+            );
+            body
+        };
+        game.finish_dimension_tick();
+        let a = first_chunk(&mut alice);
+        let b = first_chunk(&mut bob);
+        assert_eq!(
+            a,
+            encode(&ChunkPacket {
+                pos,
+                chunk: game.world.chunk(pos).unwrap()
+            })
+        );
+        assert_eq!(a.as_ptr(), b.as_ptr());
+        assert!(game.players[2].chunks.sent.is_empty());
+        assert!(game.players[3].chunks.sent.is_empty());
+
+        while slow.try_recv().is_ok() {}
+        game.world.set_block(
+            BlockPos::new(pos.x * 16, 100, pos.z * 16),
+            glowberry_data::block::STONE,
+        );
+        game.finish_dimension_tick();
+        let c = first_chunk(&mut slow);
+        assert_ne!(a, c);
+        assert_eq!(
+            c,
+            encode(&ChunkPacket {
+                pos,
+                chunk: game.world.chunk(pos).unwrap()
+            })
+        );
     }
 
     #[test]

@@ -23,7 +23,7 @@
 //! same way.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -42,15 +42,17 @@ use crate::player_data::Statistics;
 use glowberry_anvil::{ChunkData, GameRules, LevelData, PlayerData, WeatherData, WorldClocks};
 #[cfg(not(target_arch = "wasm32"))]
 use glowberry_anvil::{Compression, Compressor};
-#[cfg(feature = "embedded")]
+#[cfg(any(test, feature = "embedded"))]
 mod inline;
-#[cfg(not(feature = "embedded"))]
+#[cfg(not(any(test, feature = "embedded")))]
 pub(super) use glowberry_anvil::RegionStorage;
 use glowberry_data::villagers::MapTarget;
 use glowberry_light::Height;
 use glowberry_protocol::packets::block::BlockPos;
-#[cfg(feature = "embedded")]
+#[cfg(any(test, feature = "embedded"))]
 pub(super) use inline::RegionStorage;
+#[cfg(test)]
+pub(super) use inline::work_done;
 use tracing::{debug, error};
 
 use crate::entity::mob::MobRegistry;
@@ -60,11 +62,12 @@ use super::generation::{EncodedSave, SaveJob};
 use super::{
     Dimension, View,
     chunk::{Chunk, ChunkPos},
+    entity_homes::Homes,
     entity_storage::{EntityRead, EntityStorage, EntityWrite},
-    flat::FlatGenerator,
-    generation::{Done, Pool, Terrain},
+    generation::{Done, Pool, Quick, Terrain},
     maps,
     pipeline::{Pipeline, Stage, Stored},
+    poi,
     storage::{self, Status},
     timing,
 };
@@ -82,7 +85,7 @@ pub(super) fn write_region(
     return storage.write(pos.x, pos.z, bytes);
     #[cfg(not(target_arch = "wasm32"))]
     {
-        #[cfg(feature = "embedded")]
+        #[cfg(any(test, feature = "embedded"))]
         let RegionStorage::Disk(storage) = storage else {
             return storage.write(pos.x, pos.z, bytes);
         };
@@ -98,7 +101,7 @@ pub(super) fn write_region_with(
     pos: ChunkPos,
     bytes: &[u8],
 ) -> glowberry_anvil::Result<()> {
-    #[cfg(feature = "embedded")]
+    #[cfg(any(test, feature = "embedded"))]
     let RegionStorage::Disk(storage) = storage else {
         return storage.write(pos.x, pos.z, bytes);
     };
@@ -112,7 +115,7 @@ fn write_compressed_region(
     pos: ChunkPos,
     compressed: &[u8],
 ) -> glowberry_anvil::Result<()> {
-    #[cfg(feature = "embedded")]
+    #[cfg(any(test, feature = "embedded"))]
     let RegionStorage::Disk(storage) = storage else {
         unreachable!("compressed writes only run for disk storage");
     };
@@ -121,7 +124,7 @@ fn write_compressed_region(
 
 #[cfg(not(target_arch = "wasm32"))]
 fn disk_compression(storage: &RegionStorage) -> Option<Compression> {
-    #[cfg(feature = "embedded")]
+    #[cfg(any(test, feature = "embedded"))]
     let RegionStorage::Disk(storage) = storage else {
         return None;
     };
@@ -129,7 +132,8 @@ fn disk_compression(storage: &RegionStorage) -> Option<Compression> {
 }
 
 pub enum Request {
-    Load(ChunkPos),
+    Load(ChunkPos, Vec<(ChunkPos, Arc<glowberry_light::BorderFaces>)>),
+    Unloaded(Vec<ChunkPos>),
     #[cfg(not(target_arch = "wasm32"))]
     OrderedBatch(Vec<ChunkPos>),
     /// The benchmark owns this world until the next flush.
@@ -143,12 +147,23 @@ pub enum Request {
         /// Held if the chunk is a copy of one still loaded.
         copy: Option<Reserved>,
     },
+    /// A save or an unload: every UUID that is still about and the pass's
+    /// number, then the writes, then the end.
+    BeginEntities(Vec<u128>, u64),
+    ProbeEntities(ChunkPos, Sender<bool>),
     SaveEntities(ChunkPos, Box<EntityWrite>),
+    EndEntities,
+    /// Every entity and player write of this full save has been sent.
+    EntitiesSaved(u64),
+    #[cfg(not(target_arch = "wasm32"))]
+    Protect(&'static str),
     File(LevelFile),
     LoadMap(i32),
     RemoveMapFrame(i32, BlockPos),
     CheckLodestone(BlockPos),
+    FindPoints(poi::Batch),
     MapWork(maps::Work),
+    Structures(super::structures::Errand),
     InspectMap(Box<maps::Locate>, ChunkPos),
     MapReference(Box<maps::Candidate>, MapTarget, Sender<maps::Reference>),
     /// The dimension's portal blocks, as `portals.dat` should hold them.
@@ -170,8 +185,13 @@ pub enum Request {
     /// A chunk save finished serialising and compressing on a worker thread.
     #[cfg(not(target_arch = "wasm32"))]
     EncodedSave(EncodedSave),
-    /// A finished chunk completed interior pre-lighting on a worker thread.
-    Prelit(ChunkPos, Box<Chunk>),
+    /// A finished chunk completed neighbourhood pre-lighting on a worker thread.
+    Prelit(
+        ChunkPos,
+        u64,
+        Box<[Option<Box<Chunk>>; 9]>,
+        Option<Arc<glowberry_light::BorderFaces>>,
+    ),
     /// A corridor reaches into an already finished or unborrowed chunk.
     #[cfg(not(target_arch = "wasm32"))]
     FindCaveSpider(Vec<[i32; 3]>, Option<[i32; 3]>, Sender<bool>),
@@ -189,6 +209,8 @@ pub enum Request {
     /// closes, so a test can look at what is waiting for it.
     #[cfg(test)]
     Pause(Sender<()>, Receiver<()>),
+    #[cfg(test)]
+    Crash,
 }
 
 /// One of the level's files, as it should stand on disk.
@@ -244,9 +266,9 @@ impl LevelFile {
                 ),
             ),
             Self::EndFight(data) => (
-                super::end_exit::FILE,
+                super::dragon_fight::FILE,
                 glowberry_anvil::world_state::write_saved_data(
-                    &world.join(super::end_exit::FILE),
+                    &world.join(super::dragon_fight::FILE),
                     data,
                     glowberry_data::WORLD_VERSION,
                 ),
@@ -408,14 +430,25 @@ impl Saves {
     }
 }
 
+/// What the game still has to do for a chunk it is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrival {
+    /// It has been in the game before.
+    Saved,
+    /// New, from a [`Quick`] generator, with every block as it should be. It
+    /// needs its first entities and the bonus chest.
+    Whole,
+    /// New, with its terrain and features complete. As [`Self::Whole`], and
+    /// the game settles its shapes and adds any original mobs too.
+    Decorated,
+}
+
 pub enum Loaded {
     Chunk {
         pos: ChunkPos,
         chunk: Box<Chunk>,
         entities: Result<Option<Box<EntityRead>>, ()>,
-        /// Its terrain and features are complete. The game settles light
-        /// and adds any original mobs before saving it at full status.
-        promote: bool,
+        arrival: Arrival,
     },
     /// The chunk is on disk but can't be used. It must not be overwritten.
     Failed(ChunkPos),
@@ -448,7 +481,7 @@ enum Driver {
     Benchmark,
     #[cfg(not(target_arch = "wasm32"))]
     Thread(JoinHandle<bool>),
-    #[cfg(feature = "embedded")]
+    #[cfg(any(test, feature = "embedded"))]
     Inline(Box<inline::Inline>),
 }
 
@@ -469,29 +502,40 @@ impl Io {
     /// Starts the IO thread, and with it `threads` worldgen threads if the
     /// terrain needs them.
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(test, expect(clippy::too_many_arguments))]
     pub fn start(
         world: PathBuf,
         dimension: Dimension,
         terrain: Terrain,
+        seed: i64,
         threads: usize,
         mobs: Arc<MobRegistry>,
+        homes: Homes,
+        #[cfg(test)] inline: bool,
     ) -> Self {
+        #[cfg(test)]
+        if inline {
+            return Self::on_this_thread(world, dimension, terrain, seed, mobs, homes);
+        }
         let (requests, requests_rx) = channel();
         let (loaded_tx, loaded) = channel();
         let done = requests.clone();
         let copies = Copies::default();
         let waiting = copies.clone();
+        let zoom_seed = glowberry_terrain::zoom_seed(seed);
         let thread = std::thread::Builder::new()
             .name("chunk-io".into())
             .spawn(move || {
+                let _guard = IoGuard(dimension, homes.failure.clone());
                 let folder = dimension.folder(&world);
                 let regions = folder.join("region");
                 let worker = Worker::new(
                     world,
                     dimension,
-                    RegionStorage::new(regions, Compression::default(), MAX_OPEN_REGIONS),
-                    EntityStorage::new(&folder, mobs),
+                    RegionStorage::new(regions, homes.regions, MAX_OPEN_REGIONS),
+                    EntityStorage::new(&folder, mobs, homes),
                     Generation::new(terrain, threads, done),
+                    zoom_seed,
                     waiting,
                     loaded_tx,
                 );
@@ -528,6 +572,7 @@ impl Io {
     /// queued to write stay queued.
     #[cfg(test)]
     pub fn pause(&self) -> Sender<()> {
+        assert!(!self.is_inline(), "only an IO thread can be held up");
         let (paused, is_paused) = channel();
         let (resume, resumed) = channel();
         self.requests
@@ -566,7 +611,7 @@ impl Io {
     pub fn flush(&mut self) -> Receiver<()> {
         let (done, flushed) = channel();
         self.send(Request::Flush(done));
-        #[cfg(feature = "embedded")]
+        #[cfg(any(test, feature = "embedded"))]
         if let Some(driver) = self.inline() {
             driver.flush();
         }
@@ -578,7 +623,13 @@ impl Io {
     }
 
     fn dequeued(loaded: &Loaded) {
-        if matches!(loaded, Loaded::Chunk { promote: true, .. }) {
+        if matches!(
+            loaded,
+            Loaded::Chunk {
+                arrival: Arrival::Decorated,
+                ..
+            }
+        ) {
             timing::PROMOTION.leave();
         }
     }
@@ -615,15 +666,32 @@ impl Io {
                     false
                 })
             }
-            #[cfg(feature = "embedded")]
+            #[cfg(any(test, feature = "embedded"))]
             Driver::Inline(driver) => driver.finish(self.loaded, time),
+        }
+    }
+}
+
+/// Wake the listener on unwind, including during startup and shutdown.
+#[cfg(not(target_arch = "wasm32"))]
+struct IoGuard(Dimension, tokio::sync::watch::Sender<bool>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for IoGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            error!(
+                dimension = self.0.id(),
+                "chunk IO thread stopped unexpectedly, stopping server"
+            );
+            self.1.send_replace(true);
         }
     }
 }
 
 /// How the IO thread makes chunks the world doesn't have.
 enum Generation {
-    Flat(FlatGenerator),
+    Quick(Quick),
     Staged(Box<Pipeline>),
 }
 
@@ -633,7 +701,7 @@ impl Generation {
             (Some(staged), _) => {
                 Self::Staged(Box::new(Pipeline::new(Pool::start(staged, threads, done))))
             }
-            (None, Terrain::Flat(flat)) => Self::Flat(flat),
+            (None, Terrain::Quick(quick)) => Self::Quick(quick),
             (None, _) => unreachable!("every other terrain is staged"),
         }
     }
@@ -661,7 +729,12 @@ struct Worker {
     storage: RegionStorage,
     entities: EntityStorage,
     generation: Generation,
+    /// Biome zoom seed for converting `--forceUpgrade` retrogen chunks.
+    zoom_seed: i64,
     pending: HashMap<ChunkPos, Pending>,
+    /// Neither an older disk copy nor fresh terrain can replace a full
+    /// chunk whose last write failed. Only a successful full save clears it.
+    failed_full: HashSet<ChunkPos>,
     /// Update a start once the chunk with its chest or spawner is on disk.
     placed_rooms: HashMap<ChunkPos, Vec<ChunkPos>>,
     /// Spawners whose chunks are still waiting to be written.
@@ -676,6 +749,15 @@ struct Worker {
     in_flight_writes: usize,
     /// Finished chunks currently being pre-lit on worker threads.
     in_flight_prelights: usize,
+    /// Sequence number for the next chunk handed off to pre-lighting.
+    next_prelight_seq: u64,
+    /// Next sequence number to promote, preserving handoff order so a chunk
+    /// never overtakes an already handed-off neighbour.
+    next_promote_seq: u64,
+    /// Pre-lit chunks waiting for an earlier handoff to finish pre-lighting.
+    ready_prelights: std::collections::BTreeMap<u64, (ChunkPos, Box<Chunk>)>,
+    /// Reusable relighter when pre-lighting runs inline without worker threads.
+    relighter: Option<glowberry_light::Relighter>,
     /// Requests received while waiting for in-flight saves during a flush.
     #[cfg(not(target_arch = "wasm32"))]
     deferred: VecDeque<Request>,
@@ -692,18 +774,24 @@ struct Worker {
     /// At most one failed border snapshot per dimension, retried on the next save.
     #[cfg(not(target_arch = "wasm32"))]
     retry_borders: Vec<LevelFile>,
+    #[cfg(not(target_arch = "wasm32"))]
+    unreadable: Vec<&'static str>,
+    /// The latest failed snapshot, including mounts that left with a player.
+    pending_players: HashMap<u128, Box<PlayerData>>,
     /// Sticky through flush and shutdown, including writes of unloaded chunks.
     failed: bool,
     loaded: Sender<Loaded>,
 }
 
 impl Worker {
+    #[cfg_attr(not(target_arch = "wasm32"), expect(clippy::too_many_arguments))]
     fn new(
         #[cfg(not(target_arch = "wasm32"))] world: PathBuf,
         dimension: Dimension,
         storage: RegionStorage,
         entities: EntityStorage,
         generation: Generation,
+        zoom_seed: i64,
         copies: Copies,
         loaded: Sender<Loaded>,
     ) -> Self {
@@ -718,7 +806,9 @@ impl Worker {
             storage,
             entities,
             generation,
+            zoom_seed,
             pending: HashMap::new(),
+            failed_full: HashSet::new(),
             placed_rooms: HashMap::new(),
             cave_spawners: HashMap::new(),
             order: VecDeque::new(),
@@ -727,6 +817,10 @@ impl Worker {
             #[cfg(not(target_arch = "wasm32"))]
             in_flight_writes: 0,
             in_flight_prelights: 0,
+            next_prelight_seq: 0,
+            next_promote_seq: 0,
+            ready_prelights: std::collections::BTreeMap::new(),
+            relighter: None,
             #[cfg(not(target_arch = "wasm32"))]
             deferred: VecDeque::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -737,6 +831,9 @@ impl Worker {
             written: 0,
             #[cfg(not(target_arch = "wasm32"))]
             retry_borders: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            unreadable: Vec::new(),
+            pending_players: HashMap::new(),
             failed: false,
             loaded,
         }
@@ -810,7 +907,9 @@ impl Worker {
                         pipeline.order = super::pipeline::Order::Live;
                         self.stop_generating(&requests);
                     }
+                    self.retry_storage(None);
                     self.flush_writes(&requests);
+                    self.sync_regions();
                     let _ = done.send(());
                     continue;
                 }
@@ -842,7 +941,7 @@ impl Worker {
     fn max_in_flight_writes(&self) -> usize {
         match &self.generation {
             Generation::Staged(pipeline) => (pipeline.max_threads() * 2).min(64),
-            Generation::Flat(_) => 0,
+            Generation::Quick(_) => 0,
         }
     }
 
@@ -873,9 +972,9 @@ impl Worker {
             let has_rooms = self
                 .pending
                 .get(&pos)
-                .is_some_and(|entry| storage::has_room_start(&entry.chunk));
+                .is_some_and(|entry| storage::has_room_start(pos, &entry.chunk));
             if has_rooms {
-                // Rare stronghold/fortress/mineshaft roots check disk room progress.
+                // Structure starts with distant pieces check progress on disk.
                 self.write_next();
                 continue;
             }
@@ -896,6 +995,17 @@ impl Worker {
             };
             if let Generation::Staged(pipeline) = &self.generation {
                 pipeline.submit_save(job);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Waits for writes that `sync-chunk-writes=false` let through.
+    fn sync_regions(&mut self) {
+        for result in [self.storage.sync(), self.entities.sync()] {
+            if let Err(error) = result {
+                tracing::error!(%error, "could not wait for chunks to reach the disk");
+                self.failed = true;
             }
         }
     }
@@ -951,7 +1061,7 @@ impl Worker {
             chunks.push((done.pos.x, done.pos.z, bytes.as_slice()));
         }
         let storage = &mut self.storage;
-        #[cfg(feature = "embedded")]
+        #[cfg(any(test, feature = "embedded"))]
         let RegionStorage::Disk(storage) = storage else {
             unreachable!("only disk saves use encoders");
         };
@@ -966,17 +1076,20 @@ impl Worker {
     }
 
     fn save_unclaimed(&mut self, requests: &Receiver<Request>, inbox: Receiver<Loaded>, time: i64) {
+        self.retry_storage(None);
         self.stop_generating(requests);
         for loaded in inbox.try_iter() {
             if let Loaded::Chunk {
                 pos,
                 mut chunk,
-                promote,
+                arrival,
                 ..
             } = loaded
+                // The next start makes it again, with all it comes with.
+                && arrival != Arrival::Whole
                 && chunk.needs_saving(time)
             {
-                let stage = promote.then_some(Stage::Decorated);
+                let stage = (arrival == Arrival::Decorated).then_some(Stage::Decorated);
                 self.queue_write(pos, chunk, time, stage, None);
             }
         }
@@ -1004,8 +1117,74 @@ impl Worker {
                 .is_some_and(|entry| entry.copy.is_some())
     }
 
+    /// The same queue receives the read failure before any replacement.
+    /// A failed copy leaves the guard armed for the next write.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn may_replace(&mut self, request: &Request) -> bool {
+        if self.unreadable.is_empty() {
+            return true;
+        }
+        let (file, level) = match request {
+            Request::File(LevelFile::GameRules(_)) => ("data/minecraft/game_rules.dat", true),
+            Request::File(LevelFile::Clocks(_)) => ("data/minecraft/world_clocks.dat", true),
+            Request::File(LevelFile::Weather(_)) => ("data/minecraft/weather.dat", true),
+            Request::SaveDimensionData(file, _) => (*file, false),
+            Request::SavePortals(_) => (super::portals::FILE, false),
+            _ => return true,
+        };
+        let Some(index) = self.unreadable.iter().position(|&path| path == file) else {
+            return true;
+        };
+        let path = if level {
+            self.world.join(file)
+        } else {
+            self.dimension.folder(&self.world).join(file)
+        };
+        if !crate::files::keep_copy(&path) {
+            return false;
+        }
+        self.unreadable.swap_remove(index);
+        true
+    }
+
+    /// A failed logout has no live player to send the file again. Store it
+    /// before checking whether this save can retire spare entity copies.
+    fn retry_storage(&mut self, save: Option<u64>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.pending_players.is_empty() {
+            self.pending_players.retain(|&uuid, data| {
+                if data.write(&self.world, uuid).is_err() {
+                    return true;
+                }
+                self.entities.player_saved(data);
+                false
+            });
+            if self.pending_players.is_empty() {
+                self.pending_players.shrink_to_fit();
+            }
+        }
+        if let Some(save) = save
+            && self.pending_players.is_empty()
+        {
+            self.entities.reached(save);
+        }
+        self.failed |= !self.entities.retry();
+    }
+
     fn handle(&mut self, request: Request) {
-        #[cfg(feature = "embedded")]
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.may_replace(&request) {
+            self.failed = true;
+            return;
+        }
+        // Files held in memory can't fail to write.
+        #[cfg(any(test, feature = "embedded"))]
+        if let Request::SavePlayer { data, .. } = &request
+            && self.storage.memory().is_some()
+        {
+            self.entities.player_saved(data);
+        }
+        #[cfg(any(test, feature = "embedded"))]
         let request = match self.storage.handle_file(request, &self.loaded) {
             Some(request) => request,
             None => return,
@@ -1024,14 +1203,19 @@ impl Worker {
                     pipeline.order = super::pipeline::Order::Ordered;
                 }
                 for pos in positions {
-                    self.handle(Request::Load(pos));
+                    self.handle(Request::Load(pos, Vec::new()));
                 }
             }
-            Request::MapWork(work) => {
-                if let Generation::Staged(pipeline) = &self.generation {
-                    pipeline.map_work(work);
+            Request::MapWork(work) => match (&self.generation, work) {
+                (Generation::Staged(pipeline), work) => pipeline.map_work(work),
+                (Generation::Quick(quick), maps::Work::Biome(search)) => {
+                    search.uniform(quick.biome());
                 }
-            }
+                (Generation::Quick(quick), maps::Work::Structure(layout)) => {
+                    layout.run(|plan, seed| quick.lay_out(plan, seed));
+                }
+                _ => {}
+            },
             Request::InspectMap(mut search, pos) => {
                 // Unloaded, spent starts go straight back to the next cell.
                 // A live chunk may have changed since its last save.
@@ -1064,9 +1248,15 @@ impl Worker {
             }
             Request::CheckLodestone(at) => {
                 let pos = ChunkPos::of_block(at);
+                let partials = match &self.generation {
+                    Generation::Staged(pipeline) => Some(pipeline.as_ref()),
+                    Generation::Quick(_) => None,
+                };
                 let found = read(
                     &mut self.storage,
                     &self.pending,
+                    partials,
+                    self.zoom_seed,
                     pos,
                     self.height,
                     &timing::READS,
@@ -1080,7 +1270,26 @@ impl Worker {
                 });
                 let _ = self.loaded.send(Loaded::Lodestone(at, found));
             }
-            Request::Load(pos) => {
+            Request::FindPoints(batch) => {
+                let partials = match &self.generation {
+                    Generation::Staged(pipeline) => Some(pipeline.as_ref()),
+                    Generation::Quick(_) => None,
+                };
+                batch.run(|pos| {
+                    read(
+                        &mut self.storage,
+                        &self.pending,
+                        partials,
+                        self.zoom_seed,
+                        pos,
+                        self.height,
+                        &timing::READS,
+                    )
+                    .ok()
+                    .flatten()
+                });
+            }
+            Request::Load(pos, diagonals) => {
                 if let Some(loaded) = self.load(pos) {
                     self.failed |= matches!(
                         loaded,
@@ -1092,6 +1301,17 @@ impl Worker {
                     );
                     // The game thread only goes away at shutdown.
                     let _ = self.loaded.send(loaded);
+                } else if let Generation::Staged(pipeline) = &mut self.generation {
+                    for (corner, faces) in diagonals {
+                        pipeline.remember_border(corner, faces);
+                    }
+                }
+            }
+            Request::Unloaded(positions) => {
+                if let Generation::Staged(pipeline) = &mut self.generation {
+                    for pos in positions {
+                        pipeline.released(pos);
+                    }
                 }
             }
             Request::Views(views) => {
@@ -1111,11 +1331,16 @@ impl Worker {
                 self.queue_write(pos, chunk, time, None, copy);
             }
             Request::SaveEntities(pos, write) => {
-                if let Err(e) = self.entities.save(pos, *write) {
-                    self.failed = true;
-                    error!(x = pos.x, z = pos.z, "saving entity chunk: {e}");
-                }
+                self.failed |= !self.entities.save(pos, *write);
             }
+            Request::ProbeEntities(pos, reply) => {
+                let _ = reply.send(self.entities.readable(pos));
+            }
+            Request::BeginEntities(live, pass) => self.entities.begin(live, pass),
+            Request::EndEntities => self.failed |= !self.entities.end(),
+            Request::EntitiesSaved(save) => self.retry_storage(Some(save)),
+            #[cfg(not(target_arch = "wasm32"))]
+            Request::Protect(file) => self.unreadable.push(file),
             #[cfg(not(target_arch = "wasm32"))]
             Request::File(file) => {
                 if matches!(file, LevelFile::Level(_)) {
@@ -1159,6 +1384,8 @@ impl Worker {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
+            Request::Structures(errand) => errand.run(&*self.world),
+            #[cfg(not(target_arch = "wasm32"))]
             Request::LoadMap(id) => {
                 let _ = self
                     .loaded
@@ -1166,7 +1393,10 @@ impl Worker {
             }
             #[cfg(not(target_arch = "wasm32"))]
             Request::LoadPlayer { conn, uuid } => {
-                let data = PlayerData::read(&self.world, uuid).map_err(|e| e.to_string());
+                let data = match self.pending_players.get(&uuid) {
+                    Some(pending) => Ok(Some((**pending).clone())),
+                    None => PlayerData::read(&self.world, uuid).map_err(|e| e.to_string()),
+                };
                 let statistics = Statistics::read(&self.world, uuid);
                 let advancements = Box::new(crate::advancements::Saved::read(&self.world, uuid));
                 let _ = self.loaded.send(Loaded::Player(PlayerRead {
@@ -1191,14 +1421,23 @@ impl Worker {
                     self.failed = true;
                     error!(uuid = %uuid::Uuid::from_u128(uuid), "saving player statistics: {e}");
                 }
-                if let Err(e) = data.write(&self.world, uuid) {
-                    self.failed = true;
-                    error!(uuid = %uuid::Uuid::from_u128(uuid), "saving player data: {e}");
+                match data.write(&self.world, uuid) {
+                    Ok(()) => {
+                        self.pending_players.remove(&uuid);
+                        self.entities.player_saved(&data);
+                    }
+                    Err(e) => {
+                        self.failed = true;
+                        if self.pending_players.insert(uuid, data).is_none() {
+                            error!(uuid = %uuid::Uuid::from_u128(uuid), "saving player data: {e}");
+                        }
+                    }
                 }
             }
             #[cfg(target_arch = "wasm32")]
             Request::File(_)
             | Request::LoadMap(_)
+            | Request::Structures(_)
             | Request::RemoveMapFrame(..)
             | Request::SaveDimensionData(..)
             | Request::SavePortals(_)
@@ -1209,23 +1448,32 @@ impl Worker {
             Request::Generated(done) => self.generated(done),
             #[cfg(not(target_arch = "wasm32"))]
             Request::EncodedSave(done) => self.finish_encoded(done),
-            Request::Prelit(pos, chunk) => {
+            Request::Prelit(pos, seq, region, border) => {
                 self.in_flight_prelights -= 1;
-                self.promote_chunk(pos, chunk);
+                let chunk = match &mut self.generation {
+                    Generation::Staged(pipeline) => pipeline.return_prelight(pos, *region, border),
+                    Generation::Quick(_) => unreachable!(),
+                };
+                self.finish_prelight(seq, pos, chunk);
             }
             #[cfg(not(target_arch = "wasm32"))]
             Request::FindCaveSpider(spots, claim, reply) => {
                 self.find_cave_spider(spots, claim, reply)
             }
             Request::Flush(done) => {
+                self.retry_storage(None);
                 while !self.order.is_empty() {
                     self.write_next();
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                self.sync_regions();
                 // The game thread may have stopped waiting.
                 let _ = done.send(());
             }
             #[cfg(not(target_arch = "wasm32"))]
             Request::Shutdown { .. } => unreachable!("handled by run"),
+            #[cfg(test)]
+            Request::Crash => panic!("injected IO panic"),
             #[cfg(test)]
             Request::Pause(paused, resume) => {
                 let _ = paused.send(());
@@ -1300,6 +1548,11 @@ impl Worker {
         stage: Option<Stage>,
         copy: Option<Reserved>,
     ) {
+        if stage.is_none()
+            && let Generation::Staged(pipeline) = &mut self.generation
+        {
+            pipeline.saving_full(pos);
+        }
         let is_copy = copy.is_some();
         #[cfg(not(target_arch = "wasm32"))]
         let generation = {
@@ -1342,51 +1595,154 @@ impl Worker {
     /// game what is finished and saves or drops partial chunks no longer
     /// needed.
     fn advance(&mut self) {
-        let Generation::Staged(pipeline) = &mut self.generation else {
-            return;
-        };
-        let (storage, pending, height) = (&mut self.storage, &self.pending, self.height);
-        let (finished, partials) = timing::COORDINATION.measure(|| {
-            let finished = pipeline.pump(&mut |pos| {
-                stored(storage, pending, pos, height).unwrap_or_else(|()| {
-                    self.failed = true;
-                    Stored::Full
+        loop {
+            let Generation::Staged(pipeline) = &mut self.generation else {
+                return;
+            };
+            let (storage, pending, zoom_seed, height) = (
+                &mut self.storage,
+                &self.pending,
+                self.zoom_seed,
+                self.height,
+            );
+            let mut finished = timing::COORDINATION.measure(|| {
+                pipeline.pump(&mut |pos| {
+                    if self.failed_full.contains(&pos) {
+                        return Stored::Full;
+                    }
+                    stored(storage, pending, zoom_seed, pos, height).unwrap_or_else(|()| {
+                        self.failed = true;
+                        Stored::Full
+                    })
                 })
             });
-            (finished, pipeline.sweep())
-        });
-        for (pos, chunk) in finished {
-            // A partial may still be queued from before generation resumed.
-            if let Some(old) = self.pending.remove(&pos) {
-                timing::WRITES.leave();
-                if !old.dispatched {
-                    self.order.retain(|&queued| queued != pos);
+            for (pos, region, borders) in &mut finished {
+                let pos = *pos;
+                for (index, wall) in super::pipeline::around(pos, 1).enumerate() {
+                    if region[index].is_some()
+                        || borders[index].is_some()
+                        || self.failed_full.contains(&wall)
+                    {
+                        continue;
+                    }
+                    let dx = wall.x - pos.x;
+                    let dz = wall.z - pos.z;
+                    let cardinal = dx == 0 || dz == 0;
+                    if cardinal {
+                        // A loaded wall settles directly before population.
+                        if pipeline.handed_off(wall) {
+                            continue;
+                        }
+                    } else if region[3 + index % 3].is_none() && region[1 + index / 3 * 3].is_none()
+                    {
+                        // A diagonal can only reach the centre through a
+                        // partial in its row or column during pre-lighting.
+                        continue;
+                    }
+                    let queued = pending.get(&wall).filter(|entry| entry.stage.is_none());
+                    if !cardinal && queued.is_none() && pipeline.unsaved(wall) {
+                        continue;
+                    }
+                    let centre = region[4].as_mut().unwrap();
+                    let light = super::population::PopulationLight::needs_border(centre, dx, dz);
+                    if let Some(entry) = queued {
+                        if cardinal {
+                            centre.remember_support(pos, |other| {
+                                (other == wall).then_some(&entry.chunk)
+                            });
+                        }
+                        if light && entry.chunk.light.has_levels() {
+                            borders[index] = Some(Arc::new(glowberry_light::BorderFaces::saved(
+                                &*entry.chunk,
+                                height,
+                                super::population::PopulationLight::border_sections(centre),
+                            )));
+                        }
+                    } else if cardinal || light {
+                        match remember_saved_wall(storage, centre, pos, wall, light) {
+                            Ok(border) => borders[index] = border.map(Arc::new),
+                            Err(error) => {
+                                self.failed = true;
+                                log_load_failure(wall, &error);
+                            }
+                        }
+                    }
                 }
             }
-            if let Generation::Staged(pipeline) = &self.generation
-                && pipeline.prelight
-            {
-                self.in_flight_prelights += 1;
-                pipeline.submit_prelight(pos, chunk);
-                continue;
+            let mut ran_inline = false;
+            for (pos, mut region, borders) in finished {
+                // A partial may still be queued from before generation resumed.
+                if let Some(old) = self.pending.remove(&pos) {
+                    timing::WRITES.leave();
+                    if !old.dispatched {
+                        self.order.retain(|&queued| queued != pos);
+                    }
+                }
+                let seq = self.next_prelight_seq;
+                self.next_prelight_seq += 1;
+                let needs_light = !region[4].as_ref().unwrap().light.is_lit();
+                if let Generation::Staged(pipeline) = &self.generation
+                    && pipeline.prelight
+                    && needs_light
+                {
+                    self.in_flight_prelights += 1;
+                    pipeline.submit_prelight(pos, seq, region, borders);
+                    continue;
+                }
+                let centre_border = if needs_light {
+                    Some(Arc::new(super::generation::prelight_region(
+                        &mut region,
+                        &borders,
+                        &mut self.relighter,
+                    )))
+                } else {
+                    None
+                };
+                let chunk = match &mut self.generation {
+                    Generation::Staged(pipeline) => {
+                        pipeline.return_prelight(pos, *region, centre_border)
+                    }
+                    Generation::Quick(_) => unreachable!(),
+                };
+                self.finish_prelight(seq, pos, chunk);
+                ran_inline = true;
             }
-            self.promote_chunk(pos, chunk);
+            if !ran_inline {
+                let partials = timing::COORDINATION.measure(|| match &mut self.generation {
+                    Generation::Staged(pipeline) => pipeline.sweep(),
+                    Generation::Quick(_) => Vec::new(),
+                });
+                for (pos, chunk, stage) in partials {
+                    self.queue_write(pos, chunk, 0, Some(stage), None);
+                }
+                break;
+            }
         }
-        for (pos, chunk, stage) in partials {
-            self.queue_write(pos, chunk, 0, Some(stage), None);
+    }
+
+    fn finish_prelight(&mut self, seq: u64, pos: ChunkPos, chunk: Box<Chunk>) {
+        if seq == self.next_promote_seq {
+            self.promote_chunk(pos, chunk);
+            self.next_promote_seq += 1;
+            while let Some((pos, chunk)) = self.ready_prelights.remove(&self.next_promote_seq) {
+                self.promote_chunk(pos, chunk);
+                self.next_promote_seq += 1;
+            }
+        } else {
+            self.ready_prelights.insert(seq, (pos, chunk));
         }
     }
 
     fn promote_chunk(&mut self, pos: ChunkPos, mut chunk: Box<Chunk>) {
         chunk.dirty = true;
         chunk.bump_revision();
-        let entities = timing::READS.measure(|| self.entities.load(pos));
+        let entities = timing::READS.measure(|| self.entities.load(pos, None));
         self.failed |= entities.is_err();
         let loaded = Loaded::Chunk {
             pos,
             chunk,
             entities,
-            promote: true,
+            arrival: Arrival::Decorated,
         };
         timing::PROMOTION.enter();
         let _ = self.loaded.send(loaded);
@@ -1417,9 +1773,15 @@ impl Worker {
                 match request {
                     Request::Generated(done) => self.generated(done),
                     Request::EncodedSave(done) => self.finish_encoded(done),
-                    Request::Prelit(pos, chunk) => {
+                    Request::Prelit(pos, seq, region, border) => {
                         self.in_flight_prelights -= 1;
-                        self.promote_chunk(pos, chunk);
+                        let chunk = match &mut self.generation {
+                            Generation::Staged(pipeline) => {
+                                pipeline.return_prelight(pos, *region, border)
+                            }
+                            Generation::Quick(_) => unreachable!(),
+                        };
+                        self.finish_prelight(seq, pos, chunk);
                     }
                     Request::FindCaveSpider(spots, claim, reply) => {
                         self.find_cave_spider(spots, claim, reply)
@@ -1439,15 +1801,24 @@ impl Worker {
 
     /// The chunk from disk, or `None` if it is being generated.
     fn load(&mut self, pos: ChunkPos) -> Option<Loaded> {
+        if self.failed_full.contains(&pos) {
+            return Some(Loaded::Failed(pos));
+        }
         if let Generation::Staged(pipeline) = &mut self.generation
             && pipeline.has_partial(pos)
         {
             pipeline.want(pos, Stored::Absent);
             return None;
         }
+        let partials = match &self.generation {
+            Generation::Staged(pipeline) => Some(pipeline.as_ref()),
+            Generation::Quick(_) => None,
+        };
         let mut result = read(
             &mut self.storage,
             &self.pending,
+            partials,
+            self.zoom_seed,
             pos,
             self.height,
             &timing::READS,
@@ -1457,6 +1828,9 @@ impl Worker {
                 chunk,
                 saved_rooms(&mut self.storage, &mut self.failed),
             );
+            if let Some(saved) = &mut chunk.retained {
+                chunk.dirty |= self.finish_saved_ruins(pos, &mut saved.extra);
+            }
         }
         if let Generation::Staged(pipeline) = &mut self.generation {
             let stored = match result {
@@ -1464,7 +1838,10 @@ impl Worker {
                 Ok(None) if pipeline.handed_off(pos) => return Some(Loaded::Failed(pos)),
                 Ok(None) => Stored::Absent,
                 Ok(Some(chunk)) => match storage::status(&chunk) {
-                    Status::Full => return Some(self.with_entities(pos, chunk)),
+                    Status::Full => {
+                        pipeline.loaded(pos);
+                        return Some(self.saved_chunk(pos, chunk));
+                    }
                     _ if pipeline.handed_off(pos) => return Some(Loaded::Failed(pos)),
                     status => for_generation(chunk, status),
                 },
@@ -1481,27 +1858,35 @@ impl Worker {
                         "showing a chunk vanilla hasn't finished generating"
                     );
                 }
-                Some(self.with_entities(pos, chunk))
+                Some(self.saved_chunk(pos, chunk))
             }
             Ok(None) => {
-                let Generation::Flat(flat) = &self.generation else {
+                let Generation::Quick(quick) = &self.generation else {
                     unreachable!("staged generation is handled above")
                 };
-                let mut chunk = flat.generate();
+                let mut saved = Vec::new();
+                let ids = matches!(quick, Quick::Debug(_)).then_some(&mut saved);
+                let entities = timing::READS.measure(|| self.entities.load(pos, ids));
+                let mut chunk = quick.generate(pos, &saved);
                 chunk.dirty = true;
                 chunk.bump_revision();
-                Some(self.with_entities(pos, Box::new(chunk)))
+                Some(Loaded::Chunk {
+                    pos,
+                    chunk: Box::new(chunk),
+                    entities,
+                    arrival: Arrival::Whole,
+                })
             }
             Err(()) => Some(Loaded::Failed(pos)),
         }
     }
 
-    fn with_entities(&mut self, pos: ChunkPos, chunk: Box<Chunk>) -> Loaded {
+    fn saved_chunk(&mut self, pos: ChunkPos, chunk: Box<Chunk>) -> Loaded {
         Loaded::Chunk {
             pos,
             chunk,
-            entities: timing::READS.measure(|| self.entities.load(pos)),
-            promote: false,
+            entities: timing::READS.measure(|| self.entities.load(pos, None)),
+            arrival: Arrival::Saved,
         }
     }
 
@@ -1536,7 +1921,7 @@ impl Worker {
             }
             write_compressed_region(&mut self.storage, done.pos, &bytes).map_err(|e| e.to_string())
         });
-        self.after_write(done.pos, &entry.chunk, entry.stage, result);
+        self.after_write(done.pos, entry.stage, result);
     }
 
     fn write_next(&mut self) {
@@ -1551,16 +1936,13 @@ impl Worker {
             .expect("queued writes are pending");
         debug!(partial = entry.stage.is_some(), "chunk write");
         self.written += 1;
-        let result = if storage::has_room_start(&entry.chunk) {
+        let result = if storage::has_room_start(pos, &entry.chunk) {
             let mut data = timing::SERIALISE.measure(|| match entry.stage {
                 None => storage::save(pos, &entry.chunk, entry.time),
                 Some(stage) => storage::save_generating(pos, &entry.chunk, stage, entry.time),
             });
             // The game thread may have loaded the start before a distant room finished.
-            storage::finish_saved_rooms(
-                &mut data,
-                saved_rooms(&mut self.storage, &mut self.failed),
-            );
+            self.finish_saved_structures(pos, &mut data);
             timing::SERIALISE
                 .measure(|| data.to_bytes())
                 .and_then(|bytes| {
@@ -1608,18 +1990,18 @@ impl Worker {
                     .map_err(|e| e.to_string())
             }
         };
-        self.after_write(pos, &entry.chunk, entry.stage, result);
+        self.after_write(pos, entry.stage, result);
     }
 
-    fn after_write(
-        &mut self,
-        pos: ChunkPos,
-        chunk: &Chunk,
-        stage: Option<Stage>,
-        result: Result<(), String>,
-    ) {
+    fn after_write(&mut self, pos: ChunkPos, stage: Option<Stage>, result: Result<(), String>) {
         match result {
             Ok(()) => {
+                if stage.is_none() {
+                    self.failed_full.remove(&pos);
+                    if let Generation::Staged(pipeline) = &mut self.generation {
+                        pipeline.full_saved(pos);
+                    }
+                }
                 if stage != Some(Stage::Terrain) {
                     self.cave_spawners.remove(&pos);
                 }
@@ -1635,15 +2017,12 @@ impl Worker {
                         }
                     }
                 }
-                if stage.is_none()
-                    && matches!(storage::status(chunk), Status::Full)
-                    && let Generation::Staged(pipeline) = &mut self.generation
-                {
-                    pipeline.full_saved(pos);
-                }
             }
             Err(e) => {
                 self.failed = true;
+                if stage.is_none() {
+                    self.failed_full.insert(pos);
+                }
                 error!(x = pos.x, z = pos.z, "saving chunk: {e}");
             }
         }
@@ -1651,6 +2030,7 @@ impl Worker {
 
     fn busy_chunk(&self, pos: ChunkPos) -> bool {
         self.pending.contains_key(&pos)
+            || self.failed_full.contains(&pos)
             || matches!(&self.generation, Generation::Staged(p) if p.has_partial(pos) || p.handed_off(pos))
     }
 
@@ -1677,16 +2057,30 @@ impl Worker {
             None if candidate.starts.is_empty() => return Ok(maps::Reference::Load),
             None => storage::map_chunk(candidate),
         };
-        let Some(start) = map_start(&mut data, target) else {
+        let Some((id, start)) = map_start(&mut data, target) else {
             return Ok(maps::Reference::Taken);
         };
         if target.skip_known {
             start.insert("references", 1);
+            storage::normalise_starts(&mut data.extra);
             data.to_bytes()
                 .and_then(|bytes| write_region(&mut self.storage, pos, &bytes))
                 .map_err(|e| e.to_string())?;
         }
-        Ok(maps::Reference::Available)
+        Ok(maps::Reference::Available(id))
+    }
+
+    fn finish_saved_structures(&mut self, root: ChunkPos, data: &mut ChunkData) -> bool {
+        let rooms =
+            storage::finish_saved_rooms(data, saved_rooms(&mut self.storage, &mut self.failed));
+        self.finish_saved_ruins(root, &mut data.extra) || rooms
+    }
+
+    fn finish_saved_ruins(&mut self, root: ChunkPos, extra: &mut glowberry_nbt::Compound) -> bool {
+        let mut chunks = SavedRoomChunks::new(&mut self.storage, &mut self.failed);
+        storage::finish_ruins(root, extra, |at, index| {
+            storage::ruin_height(&chunks.get(at)?.extra, root, index)
+        })
     }
 
     fn refresh_rooms(&mut self, root: ChunkPos) -> Result<(), String> {
@@ -1704,8 +2098,8 @@ impl Worker {
         else {
             return Ok(());
         };
-        if storage::finish_saved_rooms(&mut data, saved_rooms(&mut self.storage, &mut self.failed))
-        {
+        if self.finish_saved_structures(root, &mut data) {
+            storage::normalise_starts(&mut data.extra);
             timing::SERIALISE
                 .measure(|| data.to_bytes())
                 .and_then(|bytes| write_region(&mut self.storage, root, &bytes))
@@ -1715,17 +2109,20 @@ impl Worker {
     }
 }
 
-fn map_start(data: &mut ChunkData, target: MapTarget) -> Option<&mut glowberry_nbt::Compound> {
+fn map_start(
+    data: &mut ChunkData,
+    target: MapTarget,
+) -> Option<(&'static str, &mut glowberry_nbt::Compound)> {
     let starts = data
         .extra
         .compound_mut("structures")?
         .compound_mut("starts")?;
-    let id = target.structures.iter().find(|id| {
+    let id = *target.structures.iter().find(|id| {
         starts
             .compound(id)
             .is_some_and(|s| maps::usable(s, id, target.skip_known))
     })?;
-    starts.compound_mut(id)
+    Some((id, starts.compound_mut(id)?))
 }
 
 fn saved_rooms<'a>(
@@ -1786,11 +2183,51 @@ const TRIM_AFTER_WRITES: usize = 64;
 #[cfg(not(target_arch = "wasm32"))]
 const SAVE_SETTLE: Duration = Duration::from_secs(2);
 
+fn read_borders(
+    storage: &mut RegionStorage,
+    pending: &HashMap<ChunkPos, Pending>,
+    partials: Option<&Pipeline>,
+    pos: ChunkPos,
+    height: Height,
+) -> storage::NeighbourBorders {
+    let mut borders = storage::NeighbourBorders::new(height);
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            if dx == 0 && dz == 0 {
+                continue;
+            }
+            let npos = ChunkPos {
+                x: pos.x + dx,
+                z: pos.z + dz,
+            };
+            if let Some(entry) = pending.get(&npos) {
+                borders.fill_from_chunk(dx, dz, &entry.chunk);
+            } else if let Some(chunk) = partials.and_then(|p| p.partial_chunk(npos)) {
+                borders.fill_from_chunk(dx, dz, chunk);
+            } else if let Ok(Some(bytes)) = storage.read(npos.x, npos.z) {
+                borders.fill_from_bytes(dx, dz, &bytes);
+            }
+        }
+    }
+    borders
+}
+
+fn log_load_failure(pos: ChunkPos, error: &str) {
+    error!(
+        x = pos.x,
+        z = pos.z,
+        "CHUNK FAILED TO LOAD: {error}. It is left untouched on disk and won't be saved \
+         this session; players see an empty chunk there"
+    );
+}
+
 /// A chunk from the write queue or from disk. A chunk that fails to load is
 /// reported here, and then left untouched.
 fn read(
     storage: &mut RegionStorage,
     pending: &HashMap<ChunkPos, Pending>,
+    partials: Option<&Pipeline>,
+    zoom_seed: i64,
     pos: ChunkPos,
     height: Height,
     reads: &timing::Counter,
@@ -1819,25 +2256,110 @@ fn read(
         }
         return Ok(Some(chunk));
     }
-    let result = reads.measure(|| {
-        storage
-            .read(pos.x, pos.z)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| bytes.map(|bytes| storage::read_data(&bytes)).transpose())
-            .and_then(|data| data.map(|data| storage::load(data, height)).transpose())
+    let result: Result<Option<Chunk>, String> = reads.measure(|| {
+        let Some(bytes) = storage.read(pos.x, pos.z).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let data = storage::read_data(&bytes)?;
+        let chunk = if data.retrogen.is_some() {
+            let borders = read_borders(storage, pending, partials, pos, height);
+            storage::load_converting(data, height, zoom_seed, &borders)?
+        } else {
+            storage::load(data, height)?
+        };
+        Ok(Some(chunk))
     });
     match result {
         Ok(chunk) => Ok(chunk.map(Box::new)),
         Err(e) => {
-            error!(
-                x = pos.x,
-                z = pos.z,
-                "CHUNK FAILED TO LOAD: {e}. It is left untouched on disk and won't be saved \
-                 this session; players see an empty chunk there"
-            );
+            log_load_failure(pos, &e);
             Err(())
         }
     }
+}
+
+/// A saved dependency normally needs only its status. Revisit its raw NBT
+/// for growth pointing into it or for animals in shade near the border.
+/// Only the temporary population pass sees the saved light.
+fn remember_saved_wall(
+    storage: &mut RegionStorage,
+    centre: &mut Chunk,
+    at: ChunkPos,
+    wall: ChunkPos,
+    light: bool,
+) -> Result<Option<glowberry_light::BorderFaces>, String> {
+    let mut requests = smallvec::SmallVec::<[_; 4]>::new();
+    centre.unresolved_faces(at, |other, face| {
+        if ChunkPos::of_block(other) == wall && !requests.contains(&(other, face)) {
+            requests.push((other, face));
+        }
+    });
+    if !light && requests.is_empty() {
+        return Ok(None);
+    }
+    let Some(bytes) = storage.read(wall.x, wall.z).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let data = storage::read_data(&bytes)?;
+    if light && data.light_on {
+        let height = centre.light.height();
+        // Keep only the sections within light range of a spawn check, plus
+        // any that support growth. An omitted sky layer can inherit from
+        // any higher one, so keep those nibbles until extraction too.
+        let range = super::population::PopulationLight::border_sections(centre);
+        let mut chunk = Chunk::empty_in(height);
+        let mut sky = vec![None; height.light_sections()];
+        let mut block = vec![None; height.light_sections()];
+        for section in data.sections {
+            let y = i32::from(section.y);
+            let Some(index) = height.light_index(y * 16) else {
+                continue;
+            };
+            if y >= *range.start() {
+                sky[index] = section.sky_light;
+            }
+            if range.contains(&y) {
+                block[index] = section.block_light;
+            }
+            if (1..=height.sections).contains(&index)
+                && (range.contains(&y) || requests.iter().any(|(pos, _)| pos.y >> 4 == y))
+            {
+                chunk.sections[index - 1] = storage::load_section(section.block_states, None)?;
+            }
+        }
+        chunk.light = glowberry_light::ChunkLight::from_saved(height, true, sky, block);
+        if !requests.is_empty() {
+            centre.remember_support(at, |other| (other == wall).then_some(&chunk));
+        }
+        return Ok(Some(glowberry_light::BorderFaces::saved(
+            &chunk, height, range,
+        )));
+    }
+    if requests.is_empty() {
+        return Ok(None);
+    }
+    let support = &mut centre.generation.as_mut().unwrap().edge_support;
+    let mut sections = data.sections;
+    requests.sort_unstable_by_key(|(pos, _)| pos.y >> 4);
+    for group in requests.chunk_by(|a, b| a.0.y >> 4 == b.0.y >> 4) {
+        // A section omitted from a saved chunk is known to be air.
+        let section = sections
+            .iter_mut()
+            .find(|s| i32::from(s.y) == group[0].0.y >> 4);
+        let blocks = storage::load_blocks(section.and_then(|s| s.block_states.take()))?;
+        for &(pos, face) in group {
+            let index = super::palette::section_index(
+                (pos.x & 15) as usize,
+                (pos.y & 15) as usize,
+                (pos.z & 15) as usize,
+            );
+            support.push((
+                pos,
+                glowberry_features::block::supports_on(blocks.get(index), face),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 /// What the world holds for a chunk, as generation sees it. A chunk that
@@ -1845,14 +2367,47 @@ fn read(
 fn stored(
     storage: &mut RegionStorage,
     pending: &HashMap<ChunkPos, Pending>,
+    zoom_seed: i64,
     pos: ChunkPos,
     height: Height,
 ) -> Result<Stored, ()> {
-    let Some(chunk) = read(storage, pending, pos, height, &timing::DEPENDENCY_READS)? else {
-        return Ok(Stored::Absent);
-    };
-    let status = storage::status(&chunk);
-    Ok(for_generation(chunk, status))
+    if let Some(entry) = pending.get(&pos) {
+        if entry.stage.is_none() && entry.chunk.retained.as_ref().is_none_or(|r| r.is_full()) {
+            return Ok(Stored::Full);
+        }
+        let Some(chunk) = read(
+            storage,
+            pending,
+            None,
+            zoom_seed,
+            pos,
+            height,
+            &timing::DEPENDENCY_READS,
+        )?
+        else {
+            return Ok(Stored::Absent);
+        };
+        let status = storage::status(&chunk);
+        return Ok(for_generation(chunk, status));
+    }
+    let result: Result<Stored, String> = timing::DEPENDENCY_READS.measure(|| {
+        let Some(bytes) = storage.read(pos.x, pos.z).map_err(|e| e.to_string())? else {
+            return Ok(Stored::Absent);
+        };
+        if matches!(storage::read_status(&bytes)?, Status::Full) {
+            return Ok(Stored::Full);
+        }
+        let data = storage::read_data(&bytes)?;
+        let chunk = if data.retrogen.is_some() {
+            let borders = read_borders(storage, pending, None, pos, height);
+            storage::load_converting(data, height, zoom_seed, &borders)?
+        } else {
+            storage::load(data, height)?
+        };
+        let status = storage::status(&chunk);
+        Ok(for_generation(Box::new(chunk), status))
+    });
+    result.map_err(|e| log_load_failure(pos, &e))
 }
 
 fn for_generation(mut chunk: Box<Chunk>, status: Status) -> Stored {
@@ -1868,6 +2423,7 @@ fn for_generation(mut chunk: Box<Chunk>, status: Status) -> Stored {
 
 #[cfg(test)]
 mod tests {
+    use crate::world::wait::HANG;
     use std::{fs, sync::Arc};
 
     use glowberry_data::block;
@@ -1875,7 +2431,7 @@ mod tests {
     use glowberry_terrain::Scratch;
 
     use super::*;
-    use crate::world::{chunk::MIN_Y, generation::Overworld};
+    use crate::world::{chunk::MIN_Y, flat::FlatGenerator, generation::Overworld};
 
     const ORIGIN: ChunkPos = ChunkPos { x: 0, z: 0 };
 
@@ -1928,6 +2484,119 @@ mod tests {
     }
 
     #[test]
+    fn a_distant_ruin_keeps_its_height_across_saves() {
+        let world = TestWorld::new();
+        let (mut worker, _, _) = world.worker();
+        let root = ChunkPos { x: 31, z: -79 };
+        let at = ChunkPos { x: 31, z: -81 };
+        let generator = Overworld::new(42, true);
+        let mut scratch = glowberry_terrain::Scratch::default();
+        let mut start = Box::new(generator.terrain(&mut scratch, root));
+        generator.begin_structures(root, &mut start);
+        let mut positions = crate::world::pipeline::around(at, 1);
+        let mut region = std::array::from_fn(|_| {
+            let pos = positions.next().unwrap();
+            Some(Box::new(generator.terrain(&mut scratch, pos)))
+        });
+        let progress = generator.decorate(at, &mut region, &|_, _| false);
+        assert!(progress.room_starts.contains(&root));
+        worker.queue_write(root, start.clone(), 0, Some(Stage::Terrain), None);
+        worker.write_next();
+        worker.placed_rooms.insert(at, progress.room_starts);
+        worker.queue_write(
+            at,
+            region[4].take().unwrap(),
+            0,
+            Some(Stage::Decorated),
+            None,
+        );
+        worker.write_next();
+        for repeat in [false, true] {
+            if repeat {
+                // A copy made before the distant placement is still in play.
+                worker.queue_write(root, start.clone(), 0, Some(Stage::Terrain), None);
+                worker.write_next();
+            }
+            let data = worker.read_map_chunk(root).unwrap().unwrap();
+            let pieces = data
+                .extra
+                .compound("structures")
+                .unwrap()
+                .compound("starts")
+                .unwrap()
+                .compound("minecraft:ocean_ruin_cold")
+                .unwrap()
+                .list("Children")
+                .unwrap();
+            for layer in &pieces[6..9] {
+                let tag = layer.as_compound().unwrap();
+                assert_eq!(tag.int("TPY"), Some(47));
+                assert_eq!(
+                    tag.int_array("BB").unwrap(),
+                    &[501, 47, -1294, 507, 53, -1289]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unloaded_start_learns_the_height_of_the_ruin_next_door() {
+        let world = TestWorld::new();
+        let (mut worker, _, _) = world.worker();
+        let root = ChunkPos { x: 31, z: -79 };
+        let at = ChunkPos { x: 30, z: -79 };
+        let generator = Overworld::new(42, true);
+        let mut scratch = glowberry_terrain::Scratch::default();
+        let mut start = Box::new(generator.terrain(&mut scratch, root));
+        generator.begin_structures(root, &mut start);
+        storage::finish_generating(&mut start);
+        worker.queue_write(root, start, 0, None, None);
+        worker.write_next();
+
+        let before = worker.storage.read(root.x, root.z).unwrap().unwrap();
+        // A saved full neighbour is absent from the decoration loan.
+        let mut positions = crate::world::pipeline::around(at, 1);
+        let mut region = std::array::from_fn(|_| {
+            let pos = positions.next().unwrap();
+            (pos != root).then(|| Box::new(generator.terrain(&mut scratch, pos)))
+        });
+        let progress = generator.decorate(at, &mut region, &|_, _| false);
+        assert!(progress.room_starts.contains(&root));
+        worker.placed_rooms.insert(at, progress.room_starts);
+        worker.queue_write(
+            at,
+            region[4].take().unwrap(),
+            0,
+            Some(Stage::Decorated),
+            None,
+        );
+        worker.write_next();
+        let data = worker.read_map_chunk(root).unwrap().unwrap();
+        let start = data
+            .extra
+            .compound("structures")
+            .unwrap()
+            .compound("starts")
+            .unwrap()
+            .compound("minecraft:ocean_ruin_cold")
+            .unwrap();
+        for layer in &start.list("Children").unwrap()[21..24] {
+            assert_eq!(layer.as_compound().unwrap().int("TPY"), Some(47));
+        }
+
+        // A crash between saving the piece and updating the start leaves
+        // the original start on disk. Loading it must schedule a repair.
+        write_region(&mut worker.storage, root, &before).unwrap();
+        let Some(Loaded::Chunk { chunk, .. }) = worker.load(root) else {
+            panic!("expected the saved start");
+        };
+        assert!(chunk.dirty);
+        let record = storage::structure_start(&chunk, "minecraft:ocean_ruin_cold").unwrap();
+        let layer = record.list("Children").unwrap()[21].as_compound().unwrap();
+        assert_eq!(layer.int("TPY"), Some(47));
+    }
+
+    #[test]
     fn a_distant_portal_room_updates_its_saved_stronghold() {
         const HOLD: &str = "minecraft:stronghold";
         let world = TestWorld::new();
@@ -1949,6 +2618,8 @@ mod tests {
             let root_chunk = read(
                 &mut worker.storage,
                 &worker.pending,
+                None,
+                worker.zoom_seed,
                 root,
                 Height::OVERWORLD,
                 &timing::READS,
@@ -1980,13 +2651,13 @@ mod tests {
         worker.write_next();
         assert!(completed(&mut worker));
 
-        let mut upgraded = storage::save(root, &start_chunk, 0);
-        upgraded.status = "minecraft:noise_biomes".into();
-        upgraded.retrogen = Some(glowberry_anvil::chunk::Retrogen::Rerun {
+        let mut unsupported = storage::save(root, &start_chunk, 0);
+        unsupported.status = "minecraft:noise_biomes".into();
+        unsupported.retrogen = Some(glowberry_anvil::chunk::Retrogen::Rerun {
             target_status: "minecraft:full".into(),
-            statuses_to_rerun: vec!["minecraft:biomes".into()],
+            statuses_to_rerun: vec!["minecraft:terrain".into()],
         });
-        let original = upgraded.to_bytes().unwrap();
+        let original = unsupported.to_bytes().unwrap();
         worker.storage.write(root.x, root.z, &original).unwrap();
         worker.placed_rooms.insert(portal, vec![root]);
         worker.queue_write(portal, room_chunk, 0, Some(Stage::Decorated), None);
@@ -2016,13 +2687,15 @@ mod tests {
 
         fn worker_on(&self, done: Sender<Request>) -> (Worker, Receiver<Loaded>) {
             let (loaded, inbox) = channel();
-            let pool = Pool::start(Arc::new(Overworld::new(42, true)), 1, done);
+            let overworld = Arc::new(Overworld::new(42, true));
+            let homes = Homes::new(Dimension::Overworld);
             let worker = Worker::new(
                 self.0.clone(),
                 Dimension::Overworld,
                 self.storage(),
-                EntityStorage::new(&self.0, Arc::new(MobRegistry::vanilla())),
-                Generation::Staged(Box::new(Pipeline::new(pool))),
+                EntityStorage::new(&self.0, Arc::new(MobRegistry::vanilla()), homes),
+                Generation::new(Terrain::Normal(overworld), 1, done),
+                glowberry_terrain::zoom_seed(42),
                 Copies::default(),
                 loaded,
             );
@@ -2037,10 +2710,14 @@ mod tests {
     }
 
     fn generate(worker: &mut Worker, requests: &Receiver<Request>, pos: ChunkPos) {
-        worker.handle(Request::Load(pos));
+        worker.handle(Request::Load(pos, Vec::new()));
+        finish_generation(worker, requests);
+    }
+
+    fn finish_generation(worker: &mut Worker, requests: &Receiver<Request>) {
         worker.advance();
         while worker.is_generating() {
-            worker.handle(requests.recv_timeout(Duration::from_secs(30)).unwrap());
+            worker.handle(requests.recv_timeout(HANG).unwrap());
             worker.advance();
         }
     }
@@ -2105,7 +2782,7 @@ mod tests {
         assert_eq!(worker.in_flight_writes, slots);
         // Hold the real completion back so the channel starts empty even
         // on a fast machine. Polling would return Empty before it arrives.
-        let completion = requests.recv_timeout(Duration::from_secs(30)).unwrap();
+        let completion = requests.recv_timeout(HANG).unwrap();
         let (sender, delayed) = channel();
         std::thread::scope(|scope| {
             scope.spawn(move || {
@@ -2154,13 +2831,13 @@ mod tests {
     fn last_decoration_hands_off_before_the_next_view_cancels() {
         let world = TestWorld::new();
         let (mut worker, requests, inbox) = world.worker();
-        worker.handle(Request::Load(ORIGIN));
+        worker.handle(Request::Load(ORIGIN, Vec::new()));
         worker.advance();
         // A single target needs nine decoration completions. Queue the last
         // and the disappearing view together, as the IO thread would see them.
         let mut remaining = 9;
         let last = loop {
-            let request = requests.recv_timeout(Duration::from_secs(30)).unwrap();
+            let request = requests.recv_timeout(HANG).unwrap();
             if matches!(request, Request::Generated(Done::Decorated { .. })) {
                 remaining -= 1;
                 if remaining == 0 {
@@ -2174,19 +2851,189 @@ mod tests {
         worker.advance();
         worker.handle(Request::Views(Vec::new()));
         worker.advance();
-        let prelit = requests.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert!(matches!(prelit, Request::Prelit(ORIGIN, _)));
+        let prelit = requests.recv_timeout(HANG).unwrap();
+        assert!(matches!(prelit, Request::Prelit(ORIGIN, ..)));
         worker.handle(prelit);
         worker.advance();
         assert!(matches!(
             inbox.try_recv(),
             Ok(Loaded::Chunk {
                 pos: ORIGIN,
-                promote: true,
+                arrival: Arrival::Decorated,
                 ..
             })
         ));
         assert!(inbox.try_recv().is_err());
+    }
+
+    #[test]
+    fn out_of_order_prelights_promote_in_handoff_order() {
+        let world = TestWorld::new();
+        let (mut worker, _requests, inbox) = world.worker();
+        let first = ChunkPos { x: 0, z: 0 };
+        let second = ChunkPos { x: 1, z: 0 };
+        worker.next_prelight_seq = 2;
+        worker.in_flight_prelights = 2;
+
+        let region_of = || {
+            let mut region: Box<[Option<Box<Chunk>>; 9]> = Box::default();
+            region[4] = Some(Box::new(Chunk::empty()));
+            region
+        };
+
+        // Sequence 1 completes before sequence 0: must buffer until 0 arrives.
+        worker.handle(Request::Prelit(second, 1, region_of(), None));
+        assert!(inbox.try_recv().is_err());
+        assert_eq!(worker.ready_prelights.len(), 1);
+
+        // Sequence 0 completes: both promote in strict handoff order (first, then second).
+        worker.handle(Request::Prelit(first, 0, region_of(), None));
+        assert!(worker.ready_prelights.is_empty());
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Loaded::Chunk {
+                pos,
+                arrival: Arrival::Decorated,
+                ..
+            }) if pos == first
+        ));
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Loaded::Chunk {
+                pos,
+                arrival: Arrival::Decorated,
+                ..
+            }) if pos == second
+        ));
+        assert!(inbox.try_recv().is_err());
+    }
+
+    #[test]
+    fn population_uses_loaded_diagonal_through_partial_neighbours() {
+        check_diagonal_light(Diagonal::Disk);
+    }
+
+    #[test]
+    fn population_prefers_queued_diagonal_to_cache_and_disk() {
+        check_diagonal_light(Diagonal::Queued);
+    }
+
+    #[test]
+    fn population_prefers_live_diagonal_to_cache_and_disk() {
+        check_diagonal_light(Diagonal::Live);
+    }
+
+    enum Diagonal {
+        Disk,
+        Queued,
+        Live,
+    }
+
+    fn check_diagonal_light(source: Diagonal) {
+        let world = TestWorld::new();
+        let (mut worker, requests, inbox) = world.worker();
+        let corner = ChunkPos { x: -1, z: -1 };
+        let mut shade = Chunk::empty();
+        for x in 0..16 {
+            for z in 0..16 {
+                shade.set_block(x, 63, z, block::GRASS_BLOCK);
+                for y in 65..=72 {
+                    shade.set_block(x, y, z, block::OAK_LEAVES);
+                }
+            }
+        }
+        shade.freeze_worldgen_heightmaps();
+        for pos in crate::world::pipeline::around(ORIGIN, 1) {
+            if pos == corner {
+                let mut open = storage::save(pos, &Chunk::empty(), 0);
+                open.light_on = matches!(source, Diagonal::Disk);
+                write_chunk(&mut worker.storage, open);
+            } else {
+                write_chunk(
+                    &mut worker.storage,
+                    storage::save_generating(pos, &shade, Stage::Decorated, 0),
+                );
+            }
+        }
+        assert!(matches!(worker.load(corner), Some(Loaded::Chunk { .. })));
+        let mut diagonals = Vec::new();
+        if !matches!(source, Diagonal::Disk) {
+            // The diagonal first left generation under the same canopy.
+            // The game then cleared it before the centre ran.
+            assert!(worker.load(ORIGIN).is_none());
+            let Generation::Staged(pipeline) = &mut worker.generation else {
+                unreachable!()
+            };
+            glowberry_light::Relighter::new(Height::OVERWORLD).prelight(&mut shade);
+            let dark = glowberry_light::BorderFaces::extract(&shade, Height::OVERWORLD);
+            pipeline.remember_border(corner, Arc::new(dark));
+
+            let mut open = Chunk::empty();
+            glowberry_light::Relighter::new(Height::OVERWORLD).prelight(&mut open);
+            if matches!(source, Diagonal::Queued) {
+                let copy = worker.copies.reserve(open.heap_bytes());
+                worker.queue_write(corner, Box::new(open), 1, None, Some(copy));
+            } else {
+                let faces = glowberry_light::BorderFaces::extract(&open, Height::OVERWORLD);
+                diagonals.push((corner, Arc::new(faces)));
+            }
+        }
+        worker.handle(Request::Load(ORIGIN, diagonals));
+        finish_generation(&mut worker, &requests);
+        let Loaded::Chunk { chunk, .. } = inbox.try_recv().unwrap() else {
+            panic!("expected the shaded centre");
+        };
+        assert!(chunk.population_light_allows(3, 0, 0, 0, 0));
+    }
+
+    fn fail_full_write(worker: &mut Worker, requests: &Receiver<Request>) {
+        worker.dispatch_writes();
+        let Request::EncodedSave(mut done) = requests.recv_timeout(HANG).unwrap() else {
+            panic!("expected the queued save");
+        };
+        done.result = Err("simulated write failure".into());
+        worker.handle(Request::EncodedSave(done));
+        assert!(worker.failed);
+    }
+
+    #[test]
+    fn failed_unload_refuses_reload_while_neighbour_is_wanted() {
+        let world = TestWorld::new();
+        let (mut worker, requests, _inbox) = world.worker();
+        let Generation::Staged(pipeline) = &mut worker.generation else {
+            unreachable!();
+        };
+        pipeline.loaded(ORIGIN);
+        pipeline.want(
+            ChunkPos { x: 2, z: 0 },
+            Stored::Partial(Box::new(Chunk::empty()), Stage::Decorated),
+        );
+        worker.queue_write(ORIGIN, Box::new(Chunk::empty()), 1, None, None);
+        worker.handle(Request::Unloaded(vec![ORIGIN]));
+        fail_full_write(&mut worker, &requests);
+        assert!(matches!(worker.load(ORIGIN), Some(Loaded::Failed(ORIGIN))));
+
+        worker.queue_write(ORIGIN, Box::new(Chunk::empty()), 2, None, None);
+        worker.write_next();
+        assert!(matches!(worker.load(ORIGIN), Some(Loaded::Chunk { .. })));
+    }
+
+    #[test]
+    fn failed_autosave_refuses_old_copy_after_clean_unload() {
+        let world = TestWorld::new();
+        let (mut worker, requests, _inbox) = world.worker();
+        write_chunk(
+            &mut worker.storage,
+            storage::save(ORIGIN, &Chunk::empty(), 0),
+        );
+        let Some(Loaded::Chunk { chunk, .. }) = worker.load(ORIGIN) else {
+            panic!("expected the saved chunk");
+        };
+        let copy = worker.copies.reserve(chunk.heap_bytes());
+        worker.queue_write(ORIGIN, chunk, 1, None, Some(copy));
+        fail_full_write(&mut worker, &requests);
+        worker.handle(Request::Unloaded(vec![ORIGIN]));
+        assert!(matches!(worker.load(ORIGIN), Some(Loaded::Failed(ORIGIN))));
     }
 
     #[test]
@@ -2202,6 +3049,7 @@ mod tests {
         else {
             panic!("the first chunk should be finished");
         };
+        assert!(matches!(&worker.generation, Generation::Staged(p) if p.unsaved(ORIGIN)));
         storage::finish_generating(&mut chunk);
         chunk.set_block(0, 200, 0, block::GLASS);
         flush(&mut worker);
@@ -2219,6 +3067,9 @@ mod tests {
             copy: None,
         });
         flush(&mut worker);
+        assert!(
+            matches!(&worker.generation, Generation::Staged(p) if p.handed_off(ORIGIN) && !p.unsaved(ORIGIN))
+        );
         let saved = disk_chunk(&mut worker.storage, ORIGIN);
         assert_eq!(&*saved.status, "minecraft:full");
         assert_eq!(
@@ -2249,17 +3100,17 @@ mod tests {
             }
         }
 
-        worker.handle(Request::Load(ORIGIN));
+        worker.handle(Request::Load(ORIGIN, Vec::new()));
         worker.advance();
-        let job = requests.recv_timeout(Duration::from_secs(30)).unwrap();
+        let job = requests.recv_timeout(HANG).unwrap();
         assert!(matches!(
             &job,
             Request::Generated(Done::Decorated { centre: ORIGIN, .. })
         ));
         worker.handle(job);
         worker.advance();
-        let prelit = requests.recv_timeout(Duration::from_secs(30)).unwrap();
-        assert!(matches!(prelit, Request::Prelit(ORIGIN, _)));
+        let prelit = requests.recv_timeout(HANG).unwrap();
+        assert!(matches!(prelit, Request::Prelit(ORIGIN, ..)));
         worker.handle(prelit);
         worker.advance();
         assert!(!worker.is_generating());
@@ -2298,7 +3149,10 @@ mod tests {
                 "starts",
                 Compound::new().with(
                     "minecraft:village_plains",
-                    Compound::new().with("id", "minecraft:village_plains"),
+                    Compound::new()
+                        .with("ChunkX", 0i32)
+                        .with("ChunkZ", 0i32)
+                        .with("references", 0i32),
                 ),
             )
             .with("References", Compound::new());
@@ -2352,17 +3206,85 @@ mod tests {
         );
     }
 
-    /// Vanilla's upgrade saves finished chunks as `noise_biomes` with a
-    /// `retrogen`. Taking one as an early chunk would generate over a build.
+    /// Vanilla 26.4's `--forceUpgrade` saves finished chunks as `noise_biomes`
+    /// with `retrogen` to rerun `minecraft:biomes`. Loading converts them to
+    /// `minecraft:full` without generating over existing blocks, and saving
+    /// writes back vanilla 26.4's finished form.
     #[test]
-    fn upgraded_chunks_are_never_generated_over() {
+    fn upgraded_chunks_convert_on_load_without_regenerating() {
+        let world = TestWorld::new();
+        let (mut worker, requests, inbox) = world.worker();
+        let mut built = Chunk::empty();
+        built.set_block(4, 100, 4, block::DIAMOND_BLOCK);
+        let mut upgraded = storage::save(ORIGIN, &built, 0);
+        upgraded.status = "minecraft:noise_biomes".into();
+        upgraded.retrogen = Some(glowberry_anvil::chunk::Retrogen::Rerun {
+            target_status: "minecraft:full".into(),
+            statuses_to_rerun: vec!["minecraft:biomes".into()],
+        });
+        for section in &mut upgraded.sections {
+            section.biomes = None;
+            section.noise_biomes = Some(glowberry_anvil::Paletted {
+                palette: vec!["minecraft:desert".into()],
+                data: None,
+            });
+        }
+        write_chunk(&mut worker.storage, upgraded);
+
+        generate(&mut worker, &requests, ORIGIN);
+        let Loaded::Chunk {
+            pos: ORIGIN,
+            chunk,
+            arrival: Arrival::Saved,
+            ..
+        } = inbox.try_recv().unwrap()
+        else {
+            panic!("upgraded full chunk should load directly as full");
+        };
+        assert_eq!(chunk.block(4, 100, 4), block::DIAMOND_BLOCK);
+        assert_eq!(chunk.block(0, MIN_Y, 0), block::AIR);
+        assert!(chunk.is_unsaved(10));
+        let desert = glowberry_data::SyncedRegistry::get("minecraft:worldgen/biome")
+            .unwrap()
+            .id_of("minecraft:desert")
+            .unwrap() as u16;
+        assert_eq!(chunk.biome(8, 100, 8), desert);
+
+        // Generating a neighbour must never overwrite the upgraded chunk.
+        generate(&mut worker, &requests, ChunkPos { x: 1, z: 0 });
+        assert!(!worker.pending.contains_key(&ORIGIN));
+
+        worker.handle(Request::Save {
+            pos: ORIGIN,
+            chunk,
+            time: 25,
+            copy: None,
+        });
+        flush(&mut worker);
+        let resaved = disk_chunk(&mut worker.storage, ORIGIN);
+        assert_eq!(&*resaved.status, "minecraft:full");
+        assert!(resaved.retrogen.is_none());
+        assert!(resaved.sections.iter().all(|s| s.noise_biomes.is_none()));
+        assert!(resaved.sections.iter().all(|s| s.biomes.is_some()));
+        assert_eq!(
+            storage::load(resaved, Height::OVERWORLD)
+                .unwrap()
+                .block(4, 100, 4),
+            block::DIAMOND_BLOCK
+        );
+    }
+
+    /// Unsupported or corrupt retrogen chunks are still refused and left
+    /// untouched on disk, never generated over.
+    #[test]
+    fn unsupported_retrogen_chunks_are_never_generated_over() {
         let world = TestWorld::new();
         let (mut worker, requests, inbox) = world.worker();
         let mut original = storage::save(ORIGIN, &Chunk::empty(), 0);
         original.status = "minecraft:noise_biomes".into();
         original.retrogen = Some(glowberry_anvil::chunk::Retrogen::Rerun {
             target_status: "minecraft:full".into(),
-            statuses_to_rerun: vec!["minecraft:biomes".into()],
+            statuses_to_rerun: vec!["minecraft:terrain".into()],
         });
         write_chunk(&mut worker.storage, original.clone());
 
@@ -2375,6 +3297,40 @@ mod tests {
             disk_chunk(&mut worker.storage, ORIGIN).into_nbt(),
             original.into_nbt()
         );
+    }
+
+    #[test]
+    fn saved_wall_answers_each_marked_face_once() {
+        use crate::block_entity::LocalPos;
+
+        let world = TestWorld::new();
+        let mut regions = world.storage();
+        let east = ChunkPos { x: 1, z: 0 };
+        let mut wall = Chunk::empty();
+        wall.set_block(0, 35, 4, block::STONE);
+        let mut saved = storage::save(east, &wall, 0);
+        saved.sections.retain(|s| s.y != 3);
+        regions.write(1, 0, &saved.to_bytes().unwrap()).unwrap();
+
+        let mut centre = Chunk::empty();
+        centre.freeze_worldgen_heightmaps();
+        let lichen = block::GLOW_LICHEN.with_str("east", "true").unwrap();
+        for y in [35, 51] {
+            centre.set_block(15, y, 4, lichen);
+            let mark = LocalPos::from_block(BlockPos::new(15, y, 4)).unwrap();
+            centre
+                .generation
+                .as_mut()
+                .unwrap()
+                .post_processing
+                .extend([mark; 2]);
+        }
+
+        remember_saved_wall(&mut regions, &mut centre, ORIGIN, east, false).unwrap();
+        let answers = &centre.generation.as_ref().unwrap().edge_support;
+        assert_eq!(answers.len(), 2);
+        assert!(answers.contains(&(BlockPos::new(16, 35, 4), true)));
+        assert!(answers.contains(&(BlockPos::new(16, 51, 4), false)));
     }
 
     #[test]
@@ -2400,6 +3356,7 @@ mod tests {
             let Ok(Stored::Partial(chunk, Stage::Terrain)) = stored(
                 &mut worker.storage,
                 &worker.pending,
+                worker.zoom_seed,
                 ORIGIN,
                 Height::OVERWORLD,
             ) else {
@@ -2441,6 +3398,7 @@ mod tests {
         let Ok(Stored::Partial(saved, Stage::Terrain)) = stored(
             &mut reopened.storage,
             &reopened.pending,
+            reopened.zoom_seed,
             pos,
             Height::OVERWORLD,
         ) else {
@@ -2452,5 +3410,66 @@ mod tests {
             assert_eq!(leaves.block(), block::DARK_OAK_LEAVES.block());
             assert_eq!(saved.block(0, y, z), leaves);
         }
+    }
+
+    #[test]
+    fn stored_skips_conversion_for_full_retrogen_and_converts_partial() {
+        let world = TestWorld::new();
+        let (mut worker, _, _) = world.worker();
+
+        // A retrogen chunk targeting `full` is recognized as `Stored::Full` from its
+        // header without converting sections or reading neighbours. Putting an unknown
+        // biome in its section proves `stored()` didn't run full conversion.
+        let mut full_rg = storage::save(ORIGIN, &Chunk::empty(), 0);
+        full_rg.status = "minecraft:noise_biomes".into();
+        full_rg.retrogen = Some(glowberry_anvil::chunk::Retrogen::Rerun {
+            target_status: "minecraft:full".into(),
+            statuses_to_rerun: vec!["minecraft:biomes".into()],
+        });
+        for section in &mut full_rg.sections {
+            section.biomes = None;
+            section.noise_biomes = Some(glowberry_anvil::Paletted {
+                palette: vec!["minecraft:not_a_real_biome".into()],
+                data: None,
+            });
+        }
+        write_chunk(&mut worker.storage, full_rg);
+        assert!(matches!(
+            stored(
+                &mut worker.storage,
+                &worker.pending,
+                worker.zoom_seed,
+                ORIGIN,
+                Height::OVERWORLD,
+            ),
+            Ok(Stored::Full)
+        ));
+
+        // A partial retrogen chunk targeting `terrain` still converts so the pipeline resumes it.
+        let pos = ChunkPos { x: 1, z: 0 };
+        let mut partial_rg = storage::save(pos, &Chunk::empty(), 0);
+        partial_rg.status = "minecraft:noise_biomes".into();
+        partial_rg.retrogen = Some(glowberry_anvil::chunk::Retrogen::Rerun {
+            target_status: "minecraft:terrain".into(),
+            statuses_to_rerun: vec!["minecraft:biomes".into()],
+        });
+        for section in &mut partial_rg.sections {
+            section.biomes = None;
+            section.noise_biomes = Some(glowberry_anvil::Paletted {
+                palette: vec!["minecraft:plains".into()],
+                data: None,
+            });
+        }
+        write_chunk(&mut worker.storage, partial_rg);
+        assert!(matches!(
+            stored(
+                &mut worker.storage,
+                &worker.pending,
+                worker.zoom_seed,
+                pos,
+                Height::OVERWORLD,
+            ),
+            Ok(Stored::Partial(_, Stage::Terrain))
+        ));
     }
 }

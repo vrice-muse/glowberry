@@ -1,13 +1,21 @@
 //! Contact is detected during movement. Keep the tree in its original pools
 //! until the destination is ready so a save always sees one complete tree.
-use super::{Axis, BlockPos, ChunkPos, Dimension, Game, load_exit, portal, scaled_exit};
-use crate::entity::{self, Slot, riding::Vehicle, saved::StoredEntity};
+use super::{
+    Axis, BlockPos, ChunkPos, Dimension, Game, gateways::Route, load_exit, portal, scaled_exit,
+};
+use crate::entity::{
+    self, Slot,
+    riding::{LeadTarget, Vehicle},
+    saved::StoredEntity,
+};
 use crate::world::View;
 use glowberry_data::{Aabb, BlockState, block, property::AXIS};
 use smallvec::SmallVec;
 
 pub(in crate::game) fn pane(state: BlockState, pos: BlockPos) -> Option<Aabb> {
-    let (axis, low, high) = if state == block::END_PORTAL {
+    let (axis, low, high) = if state == block::END_GATEWAY {
+        (1, 0., 1.)
+    } else if state == block::END_PORTAL {
         (1, 6. / 16., 12. / 16.)
     } else if portal::is_portal(state) {
         (
@@ -37,9 +45,16 @@ pub(in crate::game) struct Crossing {
     from: Dimension,
     source: ChunkPos,
     to: Dimension,
-    gate: Option<portal::Gate>,
+    way: Way,
     held: [ChunkPos; 2],
-    delay: bool,
+    delay: u8,
+}
+
+/// What a crossing goes through.
+enum Way {
+    Nether(portal::Gate),
+    End,
+    Gateway(Route),
 }
 
 impl entity::Entities {
@@ -64,7 +79,12 @@ impl entity::Entities {
 impl Crossing {
     pub(in crate::game) fn holds(&self, dimension: Dimension, pos: ChunkPos) -> bool {
         let [low, high] = self.held;
-        (dimension == self.from && pos == self.source)
+        // Somebody touching a gateway can be in the chunk next to it.
+        let gate = match &self.way {
+            Way::Gateway(route) => route.source(),
+            Way::Nether(_) | Way::End => self.source,
+        };
+        (dimension == self.from && [self.source, gate].contains(&pos))
             || (dimension == self.to
                 && (low.x..=high.x).contains(&pos.x)
                 && (low.z..=high.z).contains(&pos.z))
@@ -93,6 +113,7 @@ fn update_cooldown(
         entity::TNT => &mut entities.tnt_mut(slot).portal_cooldown,
         entity::ARROWS => &mut entities.arrow_mut(slot).portal_cooldown,
         entity::FALLING_BLOCKS => &mut entities.falling_block_mut(slot).portal_cooldown,
+        entity::STANDS => &mut entities.stand_mut(slot).portal_cooldown,
         entity::FIREBALLS | entity::LARGE_FIREBALLS | entity::ICE_BALLS..=entity::WIND_CHARGES => {
             &mut entities.fireball_mut(slot).portal_cooldown
         }
@@ -165,12 +186,9 @@ impl Game {
         if random.next_f32() < 0.05 {
             mob.set_age(BABY_AGE);
         }
-        mob.set_generated(
-            self.world.biome([pos.x, pos.y, pos.z]),
-            0,
-            difficulty,
-            &mut random,
-        );
+        self.world.with_spot([pos.x, pos.y, pos.z], |spot| {
+            mob.set_generated(spot, 0, difficulty, &mut random);
+        });
         mob.set_portal_cooldown(300);
         mob.id = self.next_entity_id;
         self.next_entity_id += 1;
@@ -180,6 +198,16 @@ impl Game {
     pub(in crate::game) fn entity_portal(&mut self, slot: Slot, entry: Option<BlockPos>) -> bool {
         let timer = update_cooldown(&mut self.entities, slot, |t| t.saturating_sub(1));
         let Some(entry) = entry else { return false };
+        let is_gateway = self.world.block(entry) == block::END_GATEWAY;
+        if is_gateway
+            && (self.entities.parent(slot).is_some()
+                || !self
+                    .entities
+                    .bounds(slot)
+                    .is_some_and(|body| self.wake_gateway(entry, &body)))
+        {
+            return false;
+        }
         if timer > 0 {
             let ticks = duration(&self.entities, slot);
             update_cooldown(&mut self.entities, slot, |_| ticks);
@@ -189,7 +217,9 @@ impl Game {
             return false;
         }
         let from = self.dimension();
-        let (to, gate) = if self.world.block(entry) == block::END_PORTAL {
+        let (to, way) = if is_gateway {
+            (from, Way::Gateway(Route::new(entry)))
+        } else if self.world.block(entry) == block::END_PORTAL {
             if !self.shared.config.experimental_end {
                 return false;
             }
@@ -199,7 +229,7 @@ impl Game {
                 } else {
                     Dimension::End
                 },
-                None,
+                Way::End,
             )
         } else {
             let to = if from == Dimension::Nether {
@@ -210,34 +240,49 @@ impl Game {
             let Some(gate) = portal::Gate::around(|p| self.world.block(p), entry) else {
                 return false;
             };
-            (to, Some(gate))
+            (to, Way::Nether(gate))
         };
         let (id, _, [x, _, z]) = self.entities.identity(slot);
         let source = ChunkPos::containing(x, z);
-        let delay = duration(&self.entities, slot) != 2 && slot.pool() != entity::FALLING_BLOCKS;
+        let at_once = duration(&self.entities, slot) == 2 || slot.pool() == entity::FALLING_BLOCKS;
         self.crossings.push(Crossing {
             id,
             from,
             source,
             to,
-            gate,
+            way,
             held: [source; 2],
-            delay,
+            // Counted at the end of each tick, this one included.
+            delay: if at_once { 1 } else { 2 },
         });
         true
     }
 
     pub(in crate::game) fn run_crossings(&mut self) {
         let mut queue = std::mem::take(&mut self.crossings);
+        #[cfg(not(target_arch = "wasm32"))]
+        let waiting = queue.len();
         queue.retain_mut(|trip| self.waiting_for_exit(trip));
+        #[cfg(not(target_arch = "wasm32"))]
+        if queue.len() < waiting {
+            self.note_command();
+        }
         self.crossings = queue;
     }
 
     /// Retry only while waiting for the delay or for chunks. If the root
     /// was removed or mounted in the meantime its original trip is over.
     fn waiting_for_exit(&mut self, trip: &mut Crossing) -> bool {
-        if std::mem::take(&mut trip.delay) {
-            return true;
+        // A trip starts on a tick the entity would have had. What it then
+        // waits for is only the disk and the workers.
+        if trip.delay > 0 {
+            if self.pace.is_still() {
+                return true;
+            }
+            trip.delay -= 1;
+            if trip.delay > 0 {
+                return true;
+            }
         }
         self.enter(trip.from);
         let Some(root) = self.entities.by_id(trip.id) else {
@@ -263,7 +308,13 @@ impl Game {
             return false;
         }
         self.enter(trip.to);
-        let (target, turn) = if let Some(gate) = trip.gate {
+        let (target, turn) = if let Way::Gateway(route) = &mut trip.way {
+            match self.follow_gateway(route, &mut trip.held) {
+                Err(()) => return true,
+                Ok(None) => return false,
+                Ok(Some(target)) => (target, 0.),
+            }
+        } else if let Way::Nether(gate) = trip.way {
             let exit = scaled_exit(pos, trip.from, trip.to, self.world.border());
             let other = match self.exit_gate(exit, gate.axis, &mut trip.held) {
                 Err(()) => return true,
@@ -271,7 +322,9 @@ impl Game {
                 Ok(Some(other)) => other,
             };
             let mut standing = gate.standing(pos, width, height);
-            if Vehicle::of(root).is_some() {
+            if Vehicle::of(root)
+                .is_some_and(|v| !matches!(v, Vehicle::Root(_)) || root.pool() == entity::TNT)
+            {
                 standing[2] = 0.;
             }
             (
@@ -317,36 +370,77 @@ impl Game {
         {
             return false;
         }
-        self.transfer_tree(trip, root, target, turn);
+        if matches!(trip.way, Way::Gateway(_)) {
+            self.leave_gateway(root, target);
+        } else {
+            self.transfer_tree(trip.id, trip.from, trip.to, target, Some(turn));
+        }
         false
     }
 
-    fn transfer_tree(&mut self, trip: &Crossing, root: Slot, target: [f64; 3], turn: f32) {
-        self.enter(trip.from);
-        let mut ids = SmallVec::<[(i32, Option<i32>); 4]>::new();
-        ids.push((trip.id, None));
-        let mut i = 0;
-        while i < ids.len() {
-            let parent = ids[i].0;
-            ids.extend(
-                self.entities
-                    .links
-                    .riders(parent)
-                    .map(|id| (id, Some(parent))),
-            );
-            i += 1;
+    /// Takes a tree through a gateway, which keeps its speed.
+    fn leave_gateway(&mut self, root: Slot, target: [f64; 3]) {
+        let velocity = self.entities.velocity(root);
+        self.entities.put(root, target);
+        for (axis, speed) in velocity.into_iter().enumerate() {
+            self.entities.set_velocity(root, axis, speed);
         }
+        let ticks = duration(&self.entities, root);
+        update_cooldown(&mut self.entities, root, |_| ticks);
+        self.settle_entity(root, None);
+        self.keep_exit(target);
+        self.views_changed |= root.pool() == entity::PEARLS;
+    }
+
+    /// Keeps the chunks round an exit loaded for a while.
+    fn keep_exit(&mut self, target: [f64; 3]) {
+        let center = ChunkPos::containing(target[0], target[2]);
+        self.entities.hold_exit(center, self.ticks);
+        for pos in (View { center, radius: 1 }).chunks() {
+            self.world.chunk(pos);
+        }
+    }
+
+    /// `portal` is how far a portal turns what it carries. Its exit chunks
+    /// also stay loaded for a while, which a command's don't.
+    pub(in crate::game) fn transfer_tree(
+        &mut self,
+        root_id: i32,
+        from: Dimension,
+        to: Dimension,
+        target: [f64; 3],
+        portal: Option<f32>,
+    ) {
+        let turn = portal.unwrap_or(0.);
+        // The End portal leaves everything facing west.
+        let to_platform = portal.is_some() && to == Dimension::End;
+        self.enter(from);
+        let Some(root) = self.entities.by_id(root_id) else {
+            return;
+        };
+        // Riders arrive before what carries them, which sets their turn in
+        // the tick.
+        let mut ids = SmallVec::<[(i32, Option<i32>); 4]>::new();
+        let mut waiting = SmallVec::<[(i32, Option<i32>); 4]>::new();
+        waiting.push((root_id, None));
+        while let Some(next) = waiting.pop() {
+            ids.push(next);
+            let riders = self.entities.links.riders(next.0);
+            waiting.extend(riders.map(|id| (id, Some(next.0))));
+        }
+        ids.reverse();
         let timer = duration(&self.entities, root);
         let mut moving = Vec::with_capacity(ids.len());
+        let mut uuids = SmallVec::<[uuid::Uuid; 4]>::new();
         let mut players = SmallVec::<[(i32, i32); 2]>::new();
         for &(id, parent) in &ids {
             if let Some(slot) = self.entities.by_id(id) {
                 let uuid = self.entities.identity(slot).1;
-                self.enter(trip.to);
+                self.enter(to);
                 if !self.uuid_available(uuid) {
                     return;
                 }
-                self.enter(trip.from);
+                self.enter(from);
                 if self.entities.removed(slot)
                     || (slot.is_mob() && self.entities.mob(slot).health <= 0.)
                 {
@@ -360,9 +454,16 @@ impl Game {
                     };
                     value
                 };
-                if !relocate(&mut value, target, turn, trip.to == Dimension::End) {
+                if !relocate(&mut value, target, turn, to_platform) {
                     return;
                 }
+                // Its command can still be running. It hears no more of it.
+                if let StoredEntity::Cart(cart) = &mut value
+                    && let Some(told) = self.voice.as_ref().and_then(|voice| voice.told(id))
+                {
+                    cart.data_mut().insert("LastOutput", told);
+                }
+                uuids.push(uuid::Uuid::from_u128(uuid));
                 moving.push((value, id, parent));
             } else if let Some(parent) = parent
                 && self.players.iter().any(|p| p.entity_id == id)
@@ -377,35 +478,49 @@ impl Game {
         let gone = self
             .entities
             .remove_where(|entities, s| entities.root(s) == root);
-        self.untrack_entities(&gone);
-        self.enter(trip.to);
-        let center = ChunkPos::containing(target[0], target[2]);
-        self.entities.hold_exit(center, self.ticks);
-        for pos in (View { center, radius: 1 }).chunks() {
-            self.world.chunk(pos);
+        for lead in &mut self.entities.links.leads {
+            // It has gone for good, unlike one that unloaded.
+            if matches!(lead.target, LeadTarget::Entity(uuid) if uuids.contains(&uuid)) {
+                lead.unresolved_ticks = 100;
+            }
         }
+        self.untrack_entities(&gone);
+        self.enter(to);
+        if portal.is_some() {
+            self.keep_exit(target);
+        }
+        let mut seats = SmallVec::<[(i32, Slot); 4]>::new();
         for (value, id, parent) in moving {
             let slot = self.install_entity(value, id);
             if let Some(parent) = parent {
-                if let Some(mount) = self.entities.by_id(parent) {
-                    self.entities.mount(mount, slot);
-                }
-            } else {
+                seats.push((parent, slot));
+            } else if portal.is_some() {
                 update_cooldown(&mut self.entities, slot, |_| timer);
             }
         }
+        for (parent, slot) in seats {
+            if let Some(mount) = self.entities.by_id(parent) {
+                self.entities.mount(mount, slot);
+            }
+        }
+        self.transfer_observers(from);
         for (id, parent) in players {
-            self.enter(trip.from);
+            self.enter(from);
             let Some(index) = self.players.iter().position(|p| p.entity_id == id) else {
                 continue;
             };
             let p = &mut self.players[index];
             p.controls = Default::default();
             let angles = [p.yaw + turn, p.pitch];
-            let index = self.change_dimension(index, trip.to, target, angles, false);
+            let index = self.change_dimension(index, to, target, angles, false);
             self.board_player(index, parent);
         }
     }
+}
+
+fn place<T>(at: &mut T, target: T) -> bool {
+    *at = target;
+    true
 }
 
 fn relocate(value: &mut StoredEntity, target: [f64; 3], turn: f32, end: bool) -> bool {
@@ -413,6 +528,7 @@ fn relocate(value: &mut StoredEntity, target: [f64; 3], turn: f32, end: bool) ->
         StoredEntity::Mob(m) => {
             m.head_yaw += if end { 90. - m.yaw } else { turn };
             m.sync.base = target;
+            crate::entity::mob::vanilla::illager::leave_raid(m);
             (&mut m.pos, &mut m.vel, &mut m.yaw)
         }
         StoredEntity::Item(e) => {
@@ -427,15 +543,44 @@ fn relocate(value: &mut StoredEntity, target: [f64; 3], turn: f32, end: bool) ->
             e.sync.base = target;
             (&mut e.pos, &mut e.velocity, &mut e.rotation[0])
         }
+        StoredEntity::Stand(e) => {
+            e.sent_pos = target;
+            e.wake();
+            (&mut e.pos, &mut e.vel, &mut e.yaw)
+        }
         StoredEntity::Cart(e) => {
             e.sync.base = target;
+            e.command_delay = entity::cart::COMMAND_DELAY;
             (&mut e.pos, &mut e.velocity, &mut e.rotation[0])
         }
         StoredEntity::Arrow(e) => (&mut e.pos, &mut e.velocity, &mut e.rotation[0]),
         StoredEntity::Fireball(e) => (&mut e.pos, &mut e.velocity, &mut e.rotation[0]),
         StoredEntity::FallingBlock(e) => (&mut e.pos, &mut e.velocity, &mut e.rotation[0]),
         StoredEntity::Tnt(e) => (&mut e.pos, &mut e.velocity, &mut e.rotation[0]),
-        _ => return false,
+        // Portals leave the rest alone, so only a command brings them here.
+        StoredEntity::Crystal(e) => (&mut e.pos, &mut e.velocity, &mut e.rotation[0]),
+        StoredEntity::Eye(e) => (&mut e.pos, &mut e.velocity, &mut e.rotation[0]),
+        StoredEntity::Prop(e) => {
+            e.rotation[0] += if end { 90. - e.rotation[0] } else { turn };
+            return place(&mut e.pos, target);
+        }
+        StoredEntity::Cloud(e) => return place(&mut e.pos, target),
+        StoredEntity::OminousItem(e) => {
+            e.sync = Default::default();
+            return place(&mut e.pos, target);
+        }
+        StoredEntity::Fangs(e) => {
+            e.sync = Default::default();
+            return place(&mut e.pos, target);
+        }
+        StoredEntity::Frame(e) => return place(&mut e.anchor, entity::mob::block_at(target)),
+        StoredEntity::Painting(e) => return place(&mut e.anchor, entity::mob::block_at(target)),
+        StoredEntity::Cushion(e) => {
+            e.move_to(target);
+            e.rotation[0] += if end { 90. - e.rotation[0] } else { turn };
+            return true;
+        }
+        StoredEntity::Tree(_) | StoredEntity::Raw(_) => return false,
     };
     *pos = target;
     let turn = if end { 90. - *yaw } else { turn };
@@ -461,7 +606,8 @@ fn relocate(value: &mut StoredEntity, target: [f64; 3], turn: f32, end: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::entity_chunks::tests::{TestWorld, load, open_game};
+    use crate::game::entity_chunks::tests::{TestWorld, load, open_game, open_game_on_threads};
+    use crate::world::wait::Wait;
     use glowberry_nbt::{Compound, Tag};
     use uuid::Uuid;
 
@@ -494,6 +640,41 @@ mod tests {
         }
         gate(game, Axis::Z);
         game.enter(Dimension::Overworld);
+    }
+
+    /// The chunks around a portal exit or a respawn point stay loaded while
+    /// a player waits for the rest. Their entities have to stay with them.
+    #[test]
+    fn mobs_stay_in_chunks_a_traveller_waits_for() {
+        use super::super::{Arrival, Travel};
+        let dir =
+            TestWorld(std::env::temp_dir().join(format!("glowberry-wait-{}", Uuid::new_v4())));
+        let mut game = open_game(&dir.0);
+        load(&mut game, ORIGIN);
+        let pig = |game: &mut Game| {
+            let data = Compound::new().with("NoAI", true);
+            game.summon("minecraft:pig", [8.5, 100., 8.5], data)
+                .unwrap();
+        };
+        pig(&mut game);
+        game.travels.push(Travel {
+            conn: 1,
+            from: Dimension::Nether,
+            to: Dimension::Overworld,
+            arrival: Arrival::EndPlatform,
+            held: [ORIGIN; 2],
+        });
+        game.ticks = 20;
+        game.finish_dimension_tick();
+        assert!(game.world.loaded(ORIGIN).is_some());
+        let stayed = game.entities.len();
+        game.travels.clear();
+        pig(&mut game);
+        game.shutdown();
+        let mut game = open_game(&dir.0);
+        load(&mut game, ORIGIN);
+        assert_eq!((stayed, game.entities.len()), (1, 2));
+        game.shutdown();
     }
 
     #[test]
@@ -710,6 +891,44 @@ mod tests {
     }
 
     #[test]
+    fn a_guided_shot_crosses_and_falls_without_its_target() {
+        use crate::entity::{fireball, saved};
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = open_game(dir.path());
+        crate::game::commands::console(&mut game, "gamerule spawn_mobs false");
+        crate::game::commands::console(&mut game, "difficulty normal");
+        load(&mut game, ORIGIN);
+        gate(&mut game, Axis::X);
+        nether_fixture(&mut game);
+        let pig = game
+            .summon(
+                "minecraft:pig",
+                [14.5, 101., 8.5],
+                Compound::new().with("NoAI", true),
+            )
+            .unwrap();
+        let target = game.entities.mob(pig).uuid.as_u128();
+        let data = Compound::new()
+            .with("Target", saved::uuid_words(target))
+            .with("Steps", 20)
+            .with("Dir", 5i8)
+            .with("TXD", 0.15);
+        let shot = game
+            .summon(fireball::BULLET_NAME, [7.6, 101., 8.4], data)
+            .unwrap();
+        let id = game.entities.fireball(shot).id;
+        game.tick_entities();
+        game.run_crossings();
+        game.run_crossings();
+        game.enter(Dimension::Nether);
+        let shot = game.entities.by_id(id).unwrap();
+        assert!(game.entities.fireball(shot).guided());
+        assert!(game.entities.fireball(shot).portal_cooldown > 0);
+        game.tick_fireball(shot);
+        assert_eq!(game.entities.fireball(shot).velocity[1], -0.04);
+    }
+
+    #[test]
     fn portal_item_ticks_until_the_last_arrival_expires() {
         for renew in [false, true] {
             let dir =
@@ -757,6 +976,8 @@ mod tests {
             assert!(game.entities.is_empty());
             assert!(game.world.is_idle());
             game.enter(Dimension::Overworld);
+            // It stays open while an entity write is queued.
+            game.flush_dimensions();
             game.ticks += 601;
             game.close_idle_dimensions();
             assert!(!game.is_open(Dimension::Nether));
@@ -768,7 +989,7 @@ mod tests {
     fn portal_tree_survives_saves_on_both_sides() {
         let dir =
             TestWorld(std::env::temp_dir().join(format!("glowberry-portals-{}", Uuid::new_v4())));
-        let mut game = open_game(&dir.0);
+        let mut game = open_game_on_threads(&dir.0);
         load(&mut game, ORIGIN);
         gate(&mut game, Axis::X);
         nether_fixture(&mut game);
@@ -792,7 +1013,7 @@ mod tests {
         assert_eq!(game.crossings.len(), 1);
         game.save_and_flush();
         game.shutdown();
-        let mut game = open_game(&dir.0);
+        let mut game = open_game_on_threads(&dir.0);
         load(&mut game, ORIGIN);
         let cow = game.entities.find_mob_by_uuid(uuid).unwrap();
         let rider = game.entities.find_mob_by_uuid(pig).unwrap();
@@ -806,7 +1027,7 @@ mod tests {
         assert!(game.is_open(Dimension::Nether));
         assert_eq!(game.crossings.len(), 1);
         game.enter(Dimension::Overworld);
-        game.unload_entities();
+        game.unload_chunks();
         assert_eq!(game.entities.len(), 2);
         game.enter(Dimension::Nether);
         let [low, high] = game.crossings[0].held;
@@ -832,11 +1053,12 @@ mod tests {
         game.ticks += 300;
         game.finish_dimension_tick();
         game.enter(Dimension::Overworld);
+        game.flush_dimensions();
         game.ticks += 601;
         game.close_idle_dimensions();
         assert!(!game.is_open(Dimension::Nether));
         game.shutdown();
-        let mut game = open_game(&dir.0);
+        let mut game = open_game_on_threads(&dir.0);
         load(&mut game, ORIGIN);
         assert!(game.entities.is_empty());
         game.enter(Dimension::Nether);
@@ -884,7 +1106,6 @@ mod tests {
 
     #[test]
     fn recorded_portal_creation_in_a_cold_nether() {
-        use std::time::{Duration, Instant};
         let Ok(path) = std::env::var("GLOWBERRY_PORTAL_BLOCKS") else {
             return;
         };
@@ -916,13 +1137,12 @@ mod tests {
             }
         }
         game.tick_entities();
-        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut wait = Wait::new("the Nether exit");
         while !game.crossings.is_empty() {
-            assert!(Instant::now() < deadline, "waiting for the Nether exit");
+            wait.on_world(&game.world);
             game.run_crossings();
             game.world.tick();
             game.install_entities();
-            std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(game.dimension(), Dimension::Nether);
         assert!(game.world.loaded(ORIGIN).is_some());
@@ -982,6 +1202,7 @@ mod tests {
         gate(&mut game, Axis::X);
         nether_fixture(&mut game);
         for name in [
+            "shulker_bullet",
             "pig",
             "item",
             "experience_orb",

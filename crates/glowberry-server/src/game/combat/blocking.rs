@@ -7,7 +7,7 @@ use glowberry_protocol::item::{Component, ComponentValue as Value};
 
 const BLOCKS_ATTACKS: &str = "minecraft:blocks_attacks";
 
-pub(in crate::game) fn can_block(stack: &ItemStack) -> bool {
+pub(crate) fn can_block(stack: &ItemStack) -> bool {
     match enchantments::component(stack, BLOCKS_ATTACKS) {
         Some(patch) => patch.is_some(),
         None => stack.item().blocking().is_some(),
@@ -175,7 +175,7 @@ impl Game {
         let pos = player.position;
         let direction = source
             .direction
-            .or_else(|| source.cause.map(|(_, at)| [pos[0] - at[0], pos[2] - at[2]]));
+            .or_else(|| source.origin().map(|at| [pos[0] - at[0], pos[2] - at[2]]));
         let Some([x, z]) = direction else {
             return 0.;
         };
@@ -218,12 +218,12 @@ impl Game {
             let disable = if let Some(p) = self.players.iter().find(|p| p.entity_id == attacker) {
                 p.inventory.main_hand().item().melee().disable_ticks
             } else if let Some(slot) = self.entities.by_id(attacker).filter(|s| s.is_mob()) {
-                self.entities
-                    .mob(slot)
-                    .equipment("mainhand")
+                let mob = self.entities.mob(slot);
+                mob.equipment("mainhand")
                     .item()
                     .melee()
                     .disable_ticks
+                    .max(mob.ty.hooks.shield_break)
             } else {
                 0
             };
@@ -256,7 +256,7 @@ impl Game {
                             .unwrap() as i32,
                         source_cause_id: source.cause.map(|(id, _)| id),
                         source_direct_id: source.direct,
-                        source_position: None,
+                        source_position: source.position,
                     },
                 );
             } else if let Some(sound) = block.sound {

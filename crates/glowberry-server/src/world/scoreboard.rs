@@ -28,6 +28,14 @@ pub const COLOURS: [&str; 16] = [
 ];
 pub const VISIBILITY: [&str; 4] = ["always", "never", "hideForOtherTeams", "hideForOwnTeam"];
 pub const COLLISION: [&str; 4] = ["always", "never", "pushOtherTeams", "pushOwnTeam"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollisionRule {
+    Always,
+    Never,
+    PushOtherTeams,
+    PushOwnTeam,
+}
 pub const BAR_COLOURS: [&str; 7] = ["pink", "blue", "red", "green", "yellow", "purple", "white"];
 pub const OVERLAYS: [&str; 5] = [
     "progress",
@@ -118,35 +126,6 @@ impl Board {
             .remove("DisplaySlots")
             .and_then(Tag::into_compound)
             .unwrap_or_default();
-        for mut entry in records(&mut data, "PlayerScores") {
-            let Some(id) = entry.str("Objective").and_then(|s| board.objective(s)) else {
-                tracing::warn!(holder=?entry.str("Name"), objective=?entry.str("Objective"), "skipping score with missing objective");
-                continue;
-            };
-            let Some(name) = entry.remove("Name").and_then(Tag::into_str) else {
-                tracing::warn!(objective=?entry.str("Objective"), "skipping score with missing holder");
-                continue;
-            };
-            entry.remove("Objective");
-            let value = entry
-                .remove("Score")
-                .and_then(|v| v.as_int())
-                .unwrap_or_default();
-            let enabled = !entry
-                .remove("Locked")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            board
-                .holders
-                .entry(name)
-                .or_insert_with(|| Vec::with_capacity(1))
-                .push(Score {
-                    objective: id,
-                    value,
-                    enabled,
-                    extra: (!entry.is_empty()).then(|| Box::new(entry)),
-                });
-        }
         board.teams = records(&mut data, "Teams")
             .enumerate()
             .map(|(id, mut data)| {
@@ -164,6 +143,7 @@ impl Board {
             })
             .collect();
         board.extra = data;
+        board.restore_scores(None);
         let bars = load(BARS, &mut board.bars_unreadable);
         for (key, tag) in bars.iter() {
             if let Some(data) = tag.as_compound().filter(|n| n.contains("Name")) {
@@ -180,6 +160,67 @@ impl Board {
         }
         board
     }
+
+    pub(crate) fn add_objective(&mut self, data: Compound) {
+        self.objectives.push(data);
+        self.restore_scores(Some(self.objectives.len() - 1));
+    }
+
+    /// Restore scores as soon as their objective returns, so a restart
+    /// cannot change them or bring back a score reset in the meantime.
+    fn restore_scores(&mut self, added: Option<usize>) {
+        let Some(Tag::List(scores)) = self.extra.remove("PlayerScores") else {
+            return;
+        };
+        let mut unused = Vec::new();
+        for tag in scores.into_vec() {
+            let Some(mut entry) = tag.into_compound() else {
+                continue;
+            };
+            if added.is_some_and(|id| entry.str("Objective") != Some(self.name(id))) {
+                unused.push(Tag::compound(entry));
+                continue;
+            }
+            let Some(id) = entry.str("Objective").and_then(|s| self.objective(s)) else {
+                tracing::warn!(holder=?entry.str("Name"), objective=?entry.str("Objective"), "skipping score with missing objective");
+                unused.push(Tag::compound(entry));
+                continue;
+            };
+            if entry.str("Name").is_none() {
+                tracing::warn!(objective=?entry.str("Objective"), "skipping score with missing holder");
+                unused.push(Tag::compound(entry));
+                continue;
+            }
+            let name = entry.remove("Name").and_then(Tag::into_str).unwrap();
+            entry.remove("Objective");
+            let value = entry
+                .remove("Score")
+                .and_then(|v| v.as_int())
+                .unwrap_or_default();
+            let enabled = !entry
+                .remove("Locked")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let scores = self
+                .holders
+                .entry(name)
+                .or_insert_with(|| Vec::with_capacity(1));
+            // Earlier saves wrote live scores first and appended stale copies.
+            if scores.iter().any(|score| score.objective == id) {
+                continue;
+            }
+            scores.push(Score {
+                objective: id,
+                value,
+                enabled,
+                extra: (!entry.is_empty()).then(|| Box::new(entry)),
+            });
+        }
+        if !unused.is_empty() {
+            self.extra.insert("PlayerScores", unused);
+        }
+    }
+
     pub(crate) fn save(&self, write: impl Fn(&'static str, Compound)) {
         if self.changed && !self.unreadable {
             let mut data = self.extra.clone();
@@ -216,6 +257,9 @@ impl Board {
                     scores.push(Tag::compound(entry));
                 }
             }
+            if let Some(Tag::List(unused)) = data.remove("PlayerScores") {
+                scores.extend(unused.into_vec());
+            }
             data.insert("PlayerScores", scores);
             write(FILE, data)
         }
@@ -242,6 +286,40 @@ impl Board {
     }
     pub fn team(&self, holder: &str) -> Option<&Team> {
         self.teams.get(*self.membership.get(holder)?)
+    }
+    pub fn team_index(&self, holder: &str) -> Option<usize> {
+        self.membership.get(holder).copied()
+    }
+    pub fn entity_team_index(&self, uuid: u128) -> Option<usize> {
+        if self.membership.is_empty() {
+            return None;
+        }
+        let mut buf = [0u8; 36];
+        let name = Uuid::from_u128(uuid).hyphenated().encode_lower(&mut buf);
+        self.team_index(name)
+    }
+    /// Vanilla's team collision rule: `pushOtherTeams` only collides within the
+    /// same team, while `pushOwnTeam` only collides with other teams or unteamed
+    /// entities.
+    pub fn allows_push(&self, a: Option<usize>, b: Option<usize>) -> bool {
+        if self.teams.is_empty() {
+            return true;
+        }
+        let rule_a = a
+            .and_then(|i| self.teams.get(i))
+            .map_or(CollisionRule::Always, Team::collision_rule);
+        let rule_b = b
+            .and_then(|i| self.teams.get(i))
+            .map_or(CollisionRule::Always, Team::collision_rule);
+        if rule_a == CollisionRule::Never || rule_b == CollisionRule::Never {
+            return false;
+        }
+        let same = a.is_some() && a == b;
+        if same {
+            rule_a != CollisionRule::PushOwnTeam
+        } else {
+            rule_a != CollisionRule::PushOtherTeams && rule_b != CollisionRule::PushOtherTeams
+        }
     }
     pub fn members(&self, id: usize) -> impl Iterator<Item = &str> {
         self.membership
@@ -316,6 +394,14 @@ impl Board {
 impl Team {
     pub fn name(&self) -> &str {
         self.data.str("Name").unwrap_or_default()
+    }
+    pub fn collision_rule(&self) -> CollisionRule {
+        match self.data.str("CollisionRule").unwrap_or("always") {
+            "never" => CollisionRule::Never,
+            "pushOtherTeams" => CollisionRule::PushOtherTeams,
+            "pushOwnTeam" => CollisionRule::PushOwnTeam,
+            _ => CollisionRule::Always,
+        }
     }
     pub fn packet(&self, members: Option<&[&str]>) -> Bytes {
         let data = &self.data;

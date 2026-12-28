@@ -20,3 +20,219 @@ kept, since the client shows and picks members in it.
 
 It needs Java 25 and the server jar from `cargo xtask datagen`, either in
 `data/` or next to `GLOWBERRY_DATA_DIR`. Keep the dumps outside the repository.
+
+## Functions
+
+`functions.py` starts a vanilla server with packs of functions and records what
+a client is told, one mode per fresh directory:
+
+```sh
+for mode in run macros limits depth forks ticks loading levels high_levels bad_levels contexts queues \
+  pending long overflow_calls overflow_lines overflow_tags overflow_ifs; do
+  python3 tools/datapack-probe/functions.py "$ref/$mode" "$mode"
+done
+GLOWBERRY_FUNCTION_TRACE="$ref" cargo test --release -p glowberry-server --lib functions::tests
+```
+
+| Mode | What it records |
+| --- | --- |
+| `run` | Feedback, stores, returns, conditions, tags, errors and completions |
+| `macros` | Every type of argument, `with` sources and lines that don't parse once filled in |
+| `limits`, `depth`, `forks` | What each command costs, where recursion stops and the fork limit |
+| `ticks` | The load and tick tags, `/schedule` and its place in the tick, and the saved file over a restart |
+| `loading` | Comments, continuations, bad lines and tag files, with the server's log |
+| `levels`, `high_levels`, `bad_levels` | `function-permission-level` from -1 to 5 |
+| `contexts` | The console, RCON, signs and advancement rewards |
+| `queues` | Which functions share a command budget, and when a reward runs |
+| `pending` | When the branches of a command read their arguments and store a failure |
+| `long` | Macro and continued lines longer than a command may be |
+| `overflow_calls`, `overflow_lines`, `overflow_tags`, `overflow_ifs` | How much can wait in a run before it stops |
+
+Each takes one to two minutes. The `overflow` modes keep a core and 3 GB busy for
+up to three, and are split so that they can run side by side. Replay them with
+`--release`. A server binary as the third argument is driven
+instead of vanilla, to compare logs or the `queues` mode, whose advancements
+the replay can't load. `rewards_run_before_what_earned_them` checks their order. The command trees come from the scoreboard probe:
+
+```sh
+tools/run-java.sh tools/scoreboard-probe/ScoreboardProbe.java "$ref/trees" functions
+```
+
+Vanilla fails to suggest anything for `/schedule clear` while a tag is
+scheduled. Glowberry suggests the functions. Its log has no stack traces but
+gives the same reasons.
+
+## Data and item commands
+
+The individual replays `literal`, `motion-edits`, `cast` and `fittings` cover
+literal summons and edits, stationary entities and splits, a player's thrown
+pearl and fishing bobber, and which slots take loot. `temporary-modifiers`
+removes armour and effect modifiers and checks the next hit. `environment`
+checks number providers and conditions in all three dimensions, with the clock
+set explicitly for each point on the day track. Run each with
+`tools/replays.sh record "$ref" NAME` and `tools/replays.sh run "$ref" NAME`.
+
+`data_commands.py` records `/data`, `/clear` and `/item` on a vanilla server: every
+reply, the result `execute store` sees, the data left behind and, in some modes, the
+packets a second player is sent. Use one fresh directory per mode, named after it:
+
+```sh
+for mode in paths edits sources literals deep_values deep_joins deep_paths targets clients \
+  blocks entities0 entities1 entities2 entities3 compute compute_edges completions \
+  clear slots0 slots1 slots2 block_slots items dressed saddled carried air restart \
+  comparators0 comparators1 comparators2 comparators3; do
+  python3 tools/datapack-probe/data_commands.py "$ref/$mode" "$mode"
+done
+tools/run-java.sh tools/scoreboard-probe/ScoreboardProbe.java "$ref/trees" data
+GLOWBERRY_DATA_TRACE="$ref" cargo test -p glowberry-server --lib data::recorded
+```
+
+| Mode | What it records |
+| --- | --- |
+| `paths`, `literals` | Every step of a path and every way to write a value, with the errors |
+| `edits`, `sources` | Each `modify` operation from each source, on lists, arrays, objects and numbers |
+| `compute`, `compute_edges` | What `compute` works out, its rounding and overflow, and what it refuses |
+| `deep_values`, `deep_joins`, `deep_paths` | How deep a value may nest |
+| `targets` | Players, riders, missing targets and unloaded blocks |
+| `entities0` to `entities3` | Good and bad values for the fields of every kind of entity |
+| `blocks` | The same for every block that saves data |
+| `clients` | What a second player is sent after an edit |
+| `clear` | Predicates, counts, the slots it reaches and their order |
+| `slots0` to `slots2`, `block_slots` | Every slot name on every kind of entity and container |
+| `items`, `air` | `with`, `from`, `replace`, `fill`, `override`, counts and errors |
+| `comparators0` to `comparators3` | When comparators hear of a write to each block they read, tick by tick |
+| `restart` | The storage files, before and after a storage is emptied |
+| `dressed`, `saddled`, `carried` | What each slot refuses, the sounds and the equipment packets |
+
+`GLOWBERRY_DATA_REPORT` names a folder for a list of every difference. The replay
+leaves out what it knows to differ in `known`: keys an entity or block doesn't use
+stay in Glowberry's copy, and a player's saddle and body slots hold nothing. Comparators don't
+read shelves or item frames yet, or a lectern that only claims to hold a book. Loot
+goes in slots that should refuse it, but not in a decorated pot, and emptying an
+empty slot of a chiselled bookshelf changes what its comparator reads.
+
+## Reloads
+
+`reload.py` records tags from packs, `/reload` and `/datapack`: every packet a
+reload could touch, the replies, the completions and the lists in `level.dat`.
+
+```sh
+for mode in tags reload broken packs menus joins found scan; do
+  python3 tools/datapack-probe/reload.py "$ref/$mode" "$mode"
+done
+GLOWBERRY_RELOAD_TRACE="$ref" cargo test -p glowberry-server --lib datapacks::tests
+```
+
+| Mode | What it records |
+| --- | --- |
+| `tags` | Nested, optional, missing, circular, replaced, filtered and broken tags, in the packet and in commands |
+| `reload` | Edits, `#minecraft:load`, functions that reload, schedules, `/tick` and packs that disappear |
+| `broken` | One mistake of each kind, and what is left afterwards |
+| `packs` | `/datapack` in full, with orders, errors, completions and `create` |
+| `menus` | Crafting, stonecutting, smithing and smelting that began before a reload |
+| `joins` | A login and a change of dimension around a reload |
+| `found`, `scan` | When a new pack is noticed and turned on |
+
+Each takes one to two minutes and they can run side by side. The replay names
+the steps it leaves out and why.
+
+## Loot tables, predicates and item modifiers
+
+`loot.py` records what packs can do with loot tables, predicates, item modifiers and
+number providers, by id and written out in a command:
+
+```sh
+for mode in broken modifiers predicates players entities numbers selectors modify \
+  tables contexts chests; do
+  python3 tools/datapack-probe/loot.py "$ref/$mode" "$mode"
+done
+GLOWBERRY_PACK_LOOT_TRACE="$ref" cargo test -p glowberry-server --lib data::recorded
+```
+
+| Mode | What it records |
+| --- | --- |
+| `broken` | One mistake of each kind in a file, missing references, loops, and whether `/reload` minds |
+| `modifiers` | Every item modifier on a range of items |
+| `predicates`, `players`, `entities` | Every kind of test, and what one can ask of a player and of each entity |
+| `numbers` | Number providers through `/compute` |
+| `selectors` | `execute if predicate` and the `predicate` option |
+| `modify` | `/item modify` and the last argument of `/item replace ... from` |
+| `tables` | Entry types, pools, nested tables, sequences and `/loot` |
+| `contexts` | What a table is told by blocks, mobs, chests, fishing, gifts, bartering and explosions |
+| `chests` | Chests that name a pack's table, opened before and after it changes or goes |
+
+The replay's `known` gives the reason for each line it leaves out. Vanilla crashes
+the command for a `time_check` with a period of 0, where Glowberry's test fails.
+
+## Entity commands
+
+`entity_commands.py` records `/attribute`, `/damage`, `/ride`, `/rotate`, `/enchant`,
+`/swing`, `/compute` and `/setblock` over the same block: the replies, the outcome, the
+state left behind and the packets two players are sent. The world stands still
+between commands, so only what a command did shows. Use one fresh directory per mode:
+
+```sh
+for mode in gear_edit spawn_traits ride_hits fireball_entry attributes attribute_ranges attribute_bases0 attribute_bases1 attribute_bases2 \
+  attribute_sent attribute_clients attribute_lives absorption damage damage_kinds0 damage_kinds1 \
+  damage_kinds2 damage_types0 damage_types1 damage_types2 damage_players damage_rules \
+  deaths deadly ride ride_kinds0 ride_kinds1 ride_turns ride_facing rotate enchant swing \
+  swing_turns compute_command compute_invalid same_block completions saves stacks0 stacks1 \
+  stacks2 lowered0 lowered1 lowered2; do
+  python3 tools/datapack-probe/entity_commands.py "$ref/$mode" "$mode"
+done
+tools/run-java.sh tools/scoreboard-probe/ScoreboardProbe.java "$ref/trees" entities
+GLOWBERRY_ENTITY_COMMAND_TRACE="$ref" \
+  cargo test -p glowberry-server --lib -- data::recorded entity_replay
+```
+
+| Mode | What it records |
+| --- | --- |
+| `gear_edit` | Armour after a single edit to equipment and attributes, immediately and after a tick |
+| `spawn_traits` | Follow bonuses and handedness after a summon with no tag. Cave spiders and mannequins lack the bonus. |
+| `attributes`, `attribute_ranges`, `attribute_bases*` | Every subcommand, the range of each attribute and the bases of every mob |
+| `literal` (data probe) | Failed writes on new and existing storage, explicit summon data and changed entity metadata |
+| `absorption` | Attribute packets when players, armour stands and mobs gain, strengthen or lose absorption |
+| `attribute_sent`, `attribute_clients`, `attribute_lives` | What clients are told, and what lasts through a relog, a death and the End |
+| `damage`, `damage_kinds*`, `damage_types*`, `damage_rules` | Every damage type on everything that can or can't be hurt, by difficulty and game rule |
+| `damage_players`, `deaths`, `deadly` | Shields, totems, death messages and deaths in the middle of a function or a selector's list |
+| `fireball_entry` | A fireball hits on entering a box. Starting inside its margin leaves the target unharmed. |
+| `ride_hits` | Projectiles rising into their riders, crystal knockback and the packets each client sees on removal |
+| `ride`, `ride_kinds*` | Vehicle seats, including projectiles, loose items, orbs, TNT, crystals and frames, stacks, loops and distant riders |
+| `environment` | Scalar values, colours, moon phases and adult and baby villager schedules at fixed times |
+| `stacks*` | How many can sit on one another, joined, summoned and with a player on top, over a restart |
+| `lowered*` | Health and absorption over a maximum lowered in the same tick, through hits, healing and effects |
+| `ride_turns`, `ride_facing`, `rotate`, `swing_turns` | Which way things face, before and after a tick |
+| `compute_command`, `compute_invalid` | Each context, and what it refuses |
+| `same_block` | A comparator beside a block that is set again with other data |
+
+Vanilla lets any number ride one another, keeps a stack of 254 block displays through a
+restart and loses all of one with 255, as saves nest at most 512 levels deep. Glowberry
+refuses to join more than 200, which leaves room for the riders' own data. Only `stacks0`
+is played back.
+
+`known` in `commands/entity_replay.rs` and `commands/data/recorded.rs` lists where the two
+differ. Vanilla takes a dead player's body away after a second, puts a mob's gear on in
+its first tick and lets mobs without AI keep their speed.
+
+## Synced registries
+
+Run `python3 tools/datapack-probe/registries.py <fresh folder> <mode>` once per mode. The optional third argument is a Glowberry binary. Set `PROBE_SERVERS=1` to run one server at a time or `PROBE_ONLY` to select wire or broken cases by regular expression.
+
+`wire` checks both known pack replies, replacements, pack order and filters. Compare entries by name because Glowberry keeps stock ids. `broken` records startup decisions. `damage_new` and `damage_changed` watch damage, tags, scaling and death messages. `enchant_new`, `decor` and `variants` cover commands, components and entities. `restarts` follows a pack through reload, disable, enable and restart. Glowberry deliberately preserves missing names on disk. The save fixture checks their return.
+
+Use `tools/replays.sh record <folder> pack-registries pack-broken pack-references` then `tools/replays.sh run <folder> pack-registries pack-broken pack-references`. Keep recordings outside the checkout.
+
+## Merchant trades
+
+`python3 tools/datapack-probe/trades.py "$ref"` records the merchant offers
+packets from the same flat world across reloads and restarts. Replay with
+`GLOWBERRY_PACK_TRADES="$ref" cargo test -p glowberry-server --lib pack_trades_match_vanilla`.
+
+The first farmer has a new trade and a replaced one through nested tags.
+Changing the trade and set files takes a restart. Changing the tag reaches
+the next farmer on reload. Removing the tag leaves the last list in force.
+The original offers survive even a restart without their files. Later starts
+exercise direct lists, an extended stock tag, an empty level, all three
+wandering sets, inline predicates, modifiers and counts. A missing trade,
+broken JSON and a named item modifier prevent startup. The item modifier
+registry isn't available when vanilla reads trades.

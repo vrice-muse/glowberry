@@ -9,7 +9,7 @@ use glowberry_protocol::{
 };
 use uuid::Uuid;
 
-use super::{Game, Player, items::position_sync, ray::Ray};
+use super::{Game, items::position_sync, ray::Ray};
 use crate::{
     block::Effect,
     entity::{
@@ -19,7 +19,6 @@ use crate::{
     world::chunk::ChunkPos,
 };
 
-const RANGE: f64 = 64.0;
 const SYNC_INTERVAL: u8 = 4;
 
 impl Game {
@@ -89,7 +88,7 @@ impl Game {
         {
             return;
         }
-        self.entities.eye_mut(slot).tick();
+        self.entities.eye_mut(slot).tick(&self.world);
         self.entities.refile(slot, before);
         let eye = self.entities.eye(slot);
         if !eye.expired() {
@@ -132,12 +131,6 @@ impl Game {
             );
         }
     }
-}
-
-pub(super) fn visible(eye: &Eye, player: &Player, range: f64) -> bool {
-    let [x, _, z] = eye.pos;
-    let [px, _, pz] = player.position;
-    !eye.expired() && (x - px).abs() <= range.min(RANGE) && (z - pz).abs() <= range.min(RANGE)
 }
 
 pub(super) fn pairing(eye: &Eye) -> [Bytes; 2] {

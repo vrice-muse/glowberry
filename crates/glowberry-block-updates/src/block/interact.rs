@@ -21,10 +21,19 @@ pub struct Actor<'a> {
     pub off_hand: &'a ItemStack,
     /// Creative players reach further and break blocks outright.
     pub creative: bool,
+    /// Blocks between the eyes and a block they can work.
+    pub reach: f64,
     pub hungry: bool,
     /// Survival and creative players may place blocks and retune repeaters;
     /// adventure and spectator players may not.
     pub may_build: bool,
+    /// Alive, allowed to build and not waiting on a teleport.
+    pub can_edit: bool,
+    /// May place, break and open command blocks and their like: in creative
+    /// with permission level 2.
+    pub operator: bool,
+    /// Whether the client reads filtered sign text.
+    pub text_filtering: bool,
 }
 
 impl Actor<'_> {
@@ -50,14 +59,13 @@ impl Actor<'_> {
     }
 
     /// Whether the nearest point of the block at `pos` is within reach of the
-    /// player's eyes: 4.5 blocks, or 5 in creative, with the extra block of
-    /// slack vanilla's server allows.
+    /// player's eyes, with the extra block of slack vanilla's server allows.
     pub fn can_reach(&self, pos: BlockPos) -> bool {
         self.within_block_range(pos, 1.0)
     }
 
     pub fn within_block_range(&self, pos: BlockPos, slack: f64) -> bool {
-        let reach = if self.creative { 5.0 } else { 4.5 } + slack;
+        let reach = self.reach + slack;
         let eye = self.eye_position();
         let min = [pos.x, pos.y, pos.z].map(f64::from);
         let distance_sq: f64 = (0..3)
@@ -182,17 +190,22 @@ pub fn choose_state<W: Host>(
     let stays = |state: BlockState| (level.rules.behaviour(state).supported)(level, pos, state);
     let state = match placement {
         ItemPlacement::None | ItemPlacement::Action(_) | ItemPlacement::OnWater(_) => None,
-        // Glowberry has no operators yet, so nobody may place these.
-        ItemPlacement::OperatorOnly(_) => None,
+        ItemPlacement::OperatorOnly(_) if !actor.operator => None,
         ItemPlacement::UprightOrWall {
             upright,
             wall,
             attachment,
         } => upright_or_wall(&context, upright, wall, attachment, stays)
             .filter(|&state| clear_of(state, pos, obstacles)),
-        ItemPlacement::Block(block) | ItemPlacement::TwoTall(block) => {
-            (level.rules.behaviour(block.default_state()).placement)(&context, block)
-                .filter(|&state| stays(state) && clear_of(state, pos, obstacles))
+        ItemPlacement::Block(block)
+        | ItemPlacement::BlockAction(block, _)
+        | ItemPlacement::TwoTall(block)
+        | ItemPlacement::OperatorOnly(block) => {
+            let behaviour = level.rules.behaviour(block.default_state());
+            (behaviour.placement)(&context, block).filter(|&state| {
+                stays(state)
+                    && (behaviour.place_through_entities || clear_of(state, pos, obstacles))
+            })
         }
     }?;
     Some((pos, state))
@@ -273,8 +286,12 @@ pub fn builder(pos: BlockPos, hand: &ItemStack) -> Actor<'_> {
         main_hand: hand,
         off_hand: &EMPTY,
         creative: true,
+        reach: 5.0,
         hungry: false,
         may_build: true,
+        can_edit: true,
+        operator: false,
+        text_filtering: false,
     }
 }
 

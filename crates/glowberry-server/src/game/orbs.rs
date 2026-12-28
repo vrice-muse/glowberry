@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     enchantments::{self as enchanting, Context as EnchantContext},
-    entity::{ORBS, Slot, intersects, orb::Orb, physics},
+    entity::{ORBS, Slot, current::Immersion, intersects, orb::Orb, physics},
     inventory::OFF_HAND,
     world::{
         World,
@@ -27,7 +27,6 @@ use crate::{
 const VALUES: [i32; 11] = [2477, 1237, 617, 307, 149, 73, 37, 17, 7, 3, 1];
 const SIZE: f64 = 0.5;
 const MERGE_GROUPS: i32 = 40;
-const TRACKING_RANGE: f64 = 96.0;
 
 impl Orb {
     pub(super) fn hitbox(&self) -> Aabb {
@@ -36,13 +35,6 @@ impl Orb {
             min: [x - SIZE * 0.5, y, z - SIZE * 0.5],
             max: [x + SIZE * 0.5, y + SIZE, z + SIZE * 0.5],
         }
-    }
-
-    pub(super) fn visible(&self, player: &Player) -> bool {
-        let range = TRACKING_RANGE.min(f64::from((player.view.radius - 1) * 16));
-        let [x, _, z] = self.pos;
-        (x - player.position[0]).powi(2) + (z - player.position[2]).powi(2) <= range.powi(2)
-            && player.chunks.sent.contains(&ChunkPos::containing(x, z))
     }
 
     pub(super) fn pairing(&self, kind: i32) -> [Bytes; 2] {
@@ -90,14 +82,16 @@ impl Orb {
 
         let [x, y, z] = self.pos;
         let block = BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
-        if physics::in_water(world, [x, y + SIZE * 0.5, z]) {
+        let immersion = Immersion::of(world, self.hitbox());
+        immersion.carry(&mut self.velocity);
+        if physics::eyes_in_water(world, [x, y + SIZE * 0.85, z]) {
             self.velocity[0] *= 0.99;
             self.velocity[1] = (self.velocity[1] + 0.0005).min(0.06);
             self.velocity[2] *= 0.99;
         } else if !self.saved.no_gravity && !physics::is_stuck(world, &self.hitbox()) {
             self.velocity[1] -= 0.03;
         }
-        if let Some((_, false)) = physics::fluid_at(world, block) {
+        if physics::is_lava(world.block(block)) {
             self.velocity = [
                 f64::from((rng.next_f32() - rng.next_f32()) * 0.2),
                 0.2,
@@ -117,28 +111,53 @@ impl Orb {
         }
         let moved = physics::collide(world, &self.hitbox(), self.velocity);
         self.on_ground = moved.landed(self.velocity[1]);
-        let drag = if self.on_ground {
-            let below = BlockPos::new(block.x, (y + moved.delta[1] - 1.0).floor() as i32, block.z);
-            f64::from(0.98f32 * world.block(below).block().data().friction)
-        } else {
-            f64::from(0.98f32)
-        };
-        let fall_speed = self.velocity[1];
-        for (axis, pos) in self.pos.iter_mut().enumerate() {
-            *pos += moved.delta[axis];
+        let wanted = self.velocity;
+        let fall_speed = wanted[1];
+        moved.apply_to(&mut self.pos, self.velocity);
+        self.fall = physics::fall_after(
+            self.fall,
+            moved.delta[1],
+            self.on_ground || immersion.water().is_some(),
+        );
+        let landed = self.on_ground.then_some(moved.delta);
+        let bounds = self.hitbox();
+        let footing = || physics::footing(world, &bounds, landed, physics::LONG_REACH);
+        let floor = self.on_ground.then(footing);
+        let drag = f64::from(0.98f32 * floor.map_or(1.0, |floor| floor.block().data().friction));
+        for axis in 0..3 {
             if axis != 1 && moved.collided[axis] {
                 self.velocity[axis] = 0.0;
             }
         }
-        if moved.collided[1] {
+        if self.on_ground {
+            let falls = [0.03, f64::from(0.98_f32)];
+            physics::touch_down(
+                world,
+                &bounds,
+                moved.delta,
+                fall_speed,
+                falls,
+                &mut self.velocity,
+            );
+        } else if moved.collided[1] {
             self.velocity[1] = 0.0;
         }
-        let bubbles =
-            physics::BubbleContact::apply(world, self.hitbox(), moved.delta, &mut self.velocity[1])
-                .surfaces;
+        let bubbles = physics::BlockContact::apply(
+            world,
+            self.hitbox(),
+            [moved.delta, wanted],
+            self.on_ground,
+            &mut self.velocity,
+        )
+        .surfaces;
         for axis in &mut self.velocity {
             *axis *= drag;
         }
+        let grip = f64::from(physics::grip(world, self.pos, || {
+            floor.unwrap_or_else(footing)
+        }));
+        self.velocity[0] *= grip;
+        self.velocity[2] *= grip;
         if self.on_ground && fall_speed < -0.03 {
             self.velocity[1] = -fall_speed * 0.4;
         }
@@ -202,16 +221,24 @@ impl Game {
             ticks: 0,
             target: None,
             on_ground: false,
+            fall: 0.,
             saved: Default::default(),
         };
+        let id = orb.id;
+        let slot = self.entities.add_orb(orb);
+        // Its viewers see it this tick, not on the next pass.
+        let percentage = self.shared.config.entity_broadcast_range.get();
         let mut pairing = None;
-        for player in self.players.iter_mut().filter(|p| orb.visible(p)) {
+        for player in &mut self.players {
+            if !super::items::visible(&self.entities, slot, player, percentage) {
+                continue;
+            }
+            let orb = self.entities.orb(slot);
             for packet in pairing.get_or_insert_with(|| orb.pairing(self.orb_entity_type)) {
                 player.send_bytes(packet.clone());
             }
-            player.tracking.insert(orb.id);
+            player.tracking.insert(id);
         }
-        self.entities.add_orb(orb);
     }
 
     pub(super) fn tick_orb(&mut self, slot: Slot) {
@@ -256,6 +283,7 @@ impl Game {
             .orb_mut(slot)
             .tick(&self.world, &self.players, &mut self.rng);
         self.entities.refile(slot, before);
+        self.body_came_down(slot, before, self.entities.orb(slot).on_ground);
         self.bubble_particles(bubbles);
         self.tick_orb_cauldron(slot);
     }

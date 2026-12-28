@@ -15,9 +15,12 @@ the old one.
 Run `tools/azbot/run-end.sh --end <server> <bot>` from the repository root
 to check both trips through an End portal. The [End test](src/end.rs)
 checks the obsidian platform, End stone, a crystal on its spike and the
-generated fountain. It enters the exit and acknowledges the credits. The
-second trip skips them. Use `--end-eye` to check a thrown eye on a normal
-world as well.
+closed fountain. In `--end` it visits a ship, checks the brewing stand, item
+frame and shulker, and earns the End city advancement. It kills the dragon
+with a command, enters the exit it opens
+and acknowledges the credits. The second trip skips them. Use `--end-eye` to check a thrown eye on a normal
+world as well. The [dragon test](src/dragon.rs) stays for the fight: the bar, a
+crystal, the kill and what it leaves, then a gateway both ways after a restart.
 
 In the [hopper test](src/hopper.rs), the bot builds a smelting line. Hoppers
 feed raw iron and coal into a furnace. The test fails if an iron ingot never
@@ -73,3 +76,27 @@ directly, so we also remove SOCKS5 support and its `socks5-impl` dependency.
 
 See the [Azalea setup](azalea/README.md) for the full patch list and how
 to update an existing checkout.
+
+### Local worktree cache
+
+On Linux, use `bot=$(tools/build-local.py)` from the repository root
+and pass `"$bot"` as the bot path to the runner. The helper prepares the
+pinned Azalea checkout and prints the executable path after a successful
+build. It requires Python 3 and the normal nightly toolchain.
+
+Only use this cache for trusted local checkouts. The key includes the bot
+and patched dependency trees, Cargo configuration, compiler and build
+environment. Local source edits use Cargo directly. Concurrent builds of
+one key share a lock. Remove `glowberry/azbot` under your user cache
+directory when finished with old builds. Use the ordinary Cargo command
+above for custom targets or a clean verification build.
+
+### Reusing a release build for review
+
+After data generation, run `server=$(tools/build-local.py --server)` on
+Linux and pass `"$server"` to the bot runner. This opt-in cache is for
+trusted local worktrees. It checks the exact commit, generated file names
+and contents, Cargo configuration, compiler and build environment. Dirty
+trees use a normal Cargo build. Use an absolute path when overriding
+`GLOWBERRY_DATA_DIR`. Remove the `glowberry/server` directory in your
+user cache to discard old server builds.

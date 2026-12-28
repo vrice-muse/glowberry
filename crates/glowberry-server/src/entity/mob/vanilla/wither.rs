@@ -10,31 +10,22 @@ pub struct Heads {
     pub last_progress: Option<f32>,
     pub idle: [u8; 2],
     pub cooldown: [u8; 3],
-}
-
-impl Heads {
-    // The idle plots average one blue skull per side every 250 ticks.
-    pub fn idle_shot(&mut self, head: usize, rng: &mut Rng) -> bool {
-        if self.cooldown[head] != 0 {
-            return false;
-        }
-        self.cooldown[head] = 11 + rng.below(10) as u8;
-        let idle = &mut self.idle[head - 1];
-        *idle = (*idle + 1) % 16;
-        *idle == 0
-    }
+    pub break_delay: u8,
 }
 
 pub(super) static WITHER: MobType = MobType {
-    attributes: &[(Attribute::FlyingSpeed, 0.6)],
+    attributes: &[
+        (Attribute::AttackDamage, 2.),
+        (Attribute::FlyingSpeed, 0.6_f32 as f64),
+    ],
     riding: &Riding::DEFAULT,
     translation: "entity.minecraft.wither",
     max_health: 300.,
     width: 0.9_f32 as f64,
     height: 3.5,
     eye_height: 2.975_f32 as f64,
-    speed: 0.6,
-    navigation: &navigation::FARM_GROUND,
+    speed: 0.6_f32 as f64,
+    navigation: &navigation::WILD_GROUND,
     follow_range: 40.,
     panic_speed: 0.,
     tempt_speed: 0.,
@@ -44,6 +35,7 @@ pub(super) static WITHER: MobType = MobType {
             search_interval: 0,
             unseen_updates: 0,
             disguise: None,
+            min_range: 0.,
         },
         despawn: Despawn {
             in_peaceful: true,
@@ -53,7 +45,6 @@ pub(super) static WITHER: MobType = MobType {
         melee: None,
         ranged: None,
         burns_in_daylight: false,
-        water_breathing: true,
         baby: None,
         armour: 4.,
         experience: 50,
@@ -62,7 +53,6 @@ pub(super) static WITHER: MobType = MobType {
     food: None,
     tempt_item: None,
     tracking_range: 160.,
-    fall_damage: false,
     descent_scale: None,
     appearance: None,
     voice: None,
@@ -71,7 +61,7 @@ pub(super) static WITHER: MobType = MobType {
         ambient: "minecraft:entity.wither.ambient",
         hurt: "minecraft:entity.wither.hurt",
         death: "minecraft:entity.wither.death",
-        step: "",
+        ..MobSounds::BLOCK
     },
     hooks: MobHooks {
         boss_bar: Some(&BossBar {
@@ -81,15 +71,22 @@ pub(super) static WITHER: MobType = MobType {
             progress,
             last_progress: |mob| &mut mob.data_mut::<Heads>().unwrap().last_progress,
         }),
-        immune: Some(|mob, kind| {
+        immune: Some(|mob, kind, shot| {
             remaining(mob) > 0
                 || kind.has(tags::damage_type::WITHER_IMMUNE_TO)
-                || (mob.health <= mob.max_health() / 2.
-                    && matches!(
-                        kind.registry_name(),
-                        "minecraft:arrow" | "minecraft:trident"
-                    ))
+                || shot && mob.health <= mob.max_health() / 2.
         }),
+        on_hurt: Some(|mob, _| {
+            let heads = mob.data_mut::<Heads>().unwrap();
+            // Each hit brings both idle shots three checks closer.
+            for idle in &mut heads.idle {
+                *idle = (*idle + 3).min(16);
+            }
+            if heads.break_delay == 0 {
+                heads.break_delay = 20;
+            }
+        }),
+        on_kill: Some(crate::game::Game::wither_rose),
         // A freshly dropped star lasts twice as long as ordinary loot.
         death_drop: Some(|_| {
             (

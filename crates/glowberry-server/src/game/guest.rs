@@ -36,8 +36,9 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use super::{ConnId, Game};
+use crate::game::tables::Stage;
 use crate::{
-    block::{BlockWorld, flags},
+    block::flags,
     entity::item::BLOCK_DROP_DELAY,
     loot::{self, Breaking},
     world::Dimension,
@@ -750,7 +751,7 @@ unsafe extern "C" fn cb_set_block_and_update(
             return 0;
         }
         game.enter(target);
-        let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+        let mut level = blocks!(game);
         let changed = level.set_block(BlockPos::new(x, y, z), state, flags::DEFAULT);
         let effects = level.effects;
         game.apply_effects(effects);
@@ -941,6 +942,7 @@ unsafe extern "C" fn cb_get_block_drops(
             })
             .unwrap_or_default();
         let pos = BlockPos::new(x, y, z);
+        let saved = loot::saved_block(&game.world, pos);
         let drops = state.block().loot_owner().map_or_else(Vec::new, |id| {
             loot::block_sequence(&mut game.world, id, |world, rng| {
                 loot::block_drops(
@@ -953,6 +955,7 @@ unsafe extern "C" fn cb_get_block_drops(
                         luck: 0.,
                         explosion_radius: None,
                         block_at: &|at| world.block(at),
+                        stage: Stage::block(world, saved.as_ref()),
                     },
                     rng,
                 )
@@ -1075,7 +1078,7 @@ unsafe extern "C" fn cb_play_sound(
         let packet = Sound {
             id: &sound_id,
             fixed_range: None,
-            source: sound_source_from_ord(source_ord),
+            source: sound_source_from_ord(source_ord) as i32,
             position: [x, y, z],
             volume: volume as f32,
             pitch: pitch as f32,
@@ -1202,7 +1205,6 @@ fn build_vtable() -> [*const c_void; VTABLE_LEN] {
 
 pub(super) struct Guest {
     deferred: Vec<Transfer>,
-    _lib: *mut c_void,
     isolate_thread: *mut c_void,
     tear_down: TearDownIsolateFn,
     event_mask: u64,
@@ -1347,7 +1349,6 @@ impl Guest {
         );
         Some(Box::new(Self {
             deferred: Vec::new(),
-            _lib: lib,
             isolate_thread: thread,
             tear_down,
             event_mask,

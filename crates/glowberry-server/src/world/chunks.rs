@@ -123,6 +123,15 @@ impl Chunks {
         self.map.get_mut(pos).map(|chunk| &mut chunk.light)
     }
 
+    /// Has every furnace look its recipe up again after a reload. A copy for
+    /// a save holds no recipes, so a marked chunk isn't copied for this.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn refresh_recipes(&mut self) {
+        for chunk in self.map.values_mut() {
+            chunk.refresh_recipes();
+        }
+    }
+
     pub fn contains_key(&self, pos: &ChunkPos) -> bool {
         self.map.contains_key(pos)
     }
@@ -271,7 +280,6 @@ impl Chunks {
     }
 
     /// Whether the save under way still has chunks to copy.
-    #[cfg(any(test, feature = "embedded"))]
     pub fn is_saving(&self) -> bool {
         !self.waiting.is_empty()
     }

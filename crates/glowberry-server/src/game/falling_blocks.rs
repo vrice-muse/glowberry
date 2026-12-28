@@ -15,9 +15,9 @@ use glowberry_protocol::{
 use smallvec::SmallVec;
 use uuid::Uuid;
 
-use super::{Game, Player, items::position_sync, projectiles::HitSource, ray::Ray};
+use super::{Game, items::position_sync, projectiles::HitSource, ray::Ray};
 use crate::{
-    block::{BlockWorld, flags, gravity, relative},
+    block::{flags, gravity, relative},
     block_entity::BlockEntityData,
     entity::{
         Slot,
@@ -71,6 +71,7 @@ impl Game {
 
         self.entities.falling_block_mut(slot).advance(&self.world);
         self.entities.refile(slot, before);
+        self.body_came_down(slot, before, self.entities.falling_block(slot).on_ground);
         let entity = self.entities.falling_block(slot);
         let mut at = block_at(entity.pos);
         let mut hardened = None;
@@ -178,7 +179,7 @@ impl Game {
                 state = state.with(WATERLOGGED, true).unwrap_or(state);
             }
             let carried = entity.block_entity.clone();
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             if (level.behaviour(state).supported)(&level, pos, state)
                 && level.set_block(pos, state, flags::DEFAULT)
             {
@@ -244,7 +245,7 @@ impl Game {
                 _ => None,
             };
             if let Some(event) = event {
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                let mut level = blocks!(self);
                 level.level_event(None, event, pos, i32::from(state.id()));
                 let effects = level.effects;
                 self.apply_effects(effects);
@@ -266,12 +267,6 @@ impl Game {
             );
         }
     }
-}
-
-pub(super) fn visible(entity: &FallingBlock, player: &Player, range: f64) -> bool {
-    let [x, _, z] = entity.pos;
-    let [px, _, pz] = player.position;
-    !entity.removed && (x - px).abs() <= range.min(160.0) && (z - pz).abs() <= range.min(160.0)
 }
 
 pub(super) fn pairing(entity: &FallingBlock) -> [Bytes; 2] {
@@ -340,7 +335,7 @@ mod tests {
     const ORIGIN: ChunkPos = ChunkPos { x: 0, z: 0 };
 
     fn edit(game: &mut Game, pos: BlockPos, state: BlockState) {
-        let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+        let mut level = blocks!(game);
         level.set_block(pos, state, flags::DEFAULT);
         let effects = level.effects;
         game.apply_effects(effects);
@@ -694,7 +689,7 @@ mod tests {
         edit(&mut game, at, icicle);
         edit(&mut game, below, icicle);
         edit(&mut game, position(5, 5, 5), block::MAGMA_BLOCK);
-        let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+        let mut level = blocks!(game);
         for pos in [at, below] {
             let state = level.block(pos);
             (level.behaviour(state).random_tick)(&mut level, pos, state, &mut game.rng);
@@ -706,12 +701,8 @@ mod tests {
         edit(&mut game, brittle, block::BRITTLE_ICE);
         let at = [11.5, f64::from(brittle.y + 1), 11.5];
         for (mob, age) in [("stray", 0), ("frostbite", 0), ("pig", 1)] {
-            game.summon(
-                &format!("minecraft:{mob}"),
-                at,
-                Compound::new().with("NoAI", true),
-            )
-            .unwrap();
+            game.summon(&format!("minecraft:{mob}"), at, rooted())
+                .unwrap();
             step(&mut game, 0);
             step(&mut game, 0);
             assert_eq!(game.world.block(brittle).get(AGE), Some(age));
@@ -721,6 +712,14 @@ mod tests {
         }
         assert_eq!(game.world.block(brittle), block::AIR);
         game.world.shutdown();
+    }
+
+    /// A mob that falls and lands but never walks. `NoAI` would hang it in the air.
+    fn rooted() -> Compound {
+        let still = Compound::new()
+            .with("id", "minecraft:movement_speed")
+            .with("base", 0.0);
+        Compound::new().with("attributes", vec![Tag::compound(still)])
     }
 
     #[test]
@@ -734,12 +733,8 @@ mod tests {
         for pos in [under_pig, under_player] {
             edit(&mut game, pos, block::BRITTLE_ICE);
         }
-        game.summon(
-            "minecraft:pig",
-            [10.5, 81.0, 10.5],
-            Compound::new().with("NoAI", true),
-        )
-        .unwrap();
+        game.summon("minecraft:pig", [10.5, 81.0, 10.5], rooted())
+            .unwrap();
         step(&mut game, 0);
         super::super::entity_chunks::tests::join_probe(&mut game, [12.5, 81.0, 10.5]);
         game.players[0].game_mode = GameMode::Survival;
@@ -784,8 +779,7 @@ mod tests {
         game.moved(0, start, false);
         assert_eq!(game.players[0].vitals.health, 19.0);
 
-        game.summon("minecraft:pig", start, Compound::new().with("NoAI", true))
-            .unwrap();
+        game.summon("minecraft:pig", start, rooted()).unwrap();
         let pig = game.entities.mob_slots().next().unwrap();
         for _ in 0..20 {
             game.tick_entities();
@@ -815,7 +809,7 @@ mod tests {
                 icicle.with(WATERLOGGED, waterlogged).unwrap(),
             );
             let mut rng = Rng::seeded(42);
-            let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+            let mut level = blocks!(game);
             for _ in 0..2000 {
                 let state = level.block(at);
                 (level.behaviour(state).random_tick)(&mut level, at, state, &mut rng);

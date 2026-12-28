@@ -4,9 +4,13 @@ use crate::{
     inventory::HOTBAR,
     rng::Rng,
 };
-use glowberry_data::{block, packets::play::clientbound as ids};
+use glowberry_data::{SoundEventId, block, packets::play::clientbound as ids};
 use glowberry_features::random::FeatureRandom;
-use glowberry_protocol::{Reader, item::StackCodec, packets::block::BlockPos};
+use glowberry_protocol::{
+    Reader,
+    item::StackCodec,
+    packets::block::{BlockPos, Sound},
+};
 
 const CENTRE: [f64; 3] = [8.5, 80., 8.5];
 
@@ -14,7 +18,13 @@ fn pool() -> (TestWorld, Game) {
     let dir =
         TestWorld(std::env::temp_dir().join(format!("glowberry-pool-{}", uuid::Uuid::new_v4())));
     let mut game = open_game(&dir.0);
-    load(&mut game, ChunkPos { x: 0, z: 0 });
+    // Anything within a block of a chunk that isn't loaded counts as dry, so
+    // the water needs its neighbours.
+    for x in -1..=1 {
+        for z in -1..=1 {
+            load(&mut game, ChunkPos { x, z });
+        }
+    }
     game.world
         .set_difficulty(glowberry_anvil::Difficulty::Normal);
     game.rng = Rng::seeded(42);
@@ -205,11 +215,22 @@ fn swimming_drag_air_and_flops_match_vanilla() {
             _ => {}
         }
     }
-    assert_eq!(count, 8);
+    assert_eq!(count, 10);
+}
+
+pub(in crate::game::mobs) fn shore() -> Option<String> {
+    std::env::var_os("GLOWBERRY_SHORE_TRACE").map(|path| std::fs::read_to_string(path).unwrap())
+}
+
+/// A wildlife recording by the name of the probe mode that made it.
+pub(in crate::game::mobs) fn recording(mode: &str) -> Option<String> {
+    let folder = std::path::PathBuf::from(std::env::var_os("GLOWBERRY_WILDLIFE_TRACE")?);
+    let path = folder.join(format!("{mode}.txt"));
+    Some(std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
 }
 
 #[derive(Default)]
-struct Sample {
+pub(in crate::game::mobs) struct Sample {
     n: usize,
     actual: f64,
     reference: f64,
@@ -217,7 +238,7 @@ struct Sample {
 }
 
 impl Sample {
-    fn record(&mut self, actual: f64, reference: f64) {
+    pub fn record(&mut self, actual: f64, reference: f64) {
         self.n += 1;
         self.actual += actual;
         self.reference += reference;
@@ -228,7 +249,7 @@ impl Sample {
     // The streams are independent, so the variance of the difference is
     // the sum of both variances. Keep the measured movement bias separate
     // from sampling error and cap the total in blocks (or ticks).
-    fn compare(&self, label: &str, bias: f64, limit: f64) {
+    pub fn compare(&self, label: &str, bias: f64, limit: f64) {
         let n = self.n as f64;
         let (actual, reference) = (self.actual / n, self.reference / n);
         let variance = (self.squares[0] / n - actual * actual).max(0.)
@@ -378,13 +399,33 @@ fn schools_keep_vanilla_spacing_across_seeds() {
 }
 
 #[test]
+fn a_squid_aims_each_escape_stroke_from_its_current_position() {
+    let (_dir, mut game) = pool();
+    let _packets = player(&mut game);
+    game.players[0].position = [6.5, 79., 8.5];
+    let slot = summon(&mut game, "squid");
+    game.tick_mob(slot, 0);
+    let player = &game.players[0];
+    let source = (player.entity_id, player.position);
+    game.damage_mob(slot, 1., "minecraft:player_attack", Some(source), 0, false);
+    game.entities.mob_mut(slot).vel = [0.; 3];
+    for _ in 0..30 {
+        game.tick_mob(slot, 0);
+        if game.entities.mob(slot).vel[0] > 0. {
+            break;
+        }
+    }
+    for speed in [0.3, 0.3, 0.345, 0.39] {
+        assert!(distance_squared(game.entities.mob(slot).vel, [speed, speed / 2., 0.]) < 1e-10);
+        game.tick_mob(slot, 0);
+    }
+}
+
+#[test]
 fn swimming_beyond_the_initial_impulse_matches_vanilla() {
     let Some(reference) = trace() else { return };
     let (_dir, mut game) = pool();
     let _packets = player(&mut game);
-    for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-        load(&mut game, ChunkPos { x, z });
-    }
     for edge in [-1, 16] {
         for i in 0..16 {
             for y in 78..=85 {
@@ -650,7 +691,7 @@ fn play_dead_frequency_duration_and_recovery_match_vanilla() {
             let mob = game.entities.mob_mut(slot);
             mob.health = health - damage;
             mob.state[1] = 0;
-            game.hurt_swimmer(slot, damage, Some(CENTRE));
+            game.hurt_swimmer(slot, damage, Some((0, CENTRE)));
             if game.entities.mob(slot).state[1] > 0 {
                 played += 1;
             }
@@ -666,7 +707,7 @@ fn play_dead_frequency_duration_and_recovery_match_vanilla() {
     mob.health = 9.;
     mob.state[1] = 0;
     for _ in 0..64 {
-        game.hurt_swimmer(slot, 5., Some(CENTRE));
+        game.hurt_swimmer(slot, 5., Some((0, CENTRE)));
         if game.entities.mob(slot).state[1] != 0 {
             break;
         }
@@ -796,16 +837,13 @@ fn hunting_delay_survives_bucketing_and_feeding_leaves_water() {
 }
 
 fn dispense_bucket(game: &mut Game, pos: BlockPos, item: ItemStack) -> ItemStack {
-    use crate::{
-        block::BlockWorld,
-        block_entity::{BlockEntityData, StorageBlockEntity, StorageKind},
-    };
+    use crate::block_entity::{BlockEntityData, StorageBlockEntity, StorageKind};
     let mut storage = StorageBlockEntity::new(StorageKind::Dispenser);
     storage.items[0] = item;
     game.world
         .set_block_entity(pos, BlockEntityData::Storage(storage));
     let dispenser = game.world.block(pos);
-    let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+    let mut level = blocks!(game);
     (level.behaviour(dispenser).scheduled_tick)(&mut level, pos, dispenser);
     let effects = level.effects;
     game.apply_effects(effects);
@@ -1036,6 +1074,7 @@ fn aquatic_loot_matches_vanilla() {
                 // At 2,048 kills the lower bound for bone meal is 63, versus 20 at 1%.
                 let p = match key.0 {
                     "minecraft:bone_meal" => 0.05,
+                    "minecraft:cod" if name == "dolphin" => 0.5,
                     "minecraft:ink_sac" | "minecraft:glow_ink_sac" if looting == 3 => {
                         [1., 3., 5., 5., 3., 1.][key.1 as usize - 1] / 18.
                     }
@@ -1054,7 +1093,7 @@ fn aquatic_loot_matches_vanilla() {
         }
         types += 1;
     }
-    assert_eq!(types, 8);
+    assert_eq!(types, 10);
 }
 
 #[test]
@@ -1311,4 +1350,1230 @@ fn catching_a_leashed_axolotl_returns_the_lead() {
         cases += 1;
     }
     assert_eq!(cases, 2);
+}
+
+/// Undoes a guardian's stroll, which could decide what it attacks.
+fn put_back(game: &mut Game, slot: Slot) {
+    let mob = game.entities.mob_mut(slot);
+    let from = std::mem::replace(&mut mob.pos, [4.5, 80., 8.5]);
+    game.entities.refile(slot, from);
+}
+
+#[test]
+fn guardian_attacks_match_vanilla() {
+    let Some(path) = std::env::var_os("GLOWBERRY_GUARDIAN_TRACE") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(path).unwrap();
+    let difficulty_of = |name: &str| match name {
+        "PEACEFUL" => glowberry_anvil::Difficulty::Peaceful,
+        "EASY" => glowberry_anvil::Difficulty::Easy,
+        "NORMAL" => glowberry_anvil::Difficulty::Normal,
+        "HARD" => glowberry_anvil::Difficulty::Hard,
+        _ => panic!("unknown difficulty {name}"),
+    };
+    let diamond_armour = [
+        "minecraft:diamond_helmet",
+        "minecraft:diamond_chestplate",
+        "minecraft:diamond_leggings",
+        "minecraft:diamond_boots",
+    ];
+    let equip_armour = |game: &mut Game, armoured: bool| {
+        for (slot, piece) in crate::inventory::ARMOUR.zip(diamond_armour) {
+            let stack = if armoured {
+                ItemStack::new(glowberry_data::ItemId::from_name(piece).unwrap(), 1, None)
+            } else {
+                ItemStack::EMPTY
+            };
+            game.players[0].inventory.set_slot(slot, stack);
+        }
+    };
+    let has_beam = |mob: &Mob, target_id: i32| {
+        let mut values = Metadata::new();
+        mob.ty.hooks.metadata.unwrap()(mob, &mut values);
+        values.iter().any(|(index, v)| {
+            *index == 17 && matches!(v, EntityData::VarInt(id) if *id == target_id)
+        })
+    };
+    let fatigue_id = EffectId::named("minecraft:mining_fatigue").unwrap();
+
+    for name in ["guardian", "elder_guardian"] {
+        let (_dir, mut game) = pool();
+        let mut packets = player(&mut game);
+        game.players[0].position = [12.5, 80., 8.5];
+        let source = (game.players[0].entity_id, game.players[0].position);
+        let slot = game
+            .summon(
+                &format!("minecraft:{name}"),
+                [4.5, 80., 8.5],
+                Compound::new(),
+            )
+            .unwrap();
+        game.entities.mob_mut(slot).goal_target = source.0;
+        let mut lander: Option<Slot> = None;
+        let mut hit = false;
+        let mut beam_tick = 0u32;
+        let mut beam_look = None;
+        let mut beam_after_rows = 0;
+        let mut beam_linger_ticks = 0;
+        let mut beam_cleared = false;
+        let mut checked_look = false;
+        let mut checked_two = false;
+        let mut abort_rows = 0;
+        let mut abort_shooter: Option<Slot> = None;
+        let mut cursed = false;
+        let mut curse_cases = 0;
+        let mut beam_diffs = 0;
+        let mut spike_diffs = 0;
+        let mut land_ticks = 0;
+        let mut sponge = false;
+        let mut checked_xp = false;
+        let mut checked_peaceful = false;
+        for row in trace.lines() {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            let for_mob = fields.get(1) == Some(&name)
+                || (name == "elder_guardian" && fields[0] == "curse_case");
+            if !for_mob {
+                continue;
+            }
+            match fields[0] {
+                "type" => {
+                    let mob = game.entities.mob(slot);
+                    let [w, h, e] = mob.dimensions();
+                    for (actual, expected) in [
+                        w,
+                        h,
+                        e,
+                        f64::from(mob.health),
+                        mob.speed(),
+                        mob.follow_range(),
+                        mob.registered_attribute("minecraft:attack_damage").unwrap(),
+                    ]
+                    .into_iter()
+                    .zip(&fields[2..9])
+                    {
+                        assert!(
+                            (actual - expected.parse::<f64>().unwrap()).abs() < 1e-6,
+                            "{row}: {actual}"
+                        );
+                    }
+                    assert_eq!(mob.excluded_from_spawn_caps(), fields[9] == "true");
+                    if let Some(range) = fields.get(10) {
+                        assert_eq!(
+                            mob.ty.tracking_range,
+                            16. * range.parse::<f64>().unwrap(),
+                            "{row}"
+                        );
+                    }
+                }
+                "beam" => {
+                    beam_tick += 1;
+                    game.tick_mob(slot, 0);
+                    let mob = game.entities.mob(slot);
+                    if beam_tick == 50 {
+                        beam_look = Some((mob.head_yaw, mob.pitch));
+                    }
+                    assert_eq!(has_beam(mob, source.0), fields[3] == "true", "{row}");
+                    assert_eq!(
+                        game.players[0].vitals.health,
+                        fields[4].parse::<f32>().unwrap(),
+                        "{row}"
+                    );
+                    if game.players[0].vitals.health < 20. {
+                        assert_eq!(mob.goal_target, 0, "{row}: target must drop on hit tick");
+                        hit = true;
+                    }
+                }
+                "beam_after" => {
+                    let step: u32 = fields[2].parse().unwrap();
+                    game.tick_mob(slot, 0);
+                    let mob = game.entities.mob(slot);
+                    let beam = has_beam(mob, source.0);
+                    let moving = vanilla::guardian::moving(mob);
+                    if step == 1 {
+                        assert_eq!(beam, fields[3] == "true", "{row}");
+                        assert_eq!(moving, fields[4] == "true", "{row}");
+                    }
+                    if beam {
+                        assert!(!beam_cleared, "{row}: beam returned after clearing");
+                        assert!(!moving, "{row}: moving while beam still showing");
+                        beam_linger_ticks += 1;
+                    } else if !beam_cleared {
+                        beam_cleared = true;
+                        assert!(moving, "{row}: must start swimming when beam clears");
+                    }
+                    beam_after_rows += 1;
+                }
+                "beam_look" => {
+                    let (actual_yaw, actual_pitch) = beam_look.expect("captured at tick 50");
+                    let expected_yaw: f32 = fields[2].parse().unwrap();
+                    let expected_pitch: f32 = fields[3].parse().unwrap();
+                    let yaw_diff =
+                        ((actual_yaw - expected_yaw + 180.).rem_euclid(360.) - 180.).abs();
+                    assert!(
+                        yaw_diff < 0.2,
+                        "{row}: got yaw {actual_yaw} (diff {yaw_diff})"
+                    );
+                    assert!(
+                        (actual_pitch - expected_pitch).abs() < 0.2,
+                        "{row}: got pitch {actual_pitch}"
+                    );
+                    checked_look = true;
+                }
+                "beam_diff" => {
+                    game.world.set_difficulty(difficulty_of(fields[2]));
+                    let armoured = fields[3] == "true";
+                    equip_armour(&mut game, armoured);
+                    game.players[0].position = [12.5, 80., 8.5];
+                    game.players[0].vitals.health = 20.;
+                    game.players[0].vitals.invulnerable_ticks = 0;
+                    let shooter = game
+                        .summon(
+                            &format!("minecraft:{name}"),
+                            [4.5, 80., 8.5],
+                            Compound::new(),
+                        )
+                        .unwrap();
+                    game.entities.mob_mut(shooter).goal_target = source.0;
+                    for _ in 0..100 {
+                        game.tick_mob(shooter, 0);
+                        if game.players[0].vitals.health < 20. {
+                            break;
+                        }
+                    }
+                    let dealt = 20. - game.players[0].vitals.health;
+                    let expected = fields[4].parse::<f32>().unwrap();
+                    assert!((dealt - expected).abs() < 1e-4, "{row}: got {dealt}");
+                    game.entities.mob_mut(shooter).death_ticks = 20;
+                    game.sweep_entities();
+                    equip_armour(&mut game, false);
+                    game.world
+                        .set_difficulty(glowberry_anvil::Difficulty::Normal);
+                    beam_diffs += 1;
+                }
+                "acquire_close" => {
+                    let close_mob = game
+                        .summon(
+                            &format!("minecraft:{name}"),
+                            [4.5, 80., 8.5],
+                            Compound::new(),
+                        )
+                        .unwrap();
+                    game.players[0].position = [6.5, 80., 8.5];
+                    let mut acquired = false;
+                    for _ in 0..60 {
+                        game.tick_mob(close_mob, 0);
+                        if game.entities.mob(close_mob).goal_target == source.0 {
+                            acquired = true;
+                            break;
+                        }
+                        // The blind spot is only three blocks across.
+                        put_back(&mut game, close_mob);
+                    }
+                    assert_eq!(acquired, fields[2] == "true", "{row}");
+                    game.entities.mob_mut(close_mob).death_ticks = 20;
+                    game.sweep_entities();
+                    game.players[0].position = [12.5, 80., 8.5];
+                }
+                "acquire_two" => {
+                    let (_dir2, mut g2) = pool();
+                    let _p1 = player(&mut g2);
+                    g2.players[0].position = [6.5, 80., 8.5];
+                    let _p2 = join_probe(&mut g2, [12.5, 80., 8.5]);
+                    g2.players[1].game_mode = GameMode::Survival;
+                    g2.players[1].awaiting_teleport = None;
+                    g2.players[1].spawn_protection = 0;
+                    let far_id = g2.players[1].entity_id;
+                    let two_mob = g2
+                        .summon(
+                            &format!("minecraft:{name}"),
+                            [4.5, 80., 8.5],
+                            Compound::new(),
+                        )
+                        .unwrap();
+                    let mut picked = "none";
+                    for _ in 0..60 {
+                        g2.tick_mob(two_mob, 0);
+                        let t = g2.entities.mob(two_mob).goal_target;
+                        if t != 0 {
+                            picked = if t == far_id { "far" } else { "near" };
+                            break;
+                        }
+                        put_back(&mut g2, two_mob);
+                    }
+                    assert_eq!(picked, fields[2], "{row}");
+                    g2.world.shutdown();
+                    checked_two = true;
+                }
+                "beam_abort" => {
+                    let close = fields[2] == "close";
+                    let step: u32 = fields[3].parse().unwrap();
+                    let expected_beam = fields[4] == "true";
+                    let expected_target = fields[5] == "true";
+                    let want_even = fields[6] == "0";
+                    let shooter = if step == 1 {
+                        let mut s = game
+                            .summon(
+                                &format!("minecraft:{name}"),
+                                [4.5, 80., 8.5],
+                                Compound::new(),
+                            )
+                            .unwrap();
+                        if (game.entities.mob(s).id % 2 == 0) != want_even {
+                            game.entities.mob_mut(s).death_ticks = 20;
+                            game.sweep_entities();
+                            s = game
+                                .summon(
+                                    &format!("minecraft:{name}"),
+                                    [4.5, 80., 8.5],
+                                    Compound::new(),
+                                )
+                                .unwrap();
+                        }
+                        game.players[0].position = [12.5, 80., 8.5];
+                        game.entities.mob_mut(s).goal_target = source.0;
+                        for _ in 0..25 {
+                            game.tick_mob(s, 0);
+                        }
+                        put_back(&mut game, s);
+                        if close {
+                            game.players[0].position = [6.5, 80., 8.5];
+                        } else {
+                            for y in 78..=83 {
+                                for z in 7..=10 {
+                                    game.world.set_block(BlockPos::new(8, y, z), block::STONE);
+                                }
+                            }
+                        }
+                        abort_shooter = Some(s);
+                        s
+                    } else {
+                        abort_shooter.unwrap()
+                    };
+                    game.tick_mob(shooter, 0);
+                    let mob = game.entities.mob(shooter);
+                    assert_eq!(has_beam(mob, source.0), expected_beam, "{row}");
+                    assert_eq!(mob.goal_target != 0, expected_target, "{row}");
+                    if step == 2 {
+                        if !close {
+                            if expected_beam {
+                                // One more tick hits the next goal update and drops the beam.
+                                game.tick_mob(shooter, 0);
+                                let mob = game.entities.mob(shooter);
+                                assert!(
+                                    !has_beam(mob, source.0),
+                                    "{row}: beam must drop by tick 28"
+                                );
+                                assert!(
+                                    vanilla::guardian::moving(mob),
+                                    "{row}: must swim after LOS stop"
+                                );
+                            }
+                            for y in 78..=83 {
+                                for z in 7..=10 {
+                                    game.world.set_block(BlockPos::new(8, y, z), block::WATER);
+                                }
+                            }
+                        }
+                        game.entities.mob_mut(shooter).death_ticks = 20;
+                        game.sweep_entities();
+                        abort_shooter = None;
+                        game.players[0].position = [12.5, 80., 8.5];
+                    }
+                    abort_rows += 1;
+                }
+                "spikes_diff" => {
+                    game.world.set_difficulty(difficulty_of(fields[2]));
+                    let spiker = game
+                        .summon(
+                            &format!("minecraft:{name}"),
+                            [4.5, 80., 8.5],
+                            Compound::new(),
+                        )
+                        .unwrap();
+                    game.players[0].vitals.health = 20.;
+                    game.players[0].vitals.invulnerable_ticks = 0;
+                    assert!(game.damage_mob(
+                        spiker,
+                        1.,
+                        "minecraft:player_attack",
+                        Some(source),
+                        0,
+                        false
+                    ));
+                    assert_eq!(
+                        20. - game.players[0].vitals.health,
+                        fields[3].parse::<f32>().unwrap(),
+                        "{row}"
+                    );
+                    game.entities.mob_mut(spiker).death_ticks = 20;
+                    game.sweep_entities();
+                    game.world
+                        .set_difficulty(glowberry_anvil::Difficulty::Normal);
+                    spike_diffs += 1;
+                }
+                "spikes" => {
+                    let spiker = game
+                        .summon(
+                            &format!("minecraft:{name}"),
+                            [4.5, 80., 8.5],
+                            Compound::new(),
+                        )
+                        .unwrap();
+                    game.players[0].vitals.health = 20.;
+                    game.players[0].vitals.invulnerable_ticks = 0;
+                    assert!(game.damage_mob(
+                        spiker,
+                        1.,
+                        "minecraft:player_attack",
+                        Some(source),
+                        0,
+                        false
+                    ));
+                    assert_eq!(
+                        20. - game.players[0].vitals.health,
+                        fields[2].parse::<f32>().unwrap(),
+                        "{row}"
+                    );
+                    game.entities.mob_mut(spiker).death_ticks = 20;
+                    game.sweep_entities();
+                }
+                "spikes_arrow" => {
+                    let spiker = game
+                        .summon(
+                            &format!("minecraft:{name}"),
+                            [4.5, 80., 8.5],
+                            Compound::new(),
+                        )
+                        .unwrap();
+                    game.players[0].vitals.health = 20.;
+                    game.players[0].vitals.invulnerable_ticks = 0;
+                    assert!(game.damage_mob(spiker, 1., "minecraft:arrow", Some(source), 0, false));
+                    assert_eq!(
+                        20. - game.players[0].vitals.health,
+                        fields[2].parse::<f32>().unwrap(),
+                        "{row}"
+                    );
+                    game.entities.mob_mut(spiker).death_ticks = 20;
+                    game.sweep_entities();
+                }
+                "spikes_moving" if fields[2] == "true" => {
+                    let swimmer = game
+                        .summon(
+                            &format!("minecraft:{name}"),
+                            [4.5, 80., 8.5],
+                            Compound::new(),
+                        )
+                        .unwrap();
+                    vanilla::guardian::set_moving(game.entities.mob_mut(swimmer), true);
+                    game.players[0].vitals.health = 20.;
+                    game.players[0].vitals.invulnerable_ticks = 0;
+                    assert!(game.damage_mob(
+                        swimmer,
+                        1.,
+                        "minecraft:player_attack",
+                        Some(source),
+                        0,
+                        false
+                    ));
+                    assert_eq!(
+                        20. - game.players[0].vitals.health,
+                        fields[3].parse::<f32>().unwrap(),
+                        "{row}"
+                    );
+                    game.entities.mob_mut(swimmer).death_ticks = 20;
+                    game.sweep_entities();
+                }
+                "spikes_lethal" => {
+                    let doomed = game
+                        .summon(
+                            &format!("minecraft:{name}"),
+                            [4.5, 80., 8.5],
+                            Compound::new(),
+                        )
+                        .unwrap();
+                    game.players[0].vitals.health = 20.;
+                    game.players[0].vitals.invulnerable_ticks = 0;
+                    assert!(game.damage_mob(
+                        doomed,
+                        1000.,
+                        "minecraft:player_attack",
+                        Some(source),
+                        0,
+                        false
+                    ));
+                    assert_eq!(
+                        20. - game.players[0].vitals.health,
+                        fields[2].parse::<f32>().unwrap(),
+                        "{row}"
+                    );
+                    game.entities.mob_mut(doomed).death_ticks = 20;
+                    game.sweep_entities();
+                }
+                "curse" => {
+                    game.players[0].effects.clear(None);
+                    while packets.try_recv().is_ok() {}
+                    let mob = game.entities.mob_mut(slot);
+                    mob.pos = [4.5, 80., 8.5];
+                    mob.ticks = 1199 - mob.id as u32 % 1200;
+                    game.tick_mob(slot, 0);
+                    let effect = game.players[0]
+                        .effects
+                        .iter()
+                        .find(|e| e.id == fatigue_id)
+                        .unwrap();
+                    assert_eq!(effect.duration.to_string(), fields[2]);
+                    assert_eq!(effect.amplifier.to_string(), fields[3]);
+                    while let Ok(body) = packets.try_recv() {
+                        let mut reader = Reader::new(&body);
+                        if reader.varint().unwrap() == ids::GAME_EVENT {
+                            let hex = body[body.len() - 5..]
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<String>();
+                            cursed |= row.contains(&format!("game:{hex}"));
+                        }
+                    }
+                }
+                "curse_case" => {
+                    let case = fields[1];
+                    while packets.try_recv().is_ok() {}
+                    game.players[0].effects.clear(None);
+                    game.players[0].game_mode = GameMode::Survival;
+                    game.players[0].position = [12.5, 80., 8.5];
+                    let mut nbt = Compound::new();
+                    if case == "silent" {
+                        nbt.insert("Silent", true);
+                    }
+                    let elder = game
+                        .summon("minecraft:elder_guardian", [4.5, 80., 8.5], nbt)
+                        .unwrap();
+                    let player_id = game.players[0].entity_id;
+                    match case {
+                        "silent" => {}
+                        "near_49" => game.players[0].position = [53.5, 80., 8.5],
+                        "far_51" => game.players[0].position = [55.5, 80., 8.5],
+                        "existing_1199" => {
+                            game.players[0]
+                                .effects
+                                .add(player_id, Effect::new(fatigue_id, 1199, 2, true));
+                        }
+                        "existing_1200" => {
+                            game.players[0]
+                                .effects
+                                .add(player_id, Effect::new(fatigue_id, 1200, 2, true));
+                        }
+                        "existing_amp1" => {
+                            game.players[0]
+                                .effects
+                                .add(player_id, Effect::new(fatigue_id, 5000, 1, true));
+                        }
+                        "creative" => game.players[0].game_mode = GameMode::Creative,
+                        "adventure" => game.players[0].game_mode = GameMode::Adventure,
+                        _ => panic!("{row}"),
+                    }
+                    let mob = game.entities.mob_mut(elder);
+                    mob.ticks = 2399 - mob.id as u32 % 1200;
+                    game.tick_mob(elder, 0);
+                    let ef = game.players[0].effects.iter().find(|e| e.id == fatigue_id);
+                    let (dur, amp) = ef.map_or((-1, -1), |e| (e.duration, i32::from(e.amplifier)));
+                    assert_eq!(dur.to_string(), fields[2], "{row}");
+                    assert_eq!(amp.to_string(), fields[3], "{row}");
+                    let mut elder_event = None;
+                    while let Ok(body) = packets.try_recv() {
+                        let mut reader = Reader::new(&body);
+                        if reader.varint().unwrap() == ids::GAME_EVENT {
+                            let hex = body[body.len() - 5..]
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<String>();
+                            if hex.starts_with("0a") {
+                                elder_event = Some(hex);
+                            }
+                        }
+                    }
+                    let expected_event = row.contains("game:0a");
+                    assert_eq!(elder_event.is_some(), expected_event, "{row}");
+                    if let Some(hex) = elder_event {
+                        assert!(row.contains(&format!("game:{hex}")), "{row}: got {hex}");
+                    }
+                    game.entities.mob_mut(elder).death_ticks = 20;
+                    game.sweep_entities();
+                    game.players[0].game_mode = GameMode::Survival;
+                    game.players[0].position = [12.5, 80., 8.5];
+                    curse_cases += 1;
+                }
+                "land" => {
+                    let tick: u32 = fields[2].parse().unwrap();
+                    let land_slot = if tick == 0 {
+                        let fresh = game
+                            .summon(
+                                &format!("minecraft:{name}"),
+                                [4.5, 89., 8.5],
+                                Compound::new(),
+                            )
+                            .unwrap();
+                        let mob = game.entities.mob_mut(fresh);
+                        mob.vel = [0.; 3];
+                        mob.on_ground = true;
+                        lander = Some(fresh);
+                        fresh
+                    } else {
+                        lander.unwrap()
+                    };
+                    let mob = game.entities.mob_mut(land_slot);
+                    mob.tick(&game.world, None, None, &mut game.rng);
+                    assert!(
+                        (mob.pos[1] - fields[3].parse::<f64>().unwrap()).abs() < 1e-6,
+                        "{row}: got y={}",
+                        mob.pos[1]
+                    );
+                    assert!(
+                        (mob.vel[1] - fields[4].parse::<f64>().unwrap()).abs() < 1e-6,
+                        "{row}: got vy={}",
+                        mob.vel[1]
+                    );
+                    assert_eq!(mob.air.to_string(), fields[5], "{row}");
+                    assert_eq!(vanilla::guardian::moving(mob), fields[6] == "true", "{row}");
+                    land_ticks += 1;
+                }
+                "drop" if fields[3] == "minecraft:wet_sponge" => {
+                    game.entities.mob_mut(slot).player_damage_ticks = 0;
+                    assert!(
+                        !loot::mob_drops(game.entities.mob(slot), 0, &mut game.rng)
+                            .any(|item| item.item().name() == fields[3])
+                    );
+                    game.entities.mob_mut(slot).player_damage_ticks = 100;
+                    sponge = loot::mob_drops(game.entities.mob(slot), 0, &mut game.rng)
+                        .any(|item| item.item().name() == fields[3]);
+                }
+                "xp" => {
+                    let mob = game.entities.mob_mut(slot);
+                    mob.player_damage_ticks = 100;
+                    let xp = loot::mob_experience(mob, &mut game.rng);
+                    assert_eq!(xp.to_string(), fields[2], "{row}");
+                    checked_xp = true;
+                }
+                "peaceful_removed" => {
+                    let peaceful = game
+                        .summon(
+                            &format!("minecraft:{name}"),
+                            [4.5, 80., 8.5],
+                            Compound::new(),
+                        )
+                        .unwrap();
+                    let id = game.entities.mob(peaceful).id;
+                    game.world
+                        .set_difficulty(glowberry_anvil::Difficulty::Peaceful);
+                    game.tick_mob(peaceful, 0);
+                    game.sweep_entities();
+                    assert_eq!(
+                        game.entities.by_id(id).is_none(),
+                        fields[2] == "true",
+                        "{row}"
+                    );
+                    game.world
+                        .set_difficulty(glowberry_anvil::Difficulty::Normal);
+                    checked_peaceful = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(hit);
+        assert_eq!(beam_after_rows, 5);
+        assert!(
+            (1..=3).contains(&beam_linger_ticks),
+            "{name}: beam lingered {beam_linger_ticks} ticks"
+        );
+        assert!(beam_cleared, "{name}: beam never cleared after hit");
+        assert!(checked_look);
+        assert!(checked_two);
+        assert_eq!(abort_rows, 4);
+        assert_eq!(beam_diffs, 6);
+        assert_eq!(spike_diffs, 3);
+        assert_eq!(land_ticks, 12);
+        assert_eq!(cursed, name == "elder_guardian");
+        assert_eq!(curse_cases, if name == "elder_guardian" { 8 } else { 0 });
+        assert_eq!(sponge, name == "elder_guardian");
+        assert!(checked_xp);
+        assert!(checked_peaceful);
+        game.world.shutdown();
+    }
+}
+
+#[test]
+fn guardian_review_matches_vanilla() {
+    let Some(path) = std::env::var_os("GLOWBERRY_GUARDIAN_REVIEW_TRACE") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(path).unwrap();
+    let (_dir, mut game) = pool();
+    let mut packets = player(&mut game);
+    game.players[0].position = [12.5, 80., 8.5];
+    let pid = game.players[0].entity_id;
+    let source = (pid, game.players[0].position);
+    let summon_at = |game: &mut Game, name: &str, pos: [f64; 3]| {
+        game.summon(name, pos, Compound::new()).unwrap()
+    };
+    let remove = |game: &mut Game, slot: Slot| {
+        game.entities.mob_mut(slot).death_ticks = 20;
+        game.sweep_entities();
+    };
+    let rest = |game: &mut Game| {
+        game.players[0].vitals.health = 20.;
+        game.players[0].vitals.invulnerable_ticks = 0;
+    };
+    let beam_id = |mob: &Mob| {
+        let mut values = Metadata::new();
+        mob.ty.hooks.metadata.unwrap()(mob, &mut values);
+        values
+            .iter()
+            .find_map(|(i, v)| match v {
+                EntityData::VarInt(id) if *i == 17 => Some(*id),
+                _ => None,
+            })
+            .unwrap_or(0)
+    };
+    let health = |game: &Game| game.players[0].vitals.health;
+
+    // 1. Seeded idle and hit-triggered swimming (200 seeds per kind).
+    game.players[0].game_mode = GameMode::Creative;
+    for kind in ["guardian", "elder_guardian"] {
+        let mut vanilla_idle_moved = 0usize;
+        let mut our_idle_moved = 0usize;
+        let mut idle_seeds = 0usize;
+        let mut our_idle_trials = 0usize;
+        let mut vanilla_hit_fast = 0usize;
+        let mut our_hit_fast = 0usize;
+        let mut our_hit_moved = 0usize;
+        let mut hit_seeds = 0usize;
+        for row in trace.lines() {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            if fields.get(..3) != Some(&["rv", "stroll", kind]) {
+                continue;
+            }
+            let hit = fields[3] == "true";
+            let seed: u64 = fields[4].parse().unwrap();
+            let v_first: i32 = fields[6].parse().unwrap();
+            if hit {
+                game.rng = Rng::seeded(seed);
+                let mob = summon_at(&mut game, &format!("minecraft:{kind}"), [4.5, 80., 8.5]);
+                let mut first = -1;
+                for t in 1..=60 {
+                    if t == 4 {
+                        game.damage_mob(mob, 1., "minecraft:player_attack", Some(source), 0, false);
+                    }
+                    game.tick_mob(mob, 0);
+                    if t >= 4 && first < 0 && vanilla::guardian::moving(game.entities.mob(mob)) {
+                        first = t - 4;
+                    }
+                }
+                remove(&mut game, mob);
+                vanilla_hit_fast += usize::from((0..=1).contains(&v_first));
+                our_hit_fast += usize::from((0..=1).contains(&first));
+                our_hit_moved += usize::from(first >= 0);
+                hit_seeds += 1;
+            } else {
+                vanilla_idle_moved += usize::from(v_first >= 0);
+                idle_seeds += 1;
+                // Run four Glowberry seeds per vanilla seed so our own sampling
+                // variance stays small enough to separate stroll=30, 40 and 60.
+                for rep in 0..4_u64 {
+                    game.rng = Rng::seeded(seed + rep * 1000);
+                    let mob = summon_at(&mut game, &format!("minecraft:{kind}"), [4.5, 80., 8.5]);
+                    let mut moved = false;
+                    for t in 1..=60 {
+                        game.tick_mob(mob, 0);
+                        if t >= 4 && vanilla::guardian::moving(game.entities.mob(mob)) {
+                            moved = true;
+                            break;
+                        }
+                    }
+                    remove(&mut game, mob);
+                    our_idle_moved += usize::from(moved);
+                    our_idle_trials += 1;
+                }
+            }
+        }
+        assert_eq!(hit_seeds, 200, "{kind} hit seeds");
+        assert_eq!(idle_seeds, 200, "{kind} idle seeds");
+        let v_rate = vanilla_idle_moved as f64 / idle_seeds as f64;
+        let o_rate = our_idle_moved as f64 / our_idle_trials as f64;
+        eprintln!(
+            "{kind} hit: ours fast={our_hit_fast}/200 moved={our_hit_moved}/200, vanilla fast={vanilla_hit_fast}/200"
+        );
+        eprintln!(
+            "{kind} idle: ours {our_idle_moved}/{our_idle_trials} ({o_rate:.3}), vanilla {vanilla_idle_moved}/{idle_seeds} ({v_rate:.3})"
+        );
+        assert!(
+            vanilla_hit_fast >= 198,
+            "{kind}: unexpected vanilla hit fast count {vanilla_hit_fast}/200"
+        );
+        assert_eq!(
+            our_hit_moved,
+            200,
+            "{kind}: hit-triggered stroll dropped on {} seeds",
+            200 - our_hit_moved
+        );
+        assert!(
+            our_hit_fast >= 198,
+            "{kind}: hit-triggered swim started late too often: {our_hit_fast}/200 (vanilla {vanilla_hit_fast}/200)"
+        );
+        // Tight enough that changing guardian stroll from 40 to 30 or 60,
+        // or elder stroll from 200 to 40, fails.
+        let se = (v_rate * (1. - v_rate) / idle_seeds as f64
+            + o_rate * (1. - o_rate) / our_idle_trials as f64)
+            .sqrt();
+        let tolerance = 1.8 * se;
+        assert!(
+            (o_rate - v_rate).abs() <= tolerance,
+            "{kind} idle swim rate out of range: ours {o_rate:.3} ({our_idle_moved}/{our_idle_trials}), vanilla {v_rate:.3} ({vanilla_idle_moved}/{idle_seeds}), tolerance {tolerance:.3}"
+        );
+    }
+    game.players[0].game_mode = GameMode::Survival;
+
+    // 2. Two guardians on one player, together and five ticks apart.
+    let mut multi_rows = 0;
+    for lag in [0, 5] {
+        rest(&mut game);
+        let a = summon_at(&mut game, "minecraft:guardian", [4.5, 80., 7.5]);
+        let b = summon_at(&mut game, "minecraft:guardian", [4.5, 80., 9.5]);
+        game.entities.mob_mut(a).goal_target = pid;
+        let expected: std::collections::HashMap<i32, f32> = trace
+            .lines()
+            .filter_map(|line| {
+                let f: Vec<_> = line.split_whitespace().collect();
+                if f.get(..2) == Some(&["rv", "multi"]) && f[2].parse::<i32>().ok() == Some(lag) {
+                    Some((f[3].parse().unwrap(), f[4].parse().unwrap()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for t in 1..=110 {
+            if t == 1 + lag {
+                game.entities.mob_mut(b).goal_target = pid;
+            }
+            game.tick_mob(a, 0);
+            game.tick_mob(b, 0);
+            if let Some(&v_hp) = expected.get(&t) {
+                assert_eq!(health(&game), v_hp, "rv multi {lag} {t}");
+                multi_rows += 1;
+            }
+        }
+        remove(&mut game, a);
+        remove(&mut game, b);
+    }
+    assert_eq!(multi_rows, 52);
+
+    // 3. Strafing target and leaving follow range mid-charge.
+    rest(&mut game);
+    let mob = summon_at(&mut game, "minecraft:guardian", [4.5, 80., 8.5]);
+    game.entities.mob_mut(mob).goal_target = pid;
+    let mut strafe_linger = 0;
+    let mut strafe_cleared = false;
+    let mut strafe_rows = 0;
+    for row in trace.lines().filter(|l| l.starts_with("rv strafe ")) {
+        let f: Vec<_> = row.split_whitespace().collect();
+        let t: i32 = f[2].parse().unwrap();
+        game.players[0].position = [12.5, 80., 8.5 + 3. * (f64::from(t) * 0.3).sin()];
+        game.tick_mob(mob, 0);
+        let m = game.entities.mob(mob);
+        let beam = beam_id(m) != 0;
+        let has_target = m.goal_target != 0;
+        let v_hp: f32 = f[5].parse().unwrap();
+        assert_eq!(health(&game), v_hp, "{row}");
+        if t <= 90 {
+            assert_eq!(beam, f[3] == "true", "{row}");
+            assert_eq!(has_target, f[4] == "true", "{row}");
+        } else if !strafe_cleared {
+            if beam {
+                strafe_linger += 1;
+            } else {
+                strafe_cleared = true;
+            }
+        }
+        strafe_rows += 1;
+    }
+    let strafe_even = game.entities.mob(mob).id % 2 == 0;
+    assert_eq!(strafe_rows, 100);
+    // Re-acquiring on the next goal update (1 in 5) can extend the linger by
+    // two ticks per draw (1/3/5 for even ids, 0/2/4 for odd ids, matching vanilla).
+    let strafe_range = if strafe_even { 1..=5 } else { 0..=4 };
+    assert!(
+        strafe_cleared && strafe_range.contains(&strafe_linger),
+        "strafe linger={strafe_linger} even={strafe_even} cleared={strafe_cleared}"
+    );
+    remove(&mut game, mob);
+
+    rest(&mut game);
+    game.players[0].position = [12.5, 80., 8.5];
+    let mob = summon_at(&mut game, "minecraft:guardian", [4.5, 80., 8.5]);
+    game.entities.mob_mut(mob).goal_target = pid;
+    let mut away_dropped = false;
+    let mut away_rows = 0;
+    let away_map: std::collections::HashMap<i32, (bool, bool, f32)> = trace
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<_> = l.split_whitespace().collect();
+            if f.get(..2) == Some(&["rv", "away"]) {
+                Some((
+                    f[2].parse().unwrap(),
+                    (f[3] == "true", f[4] == "true", f[5].parse().unwrap()),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    for t in 1..=40 {
+        if t == 30 {
+            game.players[0].position = [24.5, 80., 8.5];
+        }
+        game.tick_mob(mob, 0);
+        if let Some(&(_, _, v_hp)) = away_map.get(&t) {
+            let m = game.entities.mob(mob);
+            assert_eq!(health(&game), v_hp, "rv away {t}");
+            if t < 30 {
+                assert!(beam_id(m) != 0 && m.goal_target != 0, "rv away {t}");
+            } else if t >= 31 {
+                assert!(beam_id(m) == 0 && m.goal_target == 0, "rv away {t}");
+                away_dropped = true;
+            }
+            away_rows += 1;
+        }
+    }
+    assert_eq!(away_rows, 13);
+    assert!(away_dropped);
+    remove(&mut game, mob);
+    game.players[0].position = [12.5, 80., 8.5];
+
+    // 4. Squid target held still with NoAI.
+    game.players[0].game_mode = GameMode::Creative;
+    let squid = game
+        .summon(
+            "minecraft:squid",
+            [12.5, 80., 8.5],
+            Compound::new().with("NoAI", true),
+        )
+        .unwrap();
+    let squid_id = game.entities.mob(squid).id;
+    let mob = summon_at(&mut game, "minecraft:guardian", [4.5, 80., 8.5]);
+    game.entities.mob_mut(mob).goal_target = squid_id;
+    let mut squid_linger = 0;
+    let mut squid_cleared = false;
+    let mut squid_rows = 0;
+    for row in trace.lines().filter(|l| l.starts_with("rv squid ")) {
+        let f: Vec<_> = row.split_whitespace().collect();
+        let t: i32 = f[2].parse().unwrap();
+        game.tick_mob(mob, 0);
+        let m = game.entities.mob(mob);
+        let beam = beam_id(m) == squid_id;
+        let has_target = m.goal_target == squid_id;
+        assert_eq!(
+            game.entities.mob(squid).health,
+            f[5].parse::<f32>().unwrap(),
+            "{row}"
+        );
+        if t <= 90 {
+            assert_eq!(beam, f[3] == "true", "{row}");
+            assert_eq!(has_target, f[4] == "true", "{row}");
+        } else if !squid_cleared {
+            if beam {
+                squid_linger += 1;
+            } else {
+                squid_cleared = true;
+            }
+        }
+        squid_rows += 1;
+    }
+    let squid_even = game.entities.mob(mob).id % 2 == 0;
+    assert_eq!(squid_rows, 100);
+    let squid_range = if squid_even { 1..=5 } else { 0..=4 };
+    assert!(
+        squid_cleared && squid_range.contains(&squid_linger),
+        "squid linger={squid_linger} even={squid_even} cleared={squid_cleared}"
+    );
+    remove(&mut game, mob);
+    remove(&mut game, squid);
+    game.players[0].game_mode = GameMode::Survival;
+
+    // 5. Elder curse against stronger fatigue and spectators.
+    let fatigue = EffectId::named("minecraft:mining_fatigue").unwrap();
+    let mut curse_rows = 0;
+    for row in trace.lines().filter(|l| l.starts_with("rv curse ")) {
+        let f: Vec<_> = row.split_whitespace().collect();
+        let kind = f[2];
+        let elder = summon_at(&mut game, "minecraft:elder_guardian", [4.5, 80., 8.5]);
+        game.players[0].effects.clear(None);
+        match kind {
+            "amp3_100" => {
+                game.players[0]
+                    .effects
+                    .add(pid, Effect::new(fatigue, 100, 3, true));
+            }
+            "amp3_5000" => {
+                game.players[0]
+                    .effects
+                    .add(pid, Effect::new(fatigue, 5000, 3, true));
+            }
+            "amp2_inf" => {
+                game.players[0]
+                    .effects
+                    .add(pid, Effect::new(fatigue, -1, 2, true));
+            }
+            "spectator" => game.players[0].game_mode = GameMode::Spectator,
+            _ => panic!("{row}"),
+        }
+        while packets.try_recv().is_ok() {}
+        let m = game.entities.mob_mut(elder);
+        m.ticks = 2399 - m.id as u32 % 1200;
+        game.tick_mob(elder, 0);
+        let ef = game.players[0].effects.iter().find(|e| e.id == fatigue);
+        let (d, a) = ef.map_or((-9, -9), |e| (e.duration, i32::from(e.amplifier)));
+        assert_eq!(d.to_string(), f[3], "{row}");
+        assert_eq!(a.to_string(), f[4], "{row}");
+        let mut events = Vec::new();
+        while let Ok(body) = packets.try_recv() {
+            let mut reader = Reader::new(&body);
+            if reader.varint().unwrap() == ids::GAME_EVENT {
+                let hex: String = body[body.len() - 5..]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                if hex.starts_with("0a") {
+                    events.push(format!("game:{hex}"));
+                }
+            }
+        }
+        assert_eq!(format!("[{}]", events.join(", ")), f[5], "{row}");
+        game.players[0].game_mode = GameMode::Survival;
+        game.players[0].effects.clear(None);
+        remove(&mut game, elder);
+        curse_rows += 1;
+    }
+    assert_eq!(curse_rows, 4);
+
+    // 6. Thorns X armour against beam and spikes.
+    let chest = crate::game::bows::tests::enchanted("diamond_chestplate", "thorns", 10);
+    game.players[0]
+        .inventory
+        .set_slot(crate::inventory::ARMOUR.start + 1, chest);
+    for row in trace.lines().filter(|l| l.starts_with("rv thorns_")) {
+        let f: Vec<_> = row.split_whitespace().collect();
+        rest(&mut game);
+        let mob = summon_at(&mut game, "minecraft:guardian", [4.5, 80., 8.5]);
+        let expected_hurt = f[2] == "true";
+        let expected_dmg: f32 = f[3].parse().unwrap();
+        if f[1] == "thorns_beam" {
+            game.entities.mob_mut(mob).goal_target = pid;
+            for _ in 0..100 {
+                game.tick_mob(mob, 0);
+                if health(&game) < 20. {
+                    break;
+                }
+            }
+            assert_eq!(game.entities.mob(mob).health < 30., expected_hurt, "{row}");
+        } else {
+            game.damage_mob(mob, 1., "minecraft:player_attack", Some(source), 0, false);
+            assert_eq!(game.entities.mob(mob).health < 29., expected_hurt, "{row}");
+        }
+        assert!((20. - health(&game) - expected_dmg).abs() < 1e-4, "{row}");
+        remove(&mut game, mob);
+    }
+    game.players[0]
+        .inventory
+        .set_slot(crate::inventory::ARMOUR.start + 1, ItemStack::EMPTY);
+
+    // 7. Flopping on land in rain.
+    let mut rain_lander: Option<Slot> = None;
+    let mut rain_rows = 0;
+    for row in trace.lines().filter(|l| l.starts_with("rv rain ")) {
+        let f: Vec<_> = row.split_whitespace().collect();
+        let tick: u32 = f[2].parse().unwrap();
+        let slot = if tick == 0 {
+            let fresh = summon_at(&mut game, "minecraft:guardian", [4.5, 89., 8.5]);
+            let mob = game.entities.mob_mut(fresh);
+            mob.vel = [0.; 3];
+            mob.on_ground = true;
+            rain_lander = Some(fresh);
+            fresh
+        } else {
+            rain_lander.unwrap()
+        };
+        let mob = game.entities.mob_mut(slot);
+        mob.tick(&game.world, None, None, &mut game.rng);
+        assert!(
+            (mob.pos[1] - f[3].parse::<f64>().unwrap()).abs() < 1e-6,
+            "{row}"
+        );
+        assert!(
+            (mob.vel[1] - f[4].parse::<f64>().unwrap()).abs() < 1e-6,
+            "{row}"
+        );
+        assert_eq!(mob.air.to_string(), f[5], "{row}");
+        assert_eq!(vanilla::guardian::moving(mob), f[6] == "true", "{row}");
+        rain_rows += 1;
+    }
+    assert_eq!(rain_rows, 12);
+    if let Some(slot) = rain_lander {
+        remove(&mut game, slot);
+    }
+
+    // 8. Follow-up melee hits after spikes trigger swimming (player stays in survival).
+    let mut rehit_rows = 0;
+    for row in trace.lines().filter(|l| l.starts_with("rv rehit ")) {
+        let f: Vec<_> = row.split_whitespace().collect();
+        let gap: u32 = f[2].parse().unwrap();
+        let expected_first: f32 = f[3].parse().unwrap();
+        let expected_moving = f[4] == "true";
+        let expected_second: f32 = f[5].parse().unwrap();
+        let expected_hp: f32 = f[6].parse().unwrap();
+        // A survival player 8 blocks away can be acquired during a 12-tick gap
+        // (~75% of seeds in vanilla too). Keep the player in survival and run
+        // seeds until we observe untargeted swimming matching the vanilla row,
+        // while also checking that an acquired guardian re-extends its spikes.
+        let mut matched_untargeted = 0usize;
+        for seed in 43..75_u64 {
+            rest(&mut game);
+            game.rng = Rng::seeded(seed);
+            game.players[0].position = [12.5, 80., 8.5];
+            game.players[0].game_mode = GameMode::Survival;
+            let mob = summon_at(&mut game, "minecraft:guardian", [4.5, 80., 8.5]);
+            game.damage_mob(mob, 1., "minecraft:player_attack", Some(source), 0, false);
+            let first = 20. - health(&game);
+            assert_eq!(first, expected_first, "{row} seed={seed}");
+            for _ in 0..gap {
+                game.tick_mob(mob, 0);
+                let v = &mut game.players[0].vitals;
+                v.invulnerable_ticks = v.invulnerable_ticks.saturating_sub(1);
+            }
+            let targeted = game.entities.mob(mob).goal_target != 0;
+            let moving = vanilla::guardian::moving(game.entities.mob(mob));
+            let before = health(&game);
+            game.damage_mob(mob, 1., "minecraft:player_attack", Some(source), 0, false);
+            let second = before - health(&game);
+            if !targeted {
+                assert_eq!(moving, expected_moving, "{row} seed={seed}");
+                assert_eq!(second, expected_second, "{row} seed={seed}");
+                assert_eq!(
+                    game.entities.mob(mob).health,
+                    expected_hp,
+                    "{row} seed={seed}"
+                );
+                matched_untargeted += 1;
+            } else {
+                assert!(
+                    !moving,
+                    "{row} seed={seed}: targeted guardian must extend spikes"
+                );
+                if gap >= 10 {
+                    assert_eq!(
+                        second, expected_first,
+                        "{row} seed={seed}: targeted guardian must retaliate"
+                    );
+                }
+            }
+            remove(&mut game, mob);
+        }
+        assert!(
+            matched_untargeted > 0,
+            "{row}: no seed stayed untargeted in survival during gap"
+        );
+        rehit_rows += 1;
+    }
+    assert_eq!(rehit_rows, 2);
+    game.world.shutdown();
+}
+
+#[test]
+fn guardian_boxed_matches_vanilla() {
+    let Some(path) = std::env::var_os("GLOWBERRY_GUARDIAN_BOXED_TRACE") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(path).unwrap();
+    let (_dir, mut game) = pool();
+    let _packets = player(&mut game);
+    game.players[0].game_mode = GameMode::Creative;
+    game.players[0].position = [8.5, 95., 8.5];
+    let source = (game.players[0].entity_id, game.players[0].position);
+    let fill = |game: &mut Game, block_state| {
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in 78..=83 {
+                    game.world.set_block(BlockPos::new(x, y, z), block_state);
+                }
+            }
+        }
+    };
+
+    for wait in [6_usize, 40] {
+        let mut our_fast_by_hit = [0_usize; 2];
+        for hit in [true, false] {
+            let mut seeds = 0_usize;
+            let mut vanilla_early = 0_usize;
+            let mut vanilla_fast = 0_usize;
+            let mut our_early = 0_usize;
+            let mut our_fast = 0_usize;
+            for row in trace.lines() {
+                let fields: Vec<_> = row.split_whitespace().collect();
+                if fields.get(..2) != Some(&["boxed", "guardian"])
+                    || fields[2].parse::<usize>().ok() != Some(wait)
+                    || (fields[3] == "true") != hit
+                {
+                    continue;
+                }
+                let seed: u64 = fields[4].parse().unwrap();
+                let v_early = fields[6] == "true";
+                let v_first: i32 = fields[7].parse().unwrap();
+
+                fill(&mut game, block::STONE);
+                game.world.set_block(BlockPos::new(8, 80, 8), block::WATER);
+                game.entities.remove_where(|_, _| true);
+                let mob = game
+                    .summon("minecraft:guardian", [8.5, 80., 8.5], Compound::new())
+                    .unwrap();
+                game.rng = Rng::seeded(seed);
+                let mut early = false;
+                for t in 1..=4 + wait {
+                    if t == 4 && hit {
+                        game.damage_mob(mob, 1., "minecraft:player_attack", Some(source), 0, false);
+                    }
+                    game.tick_mob(mob, 0);
+                    early |= vanilla::guardian::moving(game.entities.mob(mob));
+                }
+                fill(&mut game, block::WATER);
+                let mut first = -1_i32;
+                for k in 0..20 {
+                    game.tick_mob(mob, 0);
+                    if first < 0 && vanilla::guardian::moving(game.entities.mob(mob)) {
+                        first = k;
+                    }
+                }
+                vanilla_early += usize::from(v_early);
+                vanilla_fast += usize::from((0..=2).contains(&v_first));
+                our_early += usize::from(early);
+                our_fast += usize::from((0..=2).contains(&first));
+                seeds += 1;
+            }
+            assert_eq!(seeds, 100, "boxed guardian wait={wait} hit={hit}");
+            assert_eq!(vanilla_early, 0, "boxed guardian wait={wait} hit={hit}");
+            assert_eq!(our_early, 0, "boxed guardian wait={wait} hit={hit}");
+            eprintln!(
+                "boxed guardian wait={wait} hit={hit}: ours fast={our_fast}/{seeds}, vanilla fast={vanilla_fast}/{seeds}"
+            );
+            assert!(
+                our_fast.abs_diff(vanilla_fast) <= 10,
+                "boxed guardian wait={wait} hit={hit}: ours fast={our_fast}/{seeds}, vanilla fast={vanilla_fast}/{seeds}"
+            );
+            our_fast_by_hit[usize::from(hit)] = our_fast;
+        }
+        assert!(
+            our_fast_by_hit[1].abs_diff(our_fast_by_hit[0]) <= 10,
+            "boxed guardian wait={wait}: hit fast={} diverged from no-hit fast={}",
+            our_fast_by_hit[1],
+            our_fast_by_hit[0]
+        );
+    }
+    game.world.shutdown();
 }

@@ -8,7 +8,7 @@ directory and keep the world and trace outside the checkout.
 ```sh
 work="$(mktemp -d)"
 tools/farm-probe/run.sh "$work"
-GLOWBERRY_FARM_TRACE="$work/farm.txt" cargo test -p glowberry-server matches_vanilla_farm_trace -- --nocapture
+GLOWBERRY_FARM_TRACE="$work/farm.txt" cargo test -p glowberry-server --lib matches_vanilla_farm_trace -- --nocapture
 ```
 
 Each line describes a plot and its observed outcomes. Block numbers are state
@@ -47,7 +47,7 @@ Use a fresh directory for the second set of plots.
 ```sh
 work="$(mktemp -d)"
 tools/farm-probe/run.sh "$work" growth
-GLOWBERRY_GROWTH_TRACE="$work/growth.txt" cargo test -p glowberry-server matches_vanilla_growth_trace
+GLOWBERRY_GROWTH_TRACE="$work/growth.txt" cargo test -p glowberry-server --lib matches_vanilla_growth_trace
 ```
 
 Each `tick`, `meal` or `pick` line starts with the trial count, light at the
@@ -96,7 +96,7 @@ Record the plots in a fresh directory. The replay skips them when
 ```sh
 work="$(mktemp -d)"
 tools/farm-probe/run.sh "$work" trees
-GLOWBERRY_TREE_TRACE="$work/trees.txt" cargo test -p glowberry-server matches_vanilla_tree_trace
+GLOWBERRY_TREE_TRACE="$work/trees.txt" cargo test -p glowberry-server --lib matches_vanilla_tree_trace
 ```
 
 Each `roll` line gives the plant, soil and overhead state ids, light at the
@@ -152,7 +152,7 @@ Use a fresh directory. The replay skips this trace when
 ```sh
 work="$(mktemp -d)"
 tools/farm-probe/run.sh "$work" spread
-GLOWBERRY_SPREAD_TRACE="$work/spread.txt" cargo test -p glowberry-server matches_vanilla_spread_trace
+GLOWBERRY_SPREAD_TRACE="$work/spread.txt" cargo test -p glowberry-server --lib matches_vanilla_spread_trace
 ```
 
 Each `trial` line gives the number of seeds, light above the source, sky
@@ -178,7 +178,10 @@ format above with an extra field after the layout for bone meal acceptance
 and any dropped items. In a `surface` plot the ground is level with the
 clicked block. The replay compares every changed block, including the
 flowers picked for each biome, and the pending ticks on grass plots. In
-a pale garden, newly placed closed eyeblossoms get a tick.
+a pale garden, newly placed closed eyeblossoms get a tick. The last
+eight plots grow pale moss beside a row of logs. Each uses a fresh level
+random seeded with 43 so the replay can check the order in which carpets
+grow tall sides independently of the patch seed.
 
 The wall plots check pale moss carpet against a ledge, a two-block wall
 and a corner with one or both sides already grown. Glow lichen can turn
@@ -204,9 +207,9 @@ Use a fresh directory for each probe. Both natural replays skip when
 ```sh
 work="$(mktemp -d)"
 tools/farm-probe/run.sh "$work" natural
-GLOWBERRY_NATURAL_TRACE="$work/natural.txt" cargo test -p glowberry-server matches_vanilla_natural_trace
+GLOWBERRY_NATURAL_TRACE="$work/natural.txt" cargo test -p glowberry-server --lib matches_vanilla_natural_trace
 tools/fluid-probe/run.sh "$work/fluids"
-GLOWBERRY_FLUID_TRACE="$work/fluids/vanilla.txt" cargo test -p glowberry-server matches_vanilla_fluid_traces
+GLOWBERRY_FLUID_TRACE="$work/fluids/vanilla.txt" cargo test -p glowberry-server --lib matches_vanilla_fluid_traces
 ```
 
 The `trial` lines use the spread format. Each amethyst or dripstone
@@ -299,3 +302,85 @@ work="$(mktemp -d)"
 tools/farm-probe/run.sh "$work" copper
 GLOWBERRY_COPPER_TRACE="$work/copper.txt" cargo test -p glowberry-server --lib matches_vanilla_copper_trace
 ```
+
+## Sniffer eggs
+
+```sh
+work="$(mktemp -d)"
+tools/farm-probe/run.sh "$work" sniffer-eggs
+GLOWBERRY_SNIFFER_EGG_TRACE="$work/sniffer-eggs.txt" cargo test -p glowberry-server --lib matches_vanilla_sniffer_egg_trace
+```
+
+`sniffer-eggs.txt` holds the plots. They run on the spawn probe's plot runner.
+Eggs stand on moss, grass and stone at each stage, lose their moss, have their
+state replaced and send their pending tick through its saved form. Others are
+placed by hand, mined, flooded, pushed by a piston and blown up. The replay
+compares every block change, sound, level event and drop and where the young
+one appears. Stage lengths are rolled, so it only checks them against
+vanilla's range. The `plant` plot records that torchflower seeds and pitcher
+pods can be planted.
+
+## Dried ghasts
+
+```sh
+work="$(mktemp -d)"
+tools/farm-probe/run.sh "$work" dried-ghasts
+GLOWBERRY_DRIED_GHAST_TRACE="$work/dried-ghasts.txt" cargo test -p glowberry-server --lib matches_vanilla_dried_ghast_trace
+```
+
+`dried-ghasts.txt` holds the plots, which run on the spawn probe's plot runner.
+Blocks are placed dry, in still and in flowing water, filled and drained with a
+bucket, mined, soaked, dried out and hatched, boxed in, on Peaceful and at the
+edge of a chunk. The replay compares each block change, sound and pending tick
+and where the ghastling appears. `dry_dimension` records that one already
+waterlogged still soaks in the Nether.
+
+## Player farms
+
+Run `tools/replays.sh record <folder> player-farms`, then
+`tools/replays.sh run <folder> player-farms`. Each starts one offline server
+on loopback with a nearby creative player. Five rounds rebuild each plot on
+a flat world with natural spawning and random block ticks off.
+
+* Three villagers sleep before a zombie appears. Over 12,000 ticks, count
+  tagged golems, subtract survivors for kills and count iron in the 26 hoppers
+  under the lava. Glass margins keep spawns away from the walls.
+* Two adults with bread have a spare bed for 6,000 ticks.
+* Three farmers each have a sold out trade, a composter and one ripe wheat
+  plant over a hopper cart and hopper. After 6,000 ticks, check stock,
+  replanting and how much wheat reached the hoppers.
+
+The probe measures elapsed game ticks, finishing a sprint with one ordinary
+step when needed. It checks a lone villager's golem memory through stone and
+reports the golem's position above a hidden zombie after both ordinary steps
+and a sprint. The replay compares fixed counts and block states exactly.
+Read the means in `logs/player-farms.log` for random outcomes. Record vanilla
+again in a fresh folder before treating a difference as a change in yield.
+
+## Grinders and machines
+
+Use the same record and run commands with these names.
+
+* `farm-grinders` runs a dark room, a zombie spawner and a low ceiling with
+  cats and trapdoors for 4,800 ticks each. The natural rooms flush for 180
+  ticks every 480. Count arrivals, arrivals less survivors and hopper items.
+  The cat room also counts creepers separately.
+* `farm-slime` uses a golem over campfires in chunk (2, 0) on seed 42 for
+  4,800 ticks. Arrivals include smaller slimes after a split. `farm-end`
+  runs a raised endermite lure above a drop for 2,400 ticks. Both report
+  survivors separately as a disappearance need not be a kill.
+* `farm-plants` measures items reaching hoppers from eight columns each of
+  cane, bamboo, cactus, kelp, melon and pumpkin over 6,000 random ticking
+  game ticks plus 100 ticks to drain. Cane and cactus start near maturity.
+* `farm-machines` records the ticks when output counts change for a filter
+  and overflow, hopper cart, furnace, dropper lift, shulker box, brewing
+  stand, ice stream and two crafters. It also checks the final height in a
+  bubble column and the potion. Compare 1,000 active ticks uninterrupted,
+  with a restart at tick 24 and with 600 ticks out of range at tick 24.
+* `farm-pickup` reads pickup flags after summoning with omitted, empty and
+  explicit data, breeding villagers and placing a village template.
+
+For a longer wheat sample, run `python3 tools/farm-probe/farms.py DIR
+--mode wheat --runs 40` in a fresh recording directory. Set
+`GLOWBERRY_PLAYER_FARMS=DIR/wheat.json` and pass the server binary in place
+of DIR to replay the same number of rounds.

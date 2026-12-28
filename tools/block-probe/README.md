@@ -5,13 +5,15 @@ runs a temporary headless game test server without opening a port.
 It changes the block above each wall connection pattern and records whether
 the wall keeps its post. It also breaks both halves of doors and tall plants
 in creative and survival, recording the lower half after the pre-break hook
-and both halves after the full break.
+and both halves after the full break. `mining.txt` checks which Silk Touch hive drops stack with a plain hive, shears wear on
+every default state and whether ores, sculk and spawners give experience
+with a plain pickaxe and with Silk Touch. Run the `blocks` replay to check it.
 
 ```sh
 tools/block-probe/run.sh /tmp/block-ref
-GLOWBERRY_VANILLA_DUMP=/tmp/block-ref cargo test -p glowberry-server block::tests::families_match_vanilla -- --ignored
-GLOWBERRY_VANILLA_DUMP=/tmp/block-ref cargo test -p glowberry-server block::tests::wall_posts_match_vanilla -- --ignored
-GLOWBERRY_VANILLA_DUMP=/tmp/block-ref cargo test -p glowberry-server block::tests::tall_breaks_match_vanilla -- --ignored
+GLOWBERRY_VANILLA_DUMP=/tmp/block-ref cargo test -p glowberry-server --lib block::tests::families_match_vanilla -- --ignored
+GLOWBERRY_VANILLA_DUMP=/tmp/block-ref cargo test -p glowberry-server --lib block::tests::wall_posts_match_vanilla -- --ignored
+GLOWBERRY_VANILLA_DUMP=/tmp/block-ref cargo test -p glowberry-server --lib block::tests::tall_breaks_match_vanilla -- --ignored
 ```
 
 It needs Java 25 and the server jar from `cargo xtask datagen`, either in

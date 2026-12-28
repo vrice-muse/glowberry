@@ -15,11 +15,12 @@ use glowberry_protocol::item::dye_id;
 
 use super::*;
 
+fn can_edit_actor(actor: &crate::block::Actor<'_>, pos: BlockPos) -> bool {
+    actor.can_edit && actor.within_block_range(pos, 4.0)
+}
+
 fn can_edit(player: &Player, pos: BlockPos) -> bool {
-    player.game_mode.may_build()
-        && !player.vitals.is_dead()
-        && player.awaiting_teleport.is_none()
-        && player.actor().within_block_range(pos, 4.0)
+    can_edit_actor(&player.actor(), pos)
 }
 
 /// Wall signs sit against their support. Other boards pivot around the centre.
@@ -113,6 +114,15 @@ impl Treatment {
         })
     }
 
+    fn changes(&self, face: &Compound, lines: &[Tag]) -> bool {
+        let has_text = lines.iter().any(|l| literal(l) != Some(""));
+        match self {
+            Self::Wax => true,
+            Self::Glow(on) => has_text && face.bool("has_glowing_text") != Some(*on),
+            Self::Dye(colour) => has_text && face.str("color") != Some(*colour),
+        }
+    }
+
     fn apply(self, sign: &mut Sign, side: usize) -> &'static str {
         let face = &mut sign.faces[side];
         match self {
@@ -134,6 +144,44 @@ impl Treatment {
             }
         }
     }
+}
+
+fn sign_treatment(
+    world: &World,
+    pos: BlockPos,
+    state: BlockState,
+    actor: &crate::block::Actor<'_>,
+    item: &ItemStack,
+) -> Option<Treatment> {
+    let treatment = Treatment::for_item(item.item().name())?;
+    if !can_edit_actor(actor, pos) {
+        return None;
+    }
+    let sign = world.block_entity(pos).and_then(|be| be.sign())?;
+    if sign.waxed
+        || world
+            .sign_editors
+            .get(&pos)
+            .is_some_and(|&(id, _)| id != actor.entity_id)
+    {
+        return None;
+    }
+    let face = &sign.faces[usize::from(front(state, pos, actor.position))];
+    treatment
+        .changes(face, messages(face, actor.text_filtering))
+        .then_some(treatment)
+}
+
+/// Whether `item` can wax, dye or change the glow of the clicked sign face.
+/// Anything else passes so off-hand block placement works on signs.
+pub(crate) fn can_treat_sign(
+    world: &World,
+    pos: BlockPos,
+    state: BlockState,
+    actor: &crate::block::Actor<'_>,
+    item: &ItemStack,
+) -> bool {
+    sign_treatment(world, pos, state, actor, item).is_some()
 }
 
 impl Game {
@@ -235,9 +283,25 @@ impl Game {
         let (id, tag) = match &self.world.block_entity(pos)?.data {
             BlockEntityData::Sign(sign) => (sign.id(), sign.update()),
             BlockEntityData::Brush(b) => (crate::block::brushable::ID, b.update()),
-            BlockEntityData::Display(d) => (d.contents.id(), d.update()),
+            BlockEntityData::Display(d) => {
+                use crate::block_entity::display::Contents;
+                if matches!(d.contents, Contents::Books { .. } | Contents::Disc { .. }) {
+                    return None;
+                }
+                (d.contents.id(), d.update())
+            }
             BlockEntityData::Campfire(fire) => (crate::block_entity::campfire::ID, fire.update()),
-            data => data.power_update()?,
+            data => {
+                let (id, mut tag) = data.power_update()?;
+                use glowberry_data::property::{TRIAL_SPAWNER_STATE, TrialPhase};
+                if let Tag::Compound(fields) = &mut tag
+                    && fields.contains("next_mob_spawns_at")
+                    && self.world.block(pos).get(TRIAL_SPAWNER_STATE) != Some(TrialPhase::Active)
+                {
+                    fields.remove("next_mob_spawns_at");
+                }
+                (id, tag)
+            }
         };
         let kind = StaticRegistry::get("minecraft:block_entity_type")
             .unwrap()
@@ -270,15 +334,17 @@ impl Game {
         let Some(sign) = self.world.block_entity(pos).and_then(|be| be.sign()) else {
             return;
         };
-        let front = front(self.world.block(pos), pos, player.position);
+        let state = self.world.block(pos);
+        let actor = player.actor();
+        let front = front(state, pos, actor.position);
         let side = usize::from(front);
         let face = &sign.faces[side];
-        let lines = messages(face, player.client.text_filtering);
+        let lines = messages(face, actor.text_filtering);
         let busy = self
             .world
             .sign_editors
             .get(&pos)
-            .is_some_and(|&(id, _)| id != player.entity_id);
+            .is_some_and(|&(id, _)| id != actor.entity_id);
         let actions: Vec<_> = lines
             .iter()
             .filter_map(command)
@@ -286,40 +352,32 @@ impl Game {
             .collect();
         let allowed = sign.allows_commands();
         let held = player.inventory.slot(bows::hand_slot(player, hand));
-        if !busy
-            && !sign.waxed
-            && can_edit(player, pos)
-            && let Some(treatment) = Treatment::for_item(held.item().name())
-        {
-            let has_text = lines.iter().any(|l| literal(l) != Some(""));
-            let changes = match treatment {
-                Treatment::Wax => true,
-                Treatment::Glow(on) => has_text && face.bool("has_glowing_text") != Some(on),
-                Treatment::Dye(colour) => has_text && face.str("color") != Some(colour),
-            };
-            if changes {
-                let Some(entity) = self.world.block_entity_mut(pos) else {
-                    return;
-                };
-                let BlockEntityData::Sign(sign) = &mut entity.data else {
-                    return;
-                };
-                let used = held.item();
-                self.players[index].statistics.used(used);
-                let sound = treatment.apply(sign, side);
-                self.world.sign_editors.remove(&pos);
-                self.players[index].inventory.consume(hand == Hand::Off, 1);
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
-                level.play_sound(None, pos, sound, 1.0, 1.0);
-                if sound == "minecraft:item.honeycomb.wax_on" {
-                    level.level_event(None, 3003, pos, 0);
-                }
-                let effects = level.effects;
-                self.apply_effects(effects);
-                self.send_block_entity(pos);
-                self.run_sign_commands(index, pos, actions, allowed);
+        if let Some(treatment) = sign_treatment(&self.world, pos, state, &actor, held) {
+            let Some(entity) = self.world.block_entity_mut(pos) else {
                 return;
+            };
+            let BlockEntityData::Sign(sign) = &mut entity.data else {
+                return;
+            };
+            let used = held.item();
+            self.players[index].statistics.used(used);
+            let sound = treatment.apply(sign, side);
+            self.world.sign_editors.remove(&pos);
+            self.players[index].inventory.consume(hand == Hand::Off, 1);
+            let mut level = blocks!(self);
+            level.play_sound(None, pos, sound, 1.0, 1.0);
+            if sound == "minecraft:item.honeycomb.wax_on" {
+                level.level_event(None, 3003, pos, 0);
             }
+            level.emit_game_event(pos, glowberry_data::game_event::BLOCK_CHANGE, state);
+            let effects = level.effects;
+            self.apply_effects(effects);
+            self.send_block_entity(pos);
+            self.run_sign_commands(index, pos, actions, allowed);
+            return;
+        }
+        if hand != Hand::Main {
+            return;
         }
         if !actions.is_empty() {
             self.run_sign_commands(index, pos, actions, allowed);
@@ -329,7 +387,7 @@ impl Game {
             } else {
                 "minecraft:block.sign.waxed_interact_fail"
             };
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             level.play_sound(None, pos, sound, 1.0, 1.0);
             let effects = level.effects;
             self.apply_effects(effects);
@@ -428,16 +486,17 @@ impl Game {
         }
         let book = commands::resolve_book(self, commands::Origin::Block(pos), held)
             .unwrap_or_else(|| held.clone());
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
-        if block::lectern::insert(&mut level, pos, book.with_count(1)) {
+        let mut level = blocks!(self);
+        let placed = block::lectern::insert(&mut level, pos, book.with_count(1));
+        let effects = level.effects;
+        if placed {
             self.players[index].inventory.consume(hand == Hand::Off, 1);
         }
-        let effects = level.effects;
         self.apply_effects(effects);
     }
 
     pub(super) fn lectern_button(&mut self, index: usize, pos: BlockPos, button: i32) {
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         let taken = block::lectern::button(&mut level, pos, button);
         let effects = level.effects;
         self.apply_effects(effects);

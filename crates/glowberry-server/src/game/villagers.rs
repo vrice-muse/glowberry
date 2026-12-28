@@ -69,9 +69,13 @@ impl Game {
         let trader = mob.id;
         if wandering && mob.data.is_none() {
             let mut v = Villager::new();
-            v.wandering_offers(&mut self.world, origin, trader);
+            v.wandering_offers(&mut self.world, origin, mob);
+            if v.offers.is_none() {
+                return true;
+            }
             mob.data = Some(Box::new(v));
         }
+        let subject = mob.trade_subject(false);
         let villager = mob.data_mut::<Villager>().expect("villager data");
         if villager.offers.is_none() {
             villager.add_level_offers(
@@ -80,6 +84,7 @@ impl Game {
                 trader,
                 origin,
                 villager.level,
+                subject.as_deref(),
             );
             if let Some(draw) = self
                 .trade_draws
@@ -97,6 +102,7 @@ impl Game {
                 trader,
                 origin,
                 villager.level + 1,
+                subject.as_deref(),
             );
         }
         if villager.offers.as_ref().is_none_or(Vec::is_empty) {
@@ -170,7 +176,7 @@ impl Game {
                 .iter()
                 .take(index)
                 .any(|earlier| earlier.blocks(draw))
-                || !self.trade_draws[index].advance(&mut self.world)
+                || !self.trade_draws[index].advance(&mut self.world, Some(self.entities.mob(slot)))
             {
                 index += 1;
                 continue;
@@ -182,9 +188,15 @@ impl Game {
     fn finish_draw(&mut self, index: usize, slot: Slot) {
         let draw = self.trade_draws.remove(index).unwrap();
         let waiting = draw.customer;
+        let stopped = draw.stopped();
         let mob = self.entities.mob_mut(slot);
         let villager = mob.data_mut::<Villager>().unwrap();
         draw.finish(villager);
+        if stopped {
+            // Opening the menu here would start the same draw over, again
+            // and again. The next click tries it once.
+            return;
+        }
         let customer = villager.customer;
         mob.sync.dirty = true;
         if let Some(id) = customer {
@@ -346,25 +358,34 @@ impl Game {
         traded.uses += 1;
         let (xp, reward) = (traded.xp, traded.reward_exp);
         if !wandering {
-            villager.xp += xp;
+            villager.xp = villager.xp.wrapping_add(xp);
             villager.traded_with = Some(uuid);
         }
         let levelled =
             villager.can_level_up() && !self.trade_draws.iter().any(|draw| draw.trader == trader);
+        // A level still pending has had its reward already.
+        let rewarded = levelled && !villager.pending_level;
+        let level = villager.level;
         if levelled {
+            let subject = mob.trade_subject(true);
+            let villager = mob.data_mut::<Villager>().expect("villager data");
             villager.add_level_offers(
                 &mut self.world,
                 &mut self.trade_draws,
                 trader,
                 crate::entity::mob::block_at(pos),
                 villager.level + 1,
+                subject.as_deref(),
             );
-            orb += 5;
         }
+        let advanced = mob.data::<Villager>().is_some_and(|v| v.level > level);
         mob.sync.dirty = true;
-        if levelled {
+        if rewarded {
+            orb += 5;
             let regeneration = EffectId::named("minecraft:regeneration").expect("regeneration");
             self.add_effect(Living::Mob(slot), Effect::new(regeneration, 200, 0, true));
+        }
+        if rewarded || advanced {
             self.reprice_for(index, slot);
         }
         if reward {
@@ -408,12 +429,22 @@ impl Game {
         let game_time = self.world.game_time();
         let mob = self.entities.mob_mut(slot);
         let id = mob.id;
-        if mob.villager().is_some() && mob.golem_memory() > 0 && !mob.no_ai {
-            mob.remember_golem(mob.golem_memory() - 1);
+        if mob.villager().is_none() {
+            return;
         }
-        let Some(villager) = mob.villager_mut() else {
+        if !mob.no_ai && mob.health > 0. {
+            mob.remember_golem(mob.golem_memory().saturating_sub(1));
+            // Spread the 200 tick scans across the village without a separate timer.
+            if mob.ticks % 200 == mob.uuid.as_u128() as u32 % 200 {
+                self.notice_golem(slot);
+            }
+        }
+        let Some(villager) = self.entities.mob_mut(slot).villager_mut() else {
             return;
         };
+        if !self.world.raids.has_hero && villager.brain.gift_approach != 0 {
+            villager.brain.gift_approach = 0;
+        }
         villager.age_gossip(game_time);
         if let Some(customer) = villager.traded_with.take() {
             villager.add_gossip(customer, GossipKind::Trading, 2);

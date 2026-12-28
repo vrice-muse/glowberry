@@ -1,7 +1,7 @@
 //! Decisions involving other entities run in the swimmer's own tick.
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 use super::*;
 use crate::{
@@ -9,7 +9,7 @@ use crate::{
     entity::{intersects, mob::heading},
     game::{effects::Living, ray::Ray},
 };
-use vanilla::aquatic::{Appearance, SwimGoal};
+use vanilla::aquatic::{Appearance, Resentment, SwimGoal};
 
 fn expanded(bounds: Aabb, distance: f64) -> Aabb {
     Aabb {
@@ -42,8 +42,17 @@ impl Game {
             mob.state[1] -= 1;
             mob.sync.dirty = true;
         }
-        if self.entities.mob(slot).no_ai {
+        let mob = self.entities.mob(slot);
+        if mob.no_ai {
             return None;
+        }
+        if kind.jet && mob.panicking() {
+            let source = self.living_by_id(mob.goal_target)?;
+            return Some(Target {
+                feet: source.position(self),
+                eyes: None,
+                pursuit: None,
+            });
         }
         if kind.appearance == Appearance::Inflation {
             self.inflate(slot);
@@ -59,19 +68,20 @@ impl Game {
                 .filter(|p| hostile::attackable(p))
                 .map(|p| (distance_squared(mob.pos, p.position), p.position))
                 .min_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some(near) = vanilla::aquatic::avoid_player(mob, nearest, &mut self.rng) {
+            if let Some([dx, dz]) = vanilla::aquatic::avoid_player(mob, nearest, &mut self.rng) {
                 let [x, y, z] = mob.pos;
-                let mut aim = [2. * x - near[0], y, 2. * z - near[2]];
+                let mut aim = [x + dx, y, z + dz];
                 // Turn along the bank rather than running aground. Only a
                 // blocked line to open water needs a path search.
-                let dx = x - near[0];
-                let dz = z - near[2];
-                let length = dx.hypot(dz).max(0.01);
+                let length = dx.hypot(dz);
                 if !physics::in_water(&self.world, [x + dx / length, y, z]) {
                     aim[0] = x;
                 }
                 if !physics::in_water(&self.world, [x, y, z + dz / length]) {
                     aim[2] = z;
+                }
+                if (aim[0] - x).hypot(aim[2] - z) < 0.5 {
+                    vanilla::aquatic::stop_dash(mob);
                 }
                 let pursuit = if physics::in_water(&self.world, aim)
                     && Ray::between(mob.pos, aim).hits_collision(&self.world)
@@ -83,7 +93,10 @@ impl Game {
                 return Some(swim_to(aim, pursuit));
             }
         }
-        self.school_leader(slot, kind.school?)
+        match kind.school {
+            Some(size) => self.school_leader(slot, size),
+            None => target,
+        }
     }
 
     fn school_leader(&mut self, slot: Slot, size: u8) -> Option<Target> {
@@ -240,7 +253,7 @@ impl Game {
                             kind: play::GameEventKind::PufferfishSting,
                             param: 0.,
                         }),
-                        Living::Mob(_) => {
+                        Living::Mob(_) | Living::Stand(_) => {
                             self.entity_sound("minecraft:entity.puffer_fish.sting", pos, 1.0, 1.0)
                         }
                     }
@@ -375,7 +388,33 @@ impl Game {
         Some(swim_to(feet, Pursuit::Direct))
     }
 
-    pub(super) fn hurt_swimmer(&mut self, slot: Slot, damage: f32, source: Option<[f64; 3]>) {
+    fn resent(&mut self, slot: Slot, resents: &Resentment, attacker: i32) {
+        if !self
+            .players
+            .iter()
+            .any(|p| p.entity_id == attacker && hostile::attackable(p))
+        {
+            return;
+        }
+        let mob = self.entities.mob(slot);
+        let mut pod = SmallVec::<[Slot; 4]>::from_slice(&[slot]);
+        if resents.pod > 0. {
+            self.entities
+                .visit_sections(&expanded(mob.bbox(), resents.pod), |other| {
+                    if other != slot && other.pool() == slot.pool() {
+                        pod.push(other);
+                    }
+                });
+        }
+        for other in pod {
+            let friend = self.entities.mob_mut(other);
+            if friend.health > 0. {
+                (resents.remember)(friend, attacker, other == slot);
+            }
+        }
+    }
+
+    pub(super) fn hurt_swimmer(&mut self, slot: Slot, damage: f32, cause: Option<(i32, [f64; 3])>) {
         let mob = self.entities.mob_mut(slot);
         let Some(kind) = mob.ty.hooks.swimmer else {
             return;
@@ -384,9 +423,14 @@ impl Game {
             mob.state[1] = 100;
             mob.sync.dirty = true;
         }
-        let Some(source) = source else {
+        let Some((attacker, source)) = cause else {
             return;
         };
+        if let Some(resents) = &kind.resents {
+            self.resent(slot, resents, attacker);
+            return;
+        }
+        let mob = self.entities.mob_mut(slot);
         if kind.goal == SwimGoal::Hunt
             && !mob.no_ai
             && mob.health > 0.0
@@ -409,7 +453,7 @@ impl Game {
         mob.yaw = heading(x - source[0], z - source[2]);
         let horizontal = (x - source[0]).hypot(z - source[2]);
         mob.pitch = -(y - source[1]).atan2(horizontal).to_degrees() as f32;
-        mob.state[4] = (horizontal.hypot(y - source[1]) * 15.).min(100.).round() as u8;
+        mob.goal_target = attacker;
         let silent = mob.flags.silent();
         let sound = if glow {
             "minecraft:entity.glow_squid.squirt"

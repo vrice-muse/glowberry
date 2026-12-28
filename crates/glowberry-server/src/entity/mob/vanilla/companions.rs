@@ -11,7 +11,7 @@ pub enum Companion {
 }
 
 pub fn sitting(mob: &Mob) -> bool {
-    mob.ty.hooks.companion().is_some() && mob.state[0] & SIT != 0
+    mob.ty.hooks.companion().is_some() && mob.state[0] & (SIT | WAITING) != 0
 }
 
 pub const CAT: &str = "minecraft:cat";
@@ -20,6 +20,8 @@ pub const PARROT: &str = "minecraft:parrot";
 pub const OCELOT: &str = "minecraft:ocelot";
 pub const SIT: u8 = 1;
 pub const TRUST: u8 = 2;
+/// A missing owner makes the wolf sit without changing its saved orders.
+pub(crate) const WAITING: u8 = 4;
 
 pub(super) fn register(registry: &mut MobRegistry) {
     registry.register(CAT, &CAT_TYPE);
@@ -116,7 +118,7 @@ fn metadata(mob: &Mob, values: &mut Metadata<'_>) {
     let uuid = owner(mob);
     values.push((
         18,
-        EntityData::Byte((mob.state[0] & SIT) | (u8::from(uuid.is_some()) << 2)),
+        EntityData::Byte(u8::from(sitting(mob)) | (u8::from(uuid.is_some()) << 2)),
     ));
     values.push((19, EntityData::Owner(uuid)));
     let colour = EntityData::VarInt(i32::from(mob.state[1]));
@@ -155,12 +157,11 @@ const BASE: MobType = MobType {
     tempt_item: None,
     tracking_range: 160.,
     riding: &Riding::ANIMAL,
-    fall_damage: false,
     descent_scale: None,
     appearance: None,
     voice: None,
     initial_state: [0, 14, 0, 0, 0],
-    sounds: &sounds!("ocelot"),
+    sounds: &sounds!("ocelot", BLOCK),
     hooks: MobHooks {
         metadata: Some(metadata),
         read_field: Some(read),
@@ -188,7 +189,10 @@ static OCELOT_TYPE: MobType = MobType {
     },
     hooks: MobHooks {
         item_use: Some(ItemUse::Companion(Companion::Ocelot)),
-        prey: &["minecraft:chicken"],
+        comfort: Some(Comfort::Canopy),
+        prey: Some(|prey, world| {
+            prey.type_id.name() == "minecraft:chicken" || turtle::is_easy_prey(prey, world)
+        }),
         ..BASE.hooks
     },
     ..BASE
@@ -209,9 +213,12 @@ static CAT_TYPE: MobType = MobType {
         registry: "minecraft:cat_sound_variant",
         default: "minecraft:classic",
     }),
-    sounds: &sounds!("cat"),
+    sounds: &sounds!("cat", BLOCK),
     hooks: MobHooks {
         item_use: Some(ItemUse::Companion(Companion::Cat)),
+        prey: Some(|prey, world| {
+            prey.type_id.name() == rabbit::NAME || turtle::is_easy_prey(prey, world)
+        }),
         loot_table: Some("minecraft:entities/cat"),
         // The only biome-independent natural cat entry is the hut override.
         generated: Some(|mob, _, _, _| {
@@ -223,9 +230,34 @@ static CAT_TYPE: MobType = MobType {
     },
     ..BASE
 };
+// Companions with a tame hunt have no hostile goal. Its first four
+// bytes hold the prey's runtime id, separate from courtship and anger.
+pub(crate) fn hunted_prey(mob: &Mob) -> i32 {
+    i32::from_ne_bytes(*mob.goals.0.first_chunk().unwrap())
+}
+
+pub(crate) fn set_hunted_prey(mob: &mut Mob, id: i32) {
+    mob.goals.0[..4].copy_from_slice(&id.to_ne_bytes());
+}
+
+fn skeleton_prey(prey: &Mob) -> bool {
+    matches!(
+        prey.type_id.name(),
+        "minecraft:skeleton"
+            | "minecraft:stray"
+            | "minecraft:bogged"
+            | "minecraft:wither_skeleton"
+            | "minecraft:parched"
+    )
+}
+
 static WOLF_TYPE: MobType = MobType {
     attributes: &[(Attribute::AttackDamage, 4.), TEMPT_RANGE],
     translation: "entity.minecraft.wolf",
+    navigation: &navigation::Ground {
+        costs: navigation::Costs::TIMID.with(&[navigation::Surface::AbovePowder], -1),
+        ..navigation::FARM_GROUND
+    },
     natural_spawn: Some(NaturalSpawn::Animal {
         ground_tag: tags::block::WOLVES_SPAWNABLE_ON,
     }),
@@ -243,20 +275,32 @@ static WOLF_TYPE: MobType = MobType {
         default: "minecraft:classic",
     }),
     sounds: &sounds!("wolf"),
-    fall_damage: true,
     panic_speed: 0.,
     hooks: MobHooks {
+        voice_volume: 0.4,
+        neutral: Some(NeutralAnger {
+            may_anger_at: Some(|mob, uuid| owner(mob) != Some(uuid)),
+            on_hit: Some(crate::game::Game::wolf_hurt_by),
+            on_activate: Some(crate::game::Game::target_player_on_activate),
+            alert_pack: Some(crate::game::Game::alert_wolf_pack),
+            sync_metadata: true,
+            ..NeutralAnger::DEFAULT
+        }),
         cluster_limit: 8,
+        sound: Some(|mob, action| match action {
+            MobSound::Step if mob.age < 0 => "minecraft:entity.baby_wolf.step",
+            _ => mob.ty.sounds.get(action),
+        }),
         item_use: Some(ItemUse::Companion(Companion::Wolf)),
-        prey: &[
-            "minecraft:sheep",
-            super::rabbit::NAME,
-            "minecraft:skeleton",
-            "minecraft:stray",
-            "minecraft:bogged",
-            "minecraft:wither_skeleton",
-            "minecraft:parched",
-        ],
+        tame_prey: Some(skeleton_prey),
+        prey: Some(|prey, world| {
+            skeleton_prey(prey)
+                || matches!(
+                    prey.type_id.name(),
+                    "minecraft:sheep" | rabbit::NAME | fox::NAME
+                )
+                || turtle::is_easy_prey(prey, world)
+        }),
         ..BASE.hooks
     },
     ..BASE
@@ -282,9 +326,14 @@ static PARROT_TYPE: MobType = MobType {
     descent_scale: Some(0.6),
     navigation: &bee::flight::Air,
     hooks: MobHooks {
+        comfort: Some(Comfort::Home(glowberry_data::block::GRASS_BLOCK)),
         item_use: Some(ItemUse::Companion(Companion::Parrot)),
+        treetops: true,
+        no_young: true,
         loot_table: Some("minecraft:entities/parrot"),
         flight: Some(FlightGoal::Perch),
+        alights: true,
+        wingbeat: Some(Wingbeat::Strides(Some("minecraft:entity.parrot.fly"))),
         generated: Some(|mob, _, _, random| {
             mob.age = 0;
             mob.variant = random.below(5) as u8;

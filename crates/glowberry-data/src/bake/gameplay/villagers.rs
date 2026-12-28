@@ -6,9 +6,9 @@ use std::{
 use glowberry_bake::{Error, Pod, Source, Span, Str, Writer, Zeroable};
 use serde_json::Value;
 
-use super::{Decoded, File, OrderedTags};
+use super::{Decoded, File, OrderedTags, Tag};
 use crate::{
-    ItemId, SyncedRegistry,
+    ItemId,
     villagers::{Activity, Cost, MapTarget, Modifier, Trade, TradeSet},
 };
 
@@ -55,7 +55,7 @@ struct TradeRecord {
 struct ModifierRecord {
     names: Span<Str>,
     effects: Span<StewEffect>,
-    enchantments: Span<u32>,
+    tag: Tag,
     bounds: [i32; 2],
     probability: f32,
     kind: u8,
@@ -86,7 +86,7 @@ struct Frame {
     activity: u32,
 }
 
-const ACTIVITIES: [(&str, Activity); 5] = [
+pub(crate) const ACTIVITIES: [(&str, Activity); 5] = [
     ("minecraft:idle", Activity::Idle),
     ("minecraft:work", Activity::Work),
     ("minecraft:meet", Activity::Meet),
@@ -96,9 +96,9 @@ const ACTIVITIES: [(&str, Activity); 5] = [
 
 type TradeSets = [(&'static str, [TradeSet; 5])];
 
-pub(crate) fn trade_data() -> &'static TradeSets {
-    static DATA: OnceLock<&TradeSets> = OnceLock::new();
-    DATA.get_or_init(|| {
+pub(crate) fn trade_data() -> (&'static TradeSets, &'static [Trade]) {
+    static DATA: OnceLock<(&TradeSets, &[Trade])> = OnceLock::new();
+    *DATA.get_or_init(|| {
         let data = crate::bake::section_data(|root| root.trades);
         let values = crate::bake::section(|root| root.trade_values);
         let root = data.root();
@@ -129,11 +129,11 @@ pub(crate) fn trade_data() -> &'static TradeSets {
                         1 => Modifier::EnchantWithLevels {
                             min,
                             max,
-                            options: values.slice(m.enchantments),
+                            options: m.tag.key(),
                             extra_cost,
                         },
                         2 => Modifier::EnchantRandomly {
-                            options: values.slice(m.enchantments),
+                            options: m.tag.key(),
                             only_compatible: m.only_compatible != 0,
                             extra_cost,
                         },
@@ -148,11 +148,7 @@ pub(crate) fn trade_data() -> &'static TradeSets {
                             |effect| (values.str(effect.name), effect.duration),
                         )),
                         7 => Modifier::Potion(values.str(data.slice(m.names)[0])),
-                        5 => Modifier::RandomPotion(names.get(
-                            m.names,
-                            data.slice(m.names),
-                            |name| values.str(*name),
-                        )),
+                        5 => Modifier::RandomPotion(m.tag.key()),
                         6 => {
                             let (decoration, structures) = names
                                 .get(m.names, data.slice(m.names), |name| values.str(*name))
@@ -174,7 +170,8 @@ pub(crate) fn trade_data() -> &'static TradeSets {
             .collect::<Vec<_>>()
             .leak();
         let mut sets = Decoded::default();
-        data.slice(root.sets)
+        let professions = data
+            .slice(root.sets)
             .iter()
             .map(|r| {
                 (
@@ -192,7 +189,8 @@ pub(crate) fn trade_data() -> &'static TradeSets {
                 )
             })
             .collect::<Vec<_>>()
-            .leak()
+            .leak();
+        (professions, trades)
     })
 }
 
@@ -224,12 +222,13 @@ pub(crate) fn schedule_data() -> &'static Schedule {
 
 pub(in crate::bake) fn bake_trades(
     source: &dyn Source,
+    capture: &dyn Source,
     out: &mut Writer,
     values: &mut Writer,
+    index: &mut HashMap<String, u32>,
 ) -> Result<TradeRoot, Error> {
     let mut tags = OrderedTags::default();
     let mut modifier_tags = OrderedTags::default();
-    let mut index = HashMap::new();
     let mut trades = Vec::new();
     let mut professions = Vec::new();
     let resources = source.resources("trade_set")?;
@@ -248,7 +247,7 @@ pub(in crate::bake) fn bake_trades(
         let mut sets = [SetRecord::zeroed(); 5];
         for (level, set) in sets.iter_mut().enumerate() {
             let suffix = if profession == "minecraft:wandering_trader" {
-                let Some(name) = ["buying", "uncommon", "common"].get(level).copied() else {
+                let Some(name) = crate::villagers::WANDERING_SETS.get(level).copied() else {
                     set.sequence = values.str_shared("");
                     set.trades = out.slice_shared(&[] as &[u32]);
                     continue;
@@ -258,10 +257,10 @@ pub(in crate::bake) fn bake_trades(
                 format!("level_{}", level + 1)
             };
             let file = File::resource("trade_set", &format!("{profession}/{suffix}"));
-            let doc = file.read(source)?;
+            let doc = file.read(capture)?;
             let tag = tag_name(&file, &doc["trades"], "trades")?;
             let mut members = Vec::new();
-            for name in tags.entries(source, "villager_trade", tag)? {
+            for name in tags.entries(capture, "villager_trade", tag)? {
                 let id = match index.entry(name.clone()) {
                     std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
@@ -386,19 +385,7 @@ fn modifier(
     raw.kind = match kind {
         "minecraft:enchant_with_levels" | "minecraft:enchant_randomly" => {
             let tag = tag_name(file, &entry["options"], "enchantment options")?;
-            let registry =
-                SyncedRegistry::get("minecraft:enchantment").expect("enchantment registry");
-            let options = tags
-                .entries(source, "enchantment", tag)?
-                .iter()
-                .map(|name| {
-                    registry.id_of(name).ok_or_else(|| {
-                        File::resource("tags/enchantment", tag)
-                            .invalid(format!("unknown enchantment {name}"))
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            raw.enchantments = values.slice_shared(&options);
+            raw.tag = Tag::resolve(file, "minecraft:enchantment", tag)?;
             raw.extra_cost = u8::from(
                 entry["include_additional_cost_component"]
                     .as_bool()
@@ -454,12 +441,7 @@ fn modifier(
         }
         "minecraft:set_random_potion" => {
             let tag = tag_name(file, &entry["options"], "potion options")?;
-            let names: Vec<_> = tags
-                .entries(source, "potion", tag)?
-                .iter()
-                .map(|name| values.str_shared(name))
-                .collect();
-            raw.names = out.slice_shared(&names);
+            raw.tag = Tag::resolve(file, "minecraft:potion", tag)?;
             5
         }
         "minecraft:exploration_map" => {

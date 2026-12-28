@@ -3,8 +3,9 @@ use super::{
     bows::{Draw, UseAction},
     ray::Ray,
 };
+use crate::game::tables::{Cast, Stage, Who};
 use crate::{
-    block::{BlockWorld, flags, relative},
+    block::{flags, relative},
     block_entity::BlockEntityData,
     loot,
 };
@@ -31,14 +32,15 @@ impl Game {
         if player.draw.is_some() || player.vitals.is_dead() || player.cooldowns.blocks(stack) {
             return;
         }
-        player.draw = Some(Draw {
+        let draw = Draw {
             hand,
             slot,
             start: self.ticks,
             contacts: None,
             stack: stack.clone(),
             action: UseAction::Brush,
-        });
+        };
+        self.begin_use(index, draw);
         self.sync_player_use(index);
     }
 
@@ -60,7 +62,7 @@ impl Game {
             }
             _ => ("minecraft:item.brush.brushing.generic", block::AIR),
         };
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         level.play_sound(Some(self.players[index].entity_id), pos, sound, 1., 1.);
         let effects = level.effects;
         self.apply_effects(effects);
@@ -80,13 +82,19 @@ impl Game {
             .str("LootTable")
             .map(|id| (id.to_owned(), brush.data.long("LootTableSeed").unwrap_or(0)));
         let rolled = pending.map(|(id, seed)| {
-            loot::single_stack(
-                &mut self.world,
-                &id,
-                seed,
-                self.players[index].effects.luck(),
-            )
+            let player = &self.players[index];
+            let stage = Stage::when(|| {
+                let cast = Cast::around(&self.players, &self.entities);
+                Stage::new(cast.by(Who::Player(player)))
+                    .at(super::survival::block_centre(pos))
+                    .with(player.inventory.main_hand())
+            });
+            loot::single_stack(&mut self.world, &id, seed, player.luck(), stage)
         });
+        // Nothing comes off while its table is stopped, so nothing is lost.
+        let Ok(rolled) = rolled.transpose() else {
+            return;
+        };
         let BlockEntityData::Brush(brush) = &mut self.world.block_entity_mut(pos).unwrap().data
         else {
             unreachable!()
@@ -107,7 +115,7 @@ impl Game {
             if reveal || next != state {
                 self.world.brush_previews.push(pos);
             }
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             if next != state {
                 level.set_block(pos, next, flags::NOTIFY);
             }
@@ -128,7 +136,7 @@ impl Game {
             ];
             self.spawn_item(at, [0.; 3], item, 0, None);
         }
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         level.level_event(None, 3008, pos, i32::from(state.id()));
         level.set_block(pos, replacement, flags::DEFAULT);
         let effects = level.effects;

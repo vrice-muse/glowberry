@@ -38,9 +38,11 @@ pub fn use_item_on(
     if item.is_empty() {
         return UseResult::Ignored;
     }
-    if !actor.may_build {
-        // Adventure players can only place on blocks an item names; no item
-        // names any yet.
+    if !actor.may_build
+        && !level
+            .world()
+            .is_some_and(|world| crate::game::adventure::can_place(world, hit.pos, item))
+    {
         return UseResult::Ignored;
     }
     let state = level.block(hit.pos);
@@ -65,7 +67,7 @@ pub fn use_item_on(
         });
         return UseResult::Done;
     }
-    if let Some(result) = super::vanilla::use_tool(level, actor, item, hit, state) {
+    if let Some(result) = super::vanilla::use_tool(level, actor, item, hand, hit, state) {
         return result;
     }
     place(
@@ -125,7 +127,16 @@ fn place(
             _ => UseResult::Refused,
         };
     };
+    if item.patch().is_some()
+        && state.block().data().block_entity_type().is_some()
+        && !super::placed::safe(item)
+    {
+        return UseResult::Refused;
+    }
     let result = place_chosen(level, item, placement, pos, state);
+    if matches!(result, UseResult::Placed(_)) {
+        level.emit_game_event(pos, glowberry_data::game_event::BLOCK_PLACE, state);
+    }
     // Powder snow plays its bucket sound during the inventory exchange.
     // A wet sponge may already be dry by the time placement finishes.
     let group = level.block(pos).block().data().sound_group();
@@ -179,10 +190,9 @@ pub fn player_break(
     predicted: bool,
 ) -> Option<(BlockState, bool)> {
     let state = level.block(pos);
-    // Command, structure and jigsaw blocks need an operator, and there are none.
     if !can_destroy(actor.main_hand, actor.creative)
         || !actor.creative && state.block().data().destroy_speed < 0.0
-        || level.rules.needs_operator(state)
+        || !actor.operator && level.rules.needs_operator(state)
     {
         return None;
     }
@@ -208,6 +218,9 @@ pub fn player_break(
         id,
     );
     let removed = level.clear_block(pos);
+    if removed {
+        level.emit_game_event(pos, glowberry_data::game_event::BLOCK_DESTROY, state);
+    }
     if removed && !actor.creative {
         (level.rules.behaviour(state).after_break)(level, pos, state, actor);
     }

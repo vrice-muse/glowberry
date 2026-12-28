@@ -1,0 +1,1007 @@
+//! Plays back what `tools/admin-probe/locations.py` recorded on vanilla,
+//! one row at a time, and compares every reply. `GLOWBERRY_LOCATE_TRACE`
+//! names the folder with a recording of each mode.
+
+use crate::world::wait::Wait;
+use std::collections::HashMap;
+
+use glowberry_data::{packets::play::clientbound as id, property::Direction};
+use glowberry_nbt::Tag;
+use glowberry_protocol::{
+    Reader,
+    nbt::{Limits, read_network_slice},
+    packets::{
+        block::{BlockHit, BlockPos, Hand, UseItemOn},
+        config::ClientInformation,
+        play,
+    },
+};
+
+use super::*;
+use crate::config::{Config, LevelType};
+use crate::entity::mob::MobRegistry;
+use crate::game::entity_chunks::tests::{open_as_configured, open_config};
+use crate::net::OutboundReceiver;
+
+pub(super) fn trace(mode: &str) -> Option<String> {
+    let dir = std::env::var_os("GLOWBERRY_LOCATE_TRACE")?;
+    let path = std::path::Path::new(&dir).join(format!("{mode}/{mode}.tsv"));
+    Some(std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+}
+
+pub(super) fn hex(text: &str) -> Vec<u8> {
+    let pairs = text.as_bytes().chunks(2);
+    pairs
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+/// A chat message, unless it announces an advancement. Those carry a
+/// player's UUID.
+pub(super) fn component(mut body: &[u8]) -> Option<Tag> {
+    let message = tidy(read_network_slice(&mut body, Limits::network()).unwrap());
+    let key = message
+        .as_compound()
+        .and_then(|fields| fields.str("translate"));
+    let advancement = key.is_some_and(|key| key.starts_with("chat.type.advancement."));
+    (!advancement).then_some(message)
+}
+
+/// The two servers can write the same plain text as different tags.
+fn tidy(tag: Tag) -> Tag {
+    match tag {
+        Tag::Compound(fields) if fields.len() == 1 && fields.str("text").is_some() => {
+            Tag::string(fields.str("text").unwrap())
+        }
+        Tag::Compound(fields) => {
+            let fields = fields.iter();
+            Tag::compound(fields.map(|(key, tag)| (key, tidy(tag.clone()))).collect())
+        }
+        Tag::List(tags) => Tag::list(tags.into_iter().map(tidy).collect::<Vec<_>>()),
+        other => other,
+    }
+}
+
+pub(super) fn plain(tag: &Tag) -> String {
+    names::plain(&Text::from_nbt(tag.clone()))
+}
+
+fn function_level(properties: &str) -> u8 {
+    let properties: serde_json::Value = serde_json::from_str(properties).unwrap_or_default();
+    let level = &properties["function-permission-level"];
+    let level = level.as_i64().or_else(|| level.as_str()?.parse().ok());
+    level.map_or(2, |level| level.clamp(0, 4) as u8)
+}
+
+/// Peaceful unless a recording needs more, so no slime joins in.
+fn difficulty(properties: &str) -> glowberry_anvil::Difficulty {
+    use glowberry_anvil::Difficulty;
+    let properties: serde_json::Value = serde_json::from_str(properties).unwrap_or_default();
+    match properties["difficulty"].as_str() {
+        Some("easy") => Difficulty::Easy,
+        Some("normal") => Difficulty::Normal,
+        Some("hard") => Difficulty::Hard,
+        _ => Difficulty::Peaceful,
+    }
+}
+
+/// A command's success and result, as `execute store` leaves them.
+pub(super) type Outcome = [String; 2];
+
+pub(super) struct Replay {
+    pub(super) game: Game,
+    pub(super) players: Vec<(String, OutboundReceiver)>,
+    /// Chat Alice was sent and nobody has read yet.
+    heard: Vec<Tag>,
+    /// How far everyone who joins asks to see.
+    pub(super) view: u8,
+    /// Everything everyone was sent but Alice's chat, if anything wants it.
+    pub(super) seen: Option<Vec<(String, bytes::Bytes)>>,
+    /// Entities stay as they are between commands, as after `/tick freeze`.
+    pub(super) frozen: bool,
+    /// Puts Alice's chat among the packets too, in the order she got them.
+    pub(super) chat_seen: bool,
+    pub(super) dir: tempfile::TempDir,
+}
+
+impl Replay {
+    /// Opens a world with the properties the recording's server had.
+    pub(super) fn open(dir: tempfile::TempDir, properties: &str) -> Self {
+        Self::open_in(dir, properties, open_config)
+    }
+
+    /// The same with the world's real threads.
+    pub(super) fn open_on_threads(dir: tempfile::TempDir, properties: &str) -> Self {
+        Self::open_in(dir, properties, open_as_configured)
+    }
+
+    fn open_in(
+        dir: tempfile::TempDir,
+        properties: &str,
+        open: fn(Config, MobRegistry) -> Game,
+    ) -> Self {
+        let level_type = match properties.contains("minecraft:flat") {
+            true => LevelType::Flat,
+            false => LevelType::Normal,
+        };
+        let config = Config {
+            world: dir.path().to_owned(),
+            level_type,
+            generate_structures: !properties.contains(r#""generate-structures": "false""#),
+            seed: Some(42),
+            online_mode: false,
+            difficulty: difficulty(properties),
+            function_permission_level: function_level(properties),
+            ..Config::default()
+        };
+        Self {
+            game: open(config, MobRegistry::vanilla()),
+            players: Vec::new(),
+            heard: Vec::new(),
+            view: 2,
+            seen: None,
+            frozen: false,
+            chat_seen: false,
+            dir,
+        }
+    }
+
+    /// Saves everything and opens the world again, with nobody in it.
+    pub(super) fn reopen(self, properties: &str) -> Self {
+        let Self {
+            mut game,
+            dir,
+            view,
+            ..
+        } = self;
+        game.save_and_flush();
+        drop(game);
+        let mut replay = Self::open(dir, properties);
+        replay.view = view;
+        replay
+    }
+
+    pub(super) fn join(&mut self, name: &str) {
+        let (joining, packets) = self.joining(name);
+        self.game.join(joining, Ok(None));
+        self.welcome(name, packets);
+    }
+
+    /// Joins with the file an earlier visit left.
+    pub(super) fn rejoin(&mut self, name: &str) {
+        let (joining, packets) = self.joining(name);
+        let conn = joining.conn;
+        self.game.begin_join(joining);
+        let mut wait = Wait::new("the player's file");
+        while self.game.locate(conn).is_none() {
+            wait.on_world(&self.game.world);
+            self.tick();
+        }
+        self.welcome(name, packets);
+    }
+
+    fn joining(&self, name: &str) -> (crate::game::Joining, OutboundReceiver) {
+        let (out, packets) = crate::net::play_channel();
+        let joining = crate::game::Joining {
+            conn: self.players.len() as u64 + 1,
+            ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            uuid: uuid::Uuid::from_u128(self.players.len() as u128 + 1),
+            name: name.to_owned(),
+            properties: Vec::new(),
+            client: ClientInformation {
+                view_distance: self.view,
+                ..Default::default()
+            },
+            out,
+        };
+        (joining, packets)
+    }
+
+    fn welcome(&mut self, name: &str, packets: OutboundReceiver) {
+        if name == "Alice" {
+            let uuid = uuid::Uuid::from_u128(1);
+            let admin = &self.game.shared.admin;
+            admin.write().unwrap().op(uuid, name.to_owned());
+        }
+        self.players.push((name.to_owned(), packets));
+    }
+
+    /// The chat Alice has been sent since the last time.
+    pub(super) fn chat(&mut self) -> Vec<Tag> {
+        self.receive();
+        std::mem::take(&mut self.heard)
+    }
+
+    /// Reads every packet, so a long command can't fill a queue and
+    /// disconnect someone.
+    pub(super) fn receive(&mut self) {
+        for (name, packets) in &mut self.players {
+            while let Ok(packet) = packets.try_recv() {
+                let mut r = Reader::new(&packet);
+                if r.varint().unwrap() == id::SYSTEM_CHAT && name == "Alice" {
+                    let body = r.bytes(r.remaining()).unwrap();
+                    self.heard.extend(component(body));
+                    if self.chat_seen
+                        && let Some(seen) = &mut self.seen
+                    {
+                        seen.push((name.clone(), packet));
+                    }
+                } else if let Some(seen) = &mut self.seen {
+                    seen.push((name.clone(), packet));
+                }
+            }
+        }
+    }
+
+    fn settled(&mut self) -> bool {
+        Dimension::ALL.into_iter().all(|dimension| {
+            if !self.game.is_open(dimension) {
+                return true;
+            }
+            self.game.enter(dimension);
+            let world = &self.game.world;
+            let forced = world.forced.chunks();
+            forced.iter().all(|&pos| {
+                (-2..=2).all(|dx| {
+                    (-2..=2).all(|dz| {
+                        let pos = crate::world::chunk::ChunkPos {
+                            x: pos.x + dx,
+                            z: pos.z + dz,
+                        };
+                        world.loaded(pos).is_some()
+                    })
+                })
+            })
+        })
+    }
+
+    pub(super) fn tick(&mut self) {
+        self.game.tick();
+        self.receive();
+        // Nobody is here to answer, and a slow machine takes a while.
+        for conn in 1..=self.players.len() as u64 {
+            if let Some(player) = self.game.locate(conn) {
+                let player = &mut self.game.players[player];
+                player.keep_alive_pending = None;
+                player.chunks.batches_in_flight = 0;
+            }
+        }
+        self.game.enter(Dimension::Overworld);
+    }
+
+    /// Lets the world run on once its chunks are in. Loading them isn't
+    /// counted.
+    pub(super) fn wait(&mut self, seconds: f64) {
+        let mut wait = Wait::new("the chunks");
+        while !self.settled() {
+            wait.on_world(&self.game.world);
+            self.tick();
+        }
+        for _ in 0..(seconds * 20.) as u32 {
+            self.tick();
+        }
+    }
+
+    /// Lets the chunks around everyone load. Vanilla's `/tp` waits for them.
+    pub(super) fn arrive(&mut self) {
+        let mut wait = Wait::new("the chunks around everyone");
+        loop {
+            self.tick();
+            let game = &self.game;
+            let here = game.players.iter().all(|player| {
+                let [x, _, z] = player.position.map(|n| n.floor() as i32 >> 4);
+                (-1..=1).all(|dx| {
+                    (-1..=1).all(|dz| {
+                        let pos = crate::world::chunk::ChunkPos {
+                            x: x + dx,
+                            z: z + dz,
+                        };
+                        game.world.loaded(pos).is_some()
+                    })
+                })
+            });
+            if here {
+                return;
+            }
+            wait.on_world(&self.game.world);
+        }
+    }
+
+    /// The body of the suggestions Alice was sent, in hex.
+    pub(super) fn suggestions(&mut self) -> String {
+        let packets = &mut self.players[0].1;
+        loop {
+            let packet = packets.try_recv().expect("suggestions were sent");
+            let mut r = Reader::new(&packet);
+            if r.varint().unwrap() == id::COMMAND_SUGGESTIONS {
+                let body = r.bytes(r.remaining()).unwrap();
+                return body.iter().map(|byte| format!("{byte:02x}")).collect();
+            }
+        }
+    }
+
+    pub(super) fn leave(&mut self, name: &str) {
+        let index = self.players.iter().position(|(n, _)| n == name).unwrap();
+        self.players.remove(index);
+        self.game.leave(index as u64 + 1, None);
+    }
+
+    /// Runs a command between ticks, as the player with this index.
+    pub(super) fn say(&mut self, player: u64, command: &str, level: u8) {
+        let index = self.game.locate(player + 1).unwrap();
+        dispatch(&mut self.game, Sender::Player(index), command, level);
+        self.game.enter(Dimension::Overworld);
+    }
+
+    /// Seats Alice on the entity with this tag, or takes her off, as `/ride`
+    /// would.
+    pub(super) fn ride(&mut self, tag: Option<&str>) {
+        let index = self.game.locate(1).unwrap();
+        let Some(tag) = tag else {
+            return self.game.dismount(index);
+        };
+        let mount = self.game.entities.identity(self.tagged(tag)).0;
+        self.game.board_player(index, mount);
+    }
+
+    /// The first entity here with this tag.
+    pub(super) fn tagged(&self, tag: &str) -> crate::entity::Slot {
+        let selector = format!("@e[tag={tag},limit=1]");
+        let selector = Selector::parse(&mut Cursor::new(&selector, 0), true, false, false);
+        let Ok(selector) = selector else {
+            panic!("{tag}");
+        };
+        let origin = Sender::Console.origin(&self.game);
+        let arguments::Target::Entity(_, slot) = selector.select_entities(&self.game, origin)[0]
+        else {
+            panic!("{tag} is a player");
+        };
+        slot
+    }
+
+    /// Has Alice's client accept where it was last put.
+    pub(super) fn settle(&mut self) {
+        let index = self.game.locate(1).unwrap();
+        let id = self.game.players[index].last_teleport_id;
+        self.game
+            .apply_packet(index, play::Serverbound::AcceptTeleportation(id));
+        self.game.enter(Dimension::Overworld);
+    }
+
+    /// Has Alice's client send a packet between ticks.
+    pub(super) fn act(&mut self, packet: play::Serverbound) {
+        self.settle();
+        let index = self.game.locate(1).unwrap();
+        self.game.apply_packet(index, packet);
+    }
+
+    /// Alice uses whatever she holds on the west side of a block.
+    pub(super) fn click(&mut self, pos: BlockPos) {
+        self.act(play::Serverbound::UseItemOn(UseItemOn {
+            hand: Hand::Main,
+            sequence: 1,
+            hit: BlockHit {
+                pos,
+                face: Direction::West,
+                cursor: [0., 0.5, 0.5],
+                inside: false,
+                world_border: false,
+            },
+        }));
+    }
+
+    pub(super) fn run(&mut self, command: &str) -> Vec<Tag> {
+        self.chat();
+        // A spread can take Alice to another dimension.
+        let alice = match self.players.is_empty() {
+            true => None,
+            false => self.game.locate(1),
+        };
+        let source = alice.map_or(Sender::Console, Sender::Player);
+        dispatch(&mut self.game, source, command, 4);
+        // A list of packs or a profile comes from a thread of its own.
+        let wait = Wait::new(command);
+        while !self.game.later.is_empty() {
+            wait.on_thread();
+            self.tick();
+        }
+        self.game.enter(Dimension::Overworld);
+        let messages = self.chat();
+        if self.frozen {
+            self.game.sync_entities();
+            self.game.sweep_entities();
+            self.receive();
+        } else {
+            self.tick();
+        }
+        messages
+    }
+
+    pub(super) fn field(&mut self, target: &str, path: &str) -> String {
+        let replies = self.run(&format!("data get {target} {path}"));
+        let [reply] = &replies[..] else {
+            panic!("{target} {path}: {replies:?}");
+        };
+        let shown = plain(reply);
+        let Some((_, value)) = shown.split_once(": ") else {
+            panic!("{target} {path}: {shown}");
+        };
+        value.to_owned()
+    }
+
+    pub(super) fn value(&mut self, command: &str) -> (Vec<Tag>, Outcome) {
+        self.game
+            .world
+            .store_command_data("probe:out", Default::default());
+        let replies = self.run(&format!(
+            "execute store success storage probe:out ok int 1 store result storage probe:out n int 1 run {command}"
+        ));
+        let saved = self.game.world.command_storage("probe:out").unwrap();
+        // The recording starts both at -1 for a command that doesn't parse.
+        let outcome = ["ok", "n"].map(|key| saved.int(key).unwrap_or(-1).to_string());
+        (replies, outcome)
+    }
+
+    /// Whether a condition holds, asked as the console would.
+    pub(super) fn test(&mut self, condition: &str) -> bool {
+        let command = format!("execute {condition}");
+        let parsed = self.game.commands.dispatcher.parse(&command, 0, 4);
+        let run = parsed.execute.filter(|_| parsed.cursor == command.len());
+        let run = run.unwrap_or_else(|| panic!("{command} doesn't parse"));
+        let mut passed = false;
+        let game = &mut self.game;
+        let context = &parsed.context;
+        run::line(game, Sender::Console, &command, context, run, |n| {
+            passed |= n.is_some_and(|n| n > 0);
+        });
+        self.game.enter(Dimension::Overworld);
+        passed
+    }
+}
+
+/// Saved data as the recording prints it.
+pub(super) fn json(tag: &Tag) -> serde_json::Value {
+    match tag {
+        Tag::Byte(n) => (*n).into(),
+        Tag::Short(n) => (*n).into(),
+        Tag::Int(n) => (*n).into(),
+        Tag::Float(n) => (*n).into(),
+        Tag::Double(n) => (*n).into(),
+        Tag::Long(n) => (*n).into(),
+        Tag::IntArray(numbers) => numbers.to_vec().into(),
+        Tag::LongArray(numbers) => numbers.to_vec().into(),
+        Tag::String(text) => (&**text).into(),
+        Tag::List(tags) => tags.iter().map(json).collect(),
+        Tag::Compound(fields) => {
+            let fields = fields.iter().map(|(key, tag)| (key.to_owned(), json(tag)));
+            serde_json::Value::Object(fields.collect())
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Where the entities a spread names ended up.
+type Landings = Vec<(String, [f64; 3])>;
+
+fn position(text: &str) -> [f64; 3] {
+    let numbers = text.trim_matches(['[', ']']).split(", ");
+    let numbers: Vec<f64> = numbers
+        .map(|n| n.trim_end_matches('d').parse().unwrap())
+        .collect();
+    numbers.try_into().unwrap()
+}
+
+/// Takes the distance off a `/spreadplayers` reply, which chance decides,
+/// and reads the number of groups.
+fn take_distance(tag: &mut Tag) -> Option<(String, usize)> {
+    let fields = tag.as_compound_mut()?;
+    let spread = fields
+        .str("translate")
+        .is_some_and(|key| key.starts_with("commands.spreadplayers."));
+    let list = if spread { "with" } else { "extra" };
+    let mut parts = fields.remove(list)?.into_list()?.into_vec();
+    let found = if !spread {
+        parts.iter_mut().find_map(take_distance)
+    } else if parts.len() == 4 {
+        let groups = parts[0].as_int().unwrap() as usize;
+        parts.pop().map(|last| (plain(&last), groups))
+    } else {
+        None
+    };
+    fields.insert(list, parts);
+    found
+}
+
+/// Takes the distance off what `/locate` found.
+fn take_blocks_away(tag: &mut Tag) -> Option<i32> {
+    let mut parts = tag
+        .as_compound_mut()?
+        .remove("with")?
+        .into_list()?
+        .into_vec();
+    let blocks = parts.pop()?.as_int();
+    tag.as_compound_mut()?.insert("with", parts);
+    blocks
+}
+
+/// The furthest vanilla can measure before the square overflows an integer.
+const MEASURED: i32 = 46_340;
+
+const EDGE: f64 = 3.0e7;
+
+/// What has to hold after any successful spread, vanilla's or ours.
+fn check_spread(command: &str, (distance, groups): &(String, usize), landings: &Landings) {
+    let (_, tail) = command.split_once("spreadplayers ").unwrap();
+    let words: Vec<&str> = tail.split(' ').collect();
+    let number = |at: usize| words[at].parse::<f64>().unwrap();
+    let middle = |at: usize| number(at) + if words[at].contains('.') { 0. } else { 0.5 };
+    let (center, apart, range) = ([middle(0), middle(1)], number(2), number(3));
+    let mut nearest = Vec::new();
+    let mut clamped = false;
+    for (tag, [x, _, z]) in landings {
+        for (at, center) in [x, z].into_iter().zip(center) {
+            // Whoever lands past the edge of the world is put back on it.
+            if at.abs() >= EDGE - 1. {
+                assert!(
+                    center.abs() + range >= EDGE - 1. && at.abs() <= EDGE,
+                    "{command}: {tag} at {at}"
+                );
+                clamped = true;
+                continue;
+            }
+            assert_eq!(at.rem_euclid(1.), 0.5, "{command}: {tag}");
+            let block = at.floor();
+            let reach = (center - range).floor()..=(center + range).floor();
+            assert!(reach.contains(&block), "{command}: {tag} at {at}");
+        }
+        let gaps = landings
+            .iter()
+            .map(|(_, [ox, _, oz])| (x - ox).hypot(z - oz))
+            .filter(|&gap| gap > 0.);
+        let gap = gaps.fold(f64::INFINITY, f64::min);
+        // Both ends of a gap were rounded to the middle of a block.
+        assert!(
+            clamped || gap > apart - 2f64.sqrt(),
+            "{command}: {tag} has {gap}"
+        );
+        nearest.push(gap);
+    }
+    // The distances are between the spots chosen, out past the edge.
+    if clamped {
+        return;
+    }
+    // The recording doesn't follow every entity of a crowd, nor what killed
+    // pigs drop, and groups can share a spot when there is no least distance.
+    let spots: std::collections::HashSet<_> = landings
+        .iter()
+        .map(|(_, at)| at.map(f64::to_bits))
+        .collect();
+    // Vanilla measures between the spots it chose, before they are rounded
+    // to a block, so both ends can be off by half a diagonal.
+    if spots.len() == *groups && !command.ends_with("@e") {
+        let mean = nearest.iter().sum::<f64>() / nearest.len() as f64;
+        let mean = if nearest.len() == 1 { 0. } else { mean };
+        let shown: f64 = distance.replace("Infinity", "inf").parse().unwrap();
+        assert!(
+            shown == mean || (shown - mean).abs() <= 2f64.sqrt(),
+            "{command}: {distance} apart, but landed {mean}"
+        );
+    }
+}
+
+fn replay(trace: &str) {
+    let mut rows = trace.lines().peekable();
+    let mut dir = Some(tempfile::tempdir().unwrap());
+    let mut now: Option<Replay> = None;
+    let mut world = None;
+    let mut label = "";
+    let mut landed: HashMap<String, [f64; 3]> = HashMap::new();
+    let mut compared = 0;
+    while let Some(row) = rows.next() {
+        let (kind, rest) = row.split_once('\t').unwrap();
+        if kind == "start" {
+            if let Some(last) = now.take() {
+                // The next server opens what this one saved, unless it is
+                // for another world.
+                last.game.shutdown();
+                dir = Some(last.dir);
+            }
+            if world.is_some() {
+                dir = Some(tempfile::tempdir().unwrap());
+            }
+            now = Some(Replay::open(dir.take().unwrap(), rest));
+            continue;
+        }
+        let replay = now.as_mut().expect("a server");
+        if rest.contains("the_end ") && !Dimension::End.is_available() {
+            while rows
+                .next_if(|row| {
+                    ["reply\t", "outcome\t", "at\t"]
+                        .iter()
+                        .any(|k| row.starts_with(k))
+                })
+                .is_some()
+            {}
+            continue;
+        }
+        match kind {
+            "world" => world = Some(rest),
+            "layout" => label = rest,
+            "join" => {
+                replay.join(rest);
+                replay.wait(0.5);
+            }
+            "leave" => {
+                replay.players.clear();
+                while let Some(player) = replay.game.players.first() {
+                    replay.game.leave(player.conn, None);
+                }
+            }
+            "wait" => replay.wait(rest.parse().unwrap()),
+            "do" => {
+                if rest.starts_with("summon ") {
+                    landed.clear();
+                }
+                replay.run(rest);
+                if rest.starts_with("tp ") {
+                    replay.arrive();
+                }
+            }
+            "test" => {
+                let (condition, expected) = rest.split_once('\t').unwrap();
+                assert_eq!(
+                    replay.test(condition),
+                    expected == "True",
+                    "{label} {condition}"
+                );
+                compared += 1;
+            }
+            "command" => {
+                let mut expected = Vec::new();
+                while let Some(reply) = rows.next_if(|row| row.starts_with("reply\t")) {
+                    expected.extend(component(&hex(reply.split('\t').nth(1).unwrap())));
+                }
+                let outcome = rows.next_if(|row| row.starts_with("outcome\t"));
+                let (mut replies, got) = match outcome {
+                    Some(_) => replay.value(rest),
+                    None => (replay.run(rest), Outcome::default()),
+                };
+                let mut wanted = Outcome::default();
+                if let Some(outcome) = outcome {
+                    wanted = outcome["outcome\t".len()..]
+                        .split('\t')
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                        .try_into()
+                        .unwrap();
+                }
+                // Glowberry's flat worlds only build villages, so it has
+                // nothing to find where vanilla has strongholds.
+                if world == Some("flat villages") && rest.ends_with("stronghold") {
+                    continue;
+                }
+                let shown = |replies: &[Tag]| -> Vec<_> { replies.iter().map(plain).collect() };
+                let context = format!(
+                    "{label} {rest}: {:?}, not {:?}",
+                    shown(&replies),
+                    shown(&expected)
+                );
+                assert_eq!(got, wanted, "{context}");
+                // These two share a hash bucket, where vanilla remembers which
+                // came first and a chunk doesn't.
+                let twins = ["[3, ~, 4]", "[4, ~, 3]"];
+                if label == "tie within a chunk"
+                    && [&replies, &expected].iter().all(|replies| {
+                        let reply = shown(replies).concat();
+                        twins.iter().any(|twin| reply.contains(twin))
+                    })
+                {
+                    continue;
+                }
+                if rest.contains(" run locate ") {
+                    // Vanilla gives up on a village by the last integer.
+                    if format!("{expected:?}").contains("command.failed") {
+                        continue;
+                    }
+                    let blocks = replies.first().cloned().as_mut().and_then(take_blocks_away);
+                    if blocks.is_some_and(|blocks| blocks > MEASURED) {
+                        for tag in replies.iter_mut().chain(&mut expected) {
+                            take_blocks_away(tag).expect(&context);
+                        }
+                    }
+                }
+                let distance = [&mut replies, &mut expected]
+                    .map(|tags| tags.iter_mut().find_map(take_distance));
+                assert_eq!(replies, expected, "{context}");
+                compared += 1;
+                let mut landings: [Landings; 2] = Default::default();
+                while let Some(at) = rows.next_if(|row| row.starts_with("at\t")) {
+                    let [_, name, tag, pos] = at.split('\t').collect::<Vec<_>>()[..] else {
+                        panic!("{at}");
+                    };
+                    let mut expected = position(pos);
+                    if tag.starts_with('@') {
+                        // Vanilla leaves a mob past the edge of the world.
+                        for n in [0, 2] {
+                            expected[n] = expected[n].clamp(0.5 - EDGE, EDGE - 0.5);
+                        }
+                    }
+                    let target = if tag == "Alice" { "@s" } else { tag };
+                    let got = position(&replay.field(&format!("entity {target}"), "Pos"));
+                    if name.starts_with("fresh ") || name.starts_with("gone ") {
+                        // Vanilla moves a body in its first second. Here it
+                        // stays from the start.
+                        let there = [5.5, -60., 5.5];
+                        assert_eq!(got, there, "{context}: {tag} moved");
+                        assert!(expected == there || name.starts_with("fresh "));
+                        continue;
+                    }
+                    let nether = rest.contains("the_nether");
+                    // A mob without AI falls here and has had a tick to.
+                    if !(-0.1..=0.).contains(&(got[1] - expected[1])) && !nether {
+                        panic!("{context}: {tag} landed at {got:?}, not {expected:?}");
+                    }
+                    if wanted[0] == "0"
+                        && let Some(before) = landed.get(tag)
+                    {
+                        assert_eq!(got, *before, "{context}: {tag} moved");
+                    }
+                    landed.insert(tag.to_owned(), got);
+                    landings[0].push((tag.to_owned(), got));
+                    landings[1].push((tag.to_owned(), expected));
+                }
+                if wanted[0] == "1" && !landings[0].is_empty() {
+                    for (landings, distance) in landings.iter().zip(&distance) {
+                        check_spread(rest, distance.as_ref().unwrap(), landings);
+                    }
+                    let [ours, theirs] = &landings;
+                    // Two spots past the edge can both end up in a corner.
+                    let edge = |at: &[f64; 3]| at.iter().any(|n| n.abs() >= EDGE - 1.);
+                    let apart = |landings: &Landings, a: usize, b: usize| {
+                        let [a, b] = [a, b].map(|n| landings[n].1);
+                        a != b || edge(&a)
+                    };
+                    let spaced = !rest.contains("spreadplayers 1020 1020 0 ");
+                    for a in 0..ours.len() {
+                        for b in 0..a {
+                            assert!(
+                                !spaced || apart(ours, a, b) == apart(theirs, a, b),
+                                "{context}: {} and {} are grouped differently",
+                                ours[a].0,
+                                ours[b].0
+                            );
+                        }
+                    }
+                }
+            }
+            "respawn" => {
+                let player = replay.players.iter().position(|(name, _)| name == rest);
+                let player = replay.game.locate(player.unwrap() as u64 + 1).unwrap();
+                replay.game.respawn(player);
+            }
+            "health" => {
+                let (name, expected) = rest.split_once('\t').unwrap();
+                let got = replay.field(&format!("entity {name}"), "Health");
+                assert_eq!(got, expected, "{label} {name}");
+            }
+            // What the client was told, for reading.
+            "seen" | "in" => {}
+            "files" => {
+                let last = now.take().unwrap();
+                last.game.shutdown();
+                let files: serde_json::Value = serde_json::from_str(rest).unwrap();
+                for (path, expected) in files.as_object().unwrap() {
+                    let saved = last.dir.path().join(path);
+                    let saved = glowberry_anvil::world_state::read_saved_data(&saved).unwrap();
+                    // Vanilla also writes a file for a dimension with none.
+                    let data = saved.map(|(data, _)| data).unwrap_or_default();
+                    let [ours, theirs] = [json(&Tag::compound(data)), expected["data"].clone()]
+                        .map(|data| {
+                            let tickets = data["tickets"].as_array().into_iter().flatten();
+                            let mut tickets: Vec<_> = tickets.map(|t| t.to_string()).collect();
+                            tickets.sort();
+                            tickets
+                        });
+                    assert_eq!(ours, theirs, "{path}");
+                    compared += 1;
+                }
+                dir = Some(last.dir);
+            }
+            _ => panic!("{row}"),
+        }
+    }
+    assert!(compared > 0, "nothing was recorded");
+}
+
+macro_rules! replays {
+    ($($name:ident $mode:literal,)*) => {$(
+        #[test]
+        fn $name() {
+            if let Some(trace) = trace($mode) {
+                replay(&trace);
+            }
+        }
+    )*};
+}
+
+replays! {
+    forced_chunks_match_vanilla "force",
+    points_of_interest_match_vanilla "poi",
+    plain_worlds_match_vanilla "worlds",
+    spread_surfaces_match_vanilla "surfaces",
+    spread_heights_match_vanilla "heights",
+    spread_spacing_matches_vanilla "spacing",
+    spread_teams_match_vanilla "teams",
+    spread_refusals_match_vanilla "refusals",
+    spread_edges_match_vanilla "edges",
+    spread_of_the_dead_matches_vanilla "dead",
+    far_places_match_vanilla "far",
+}
+
+/// `world::locate` checks the biomes, several at a time.
+#[test]
+fn structures_match_vanilla() {
+    let Some(trace) = trace("locate") else {
+        return;
+    };
+    let mut wanted = true;
+    let rows = trace.lines().filter(|row| {
+        if let Some(command) = row.strip_prefix("command\t") {
+            wanted = !command.contains(" run locate biome ");
+        }
+        wanted || row.starts_with("leave\t")
+    });
+    replay(&rows.collect::<Vec<_>>().join("\n"));
+}
+
+/// Compares the trees sent at each permission level for the commands
+/// `register` knows, and says how many it compared.
+pub(super) fn trees(
+    dir: &std::path::Path,
+    register: impl Fn(&str) -> Option<fn(&mut Dispatcher)>,
+) -> usize {
+    let trace = std::fs::read_to_string(dir.join("tree/vanilla.tsv")).unwrap();
+    let mut compared = 0;
+    for row in trace.lines().filter_map(|row| row.strip_prefix("tree\t")) {
+        let [level, name, expected] = row.split('\t').collect::<Vec<_>>()[..] else {
+            panic!("{row}");
+        };
+        let Some(register) = register(name) else {
+            continue;
+        };
+        let mut commands = Dispatcher::new();
+        register(&mut commands);
+        let Dispatcher { nodes } = &mut commands;
+        let mut roots = std::mem::take(&mut nodes[0].children);
+        roots.retain(|&id| matches!(&nodes[id].kind, NodeKind::Literal(own) if own == name));
+        nodes[0].children = roots;
+        let nodes = commands.visible_nodes(level.parse().unwrap());
+        let tree = encode(&DeclareCommands {
+            nodes: &nodes,
+            root: 0,
+        });
+        assert_eq!(tree[1..], hex(expected), "{name} at {level}");
+        compared += 1;
+    }
+    compared
+}
+
+#[test]
+fn trees_match_vanilla() {
+    let Some(dir) = std::env::var_os("GLOWBERRY_LOCATE_TRACE") else {
+        return;
+    };
+    let register = |name: &str| -> Option<fn(&mut Dispatcher)> {
+        Some(match name {
+            "forceload" => forceload::register,
+            "locate" => locate::register,
+            "spreadplayers" => spread::register,
+            _ => return None,
+        })
+    };
+    assert_eq!(trees(std::path::Path::new(&dir), register), 15);
+}
+
+#[test]
+fn completions_match_vanilla() {
+    if let Some(trace) = trace("complete") {
+        completions(&trace);
+    }
+}
+
+/// Compares what Alice is offered for every line a recording asked about.
+pub(super) fn completions(trace: &str) {
+    let mut replay = Replay::open(tempfile::tempdir().unwrap(), "minecraft:flat");
+    replay.join("Alice");
+    let uuid = replay.game.players[0].uuid;
+    let admin = &replay.game.shared.admin;
+    admin.write().unwrap().op(uuid, "Alice".into());
+    let lines = trace
+        .lines()
+        .filter_map(|row| row.strip_prefix("complete\t"));
+    for (n, line) in lines.enumerate() {
+        let (input, expected) = line.split_once('\t').unwrap();
+        let end = b"minecraft:the_end";
+        if !Dimension::End.is_available() && hex(expected).windows(end.len()).any(|w| w == end) {
+            continue;
+        }
+        while replay.players[0].1.try_recv().is_ok() {}
+        complete(&mut replay.game, 0, n as i32 + 1, &format!("/{input}"));
+        // The world's own templates come from the disk.
+        let mut wait = Wait::new("the suggestions");
+        while !replay.game.later.is_empty() {
+            wait.on_world(&replay.game.world);
+            replay.game.tick();
+        }
+        let packet = std::iter::from_fn(|| replay.players[0].1.try_recv().ok())
+            .find(|packet| Reader::new(packet).varint().unwrap() == id::COMMAND_SUGGESTIONS)
+            .unwrap();
+        let mut r = Reader::new(&packet);
+        r.varint().unwrap();
+        assert_eq!(r.bytes(r.remaining()).unwrap(), hex(expected), "{input:?}");
+    }
+}
+
+/// What `data get` shows, with nothing left of the order it came in. A stack
+/// that was summoned without a count has one.
+pub(super) fn shown(text: &str) -> Option<Tag> {
+    let mut tag = snbt::parse(&mut Cursor::new(text, 0)).ok()?;
+    count_stacks(&mut tag);
+    Some(tag)
+}
+
+fn count_stacks(tag: &mut Tag) {
+    let items = glowberry_data::StaticRegistry::get("minecraft:item").unwrap();
+    match tag {
+        Tag::Compound(fields) => {
+            let item = fields.str("id").is_some_and(|id| items.id_of(id).is_some());
+            if item && !fields.contains("count") && !fields.contains("base") {
+                fields.insert("count", 1);
+            }
+            let keys: Vec<_> = fields.iter().map(|(key, _)| key.to_owned()).collect();
+            for key in keys {
+                count_stacks(fields.get_mut(&key).unwrap());
+            }
+        }
+        Tag::List(list) => list.iter_mut().for_each(count_stacks),
+        _ => {}
+    }
+}
+
+/// Whether two values are the same, give or take a little.
+pub(super) fn alike(ours: &Tag, theirs: &Tag) -> bool {
+    match (ours, theirs) {
+        (Tag::Compound(ours), Tag::Compound(theirs)) => {
+            ours.len() == theirs.len()
+                && ours
+                    .iter()
+                    .all(|(key, tag)| theirs.get(key).is_some_and(|other| alike(tag, other)))
+        }
+        (Tag::List(ours), Tag::List(theirs)) => {
+            ours.len() == theirs.len() && ours.iter().zip(theirs.iter()).all(|(a, b)| alike(a, b))
+        }
+        _ => match (ours.as_double(), theirs.as_double()) {
+            (Some(a), Some(b)) => (a - b).abs() < 2e-3 || a == b,
+            _ => ours == theirs,
+        },
+    }
+}
+
+/// Whether a list of attributes says what vanilla's does about those that
+/// were changed. Vanilla also lists the ones something has only looked at.
+pub(super) fn changed_alike(ours: Option<&Tag>, theirs: Option<&Tag>) -> bool {
+    let entries = |list: Option<&Tag>| list.and_then(Tag::as_list).unwrap_or_default().to_vec();
+    let (ours, theirs) = (entries(ours), entries(theirs));
+    let named = |list: &[Tag], entry: &Tag| {
+        let id = entry.as_compound().and_then(|entry| entry.str("id"));
+        list.iter()
+            .find(|other| other.as_compound().and_then(|other| other.str("id")) == id)
+            .cloned()
+    };
+    ours.iter()
+        .all(|entry| named(&theirs, entry).is_some_and(|other| alike(entry, &other)))
+        && theirs.iter().all(|entry| {
+            let changed = entry.as_compound().is_some_and(|e| e.contains("modifiers"));
+            !changed || named(&ours, entry).is_some()
+        })
+}

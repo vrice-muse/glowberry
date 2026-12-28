@@ -18,7 +18,7 @@ Run both sides from the repository root with Java 25 and the server jar from
 work="$(mktemp -d /tmp/glowberry-redstone-probe.XXXXXX)"
 tools/redstone-probe/run.sh "$work"
 GLOWBERRY_REDSTONE_TRACE="$work/vanilla.txt" \
-  cargo test -p glowberry-server matches_vanilla_redstone_traces -- --nocapture
+  cargo test -p glowberry-server --lib matches_vanilla_redstone_traces -- --nocapture
 ```
 
 The Rust test builds the same circuits, takes the same actions and compares
@@ -26,6 +26,59 @@ every line. Set `GLOWBERRY_REDSTONE_LAYOUTS` to another layouts file, with a
 trace recorded from it, to run a few cases, and `GLOWBERRY_REDSTONE_ACTUAL` to a
 scratch file to keep Glowberry's trace for a diff. Keep traces and test worlds outside the
 repository.
+
+## Container comparators
+
+Run `tools/replays.sh record "$ref" redstone-containers` and
+`tools/replays.sh run "$ref" redstone-containers` outside the recording directory.
+A conductor or a sitting cat above either half of a chest makes it read zero.
+Glass, leaves, a slab and a standing cat leave the signal alone. Placing and
+removing stone leave the previous reading until a slot changes. The wire
+goes dark on tick 9 and lights on tick 17.
+
+The shelf plot puts comparators on all four sides of two shelves, one
+facing north and one facing west with stone between it and each comparator.
+Only the comparator behind each shelf switches on.
+
+## Sculk sensors
+
+The `sculk_` layouts use `emit x y z event` to send a registry event at
+the block centre. Use `step@0.9,0.5,0.5` for offsets from the lower corner.
+Add `:sneak` for a crouching source or `:affected` to
+include the block state at the source. The frequency plot sends each member
+of the vibration tag synthetically to both sensor types. Comparators drive a wire so the
+trace includes the frequency as well as the distance-dependent signal.
+The other plots cover a powered calibration input, wool, a carpet, competing
+events, cooldown, a wet sensor reached through amethyst, a chunk boundary
+and live clicks on a note block, lever and chest. Two furnaces ignite on
+the same tick as two sensors across a chunk border, in placement order.
+
+`walk x y z` puts a survival player on the floor or carpet at that cell.
+Each `stride` moves them a quarter block east. On stone, the seventh move
+makes a step on tick 13 and the sensor clicks on tick 15. Carpet suppresses
+the vibration. The replay compares the sensor trace and leaves out the
+footstep sounds. `interact_sculk_strip` checks a real axe stripping a log.
+
+The calibration plot reloads the block entity during travel. Run the full
+server restart separately in a fresh directory. The second visit checks
+that a closer step on the load tick leaves the saved flight intact, then
+sends a new vibration after cooldown.
+
+```sh
+work="$(mktemp -d)"
+layouts="$PWD/tools/redstone-probe/sculk-reload.txt"
+tools/redstone-probe/run.sh "$work" "$layouts"
+GLOWBERRY_REDSTONE_LAYOUTS="$layouts" GLOWBERRY_REDSTONE_TRACE="$work/vanilla.txt" \
+  cargo test -p glowberry-server --lib matches_vanilla_redstone_traces
+```
+
+Run `tools/azbot/run-e2e.sh sculk <server> <bot>` to walk past a sensor,
+watch its lamp, sneak back and blow a goat horn while crouching.
+The ignored `vibration_dispatch_benchmark` times step dispatch for 1,000 pigs
+in 108 chunks with no sensors, one distant sensor and 16 nearby sensors.
+
+Shriekers are recorded with the [wardens](../spawn-probe/README.md#wardens)
+they call.
 
 ## Block interactions
 
@@ -58,7 +111,7 @@ work="$(mktemp -d)"
 awk '/^case / {keep=$2 ~ /^interact_/} keep' tools/redstone-probe/layouts.txt > "$work/layouts.txt"
 tools/redstone-probe/run.sh "$work" "$work/layouts.txt"
 GLOWBERRY_REDSTONE_LAYOUTS="$work/layouts.txt" GLOWBERRY_REDSTONE_TRACE="$work/vanilla.txt" \
-  cargo test -p glowberry-server matches_vanilla_redstone_traces
+  cargo test -p glowberry-server --lib matches_vanilla_redstone_traces
 ```
 
 For the farm probe’s harvest distributions and dripleaf timings, keep the
@@ -90,7 +143,7 @@ work="$(mktemp -d)"
 awk '/^case / {keep=$2 ~ /^lectern_/} keep' tools/redstone-probe/layouts.txt > "$work/layouts.txt"
 tools/redstone-probe/run.sh "$work" "$work/layouts.txt"
 GLOWBERRY_REDSTONE_LAYOUTS="$work/layouts.txt" GLOWBERRY_REDSTONE_TRACE="$work/vanilla.txt" \
-  cargo test -p glowberry-server matches_vanilla_redstone_traces
+  cargo test -p glowberry-server --lib matches_vanilla_redstone_traces
 ```
 
 ## Moving pistons
@@ -144,7 +197,7 @@ work="$(mktemp -d)"
 awk '/^case / {keep=$2 ~ /^(shulker_|trapped_viewers|crafter_slots)/} keep' tools/redstone-probe/layouts.txt > "$work/layouts.txt"
 tools/redstone-probe/run.sh "$work" "$work/layouts.txt"
 GLOWBERRY_REDSTONE_LAYOUTS="$work/layouts.txt" GLOWBERRY_REDSTONE_TRACE="$work/vanilla.txt" \
-  cargo test -p glowberry-server matches_vanilla_redstone_traces
+  cargo test -p glowberry-server --lib matches_vanilla_redstone_traces
 ```
 
 ## Respawn anchors
@@ -158,7 +211,7 @@ work="$(mktemp -d)"
 awk '/^case / {keep = $2 == "anchor_charges"} keep' tools/redstone-probe/layouts.txt > "$work/anchor.txt"
 tools/redstone-probe/run.sh "$work" "$work/anchor.txt"
 GLOWBERRY_REDSTONE_LAYOUTS="$work/anchor.txt" GLOWBERRY_REDSTONE_TRACE="$work/vanilla.txt" \
-  cargo test -p glowberry-server matches_vanilla_redstone_traces
+  cargo test -p glowberry-server --lib matches_vanilla_redstone_traces
 ```
 
 ## Brewing stands
@@ -176,7 +229,7 @@ work="$(mktemp -d)"
 awk '/^case / { keep = $2 ~ /^brew_/ } keep' tools/redstone-probe/layouts.txt > "$work/layouts.txt"
 tools/redstone-probe/run.sh "$work" "$work/layouts.txt"
 GLOWBERRY_REDSTONE_LAYOUTS="$work/layouts.txt" GLOWBERRY_REDSTONE_TRACE="$work/vanilla.txt" \
-  cargo test -p glowberry-server matches_vanilla_redstone_traces
+  cargo test -p glowberry-server --lib matches_vanilla_redstone_traces
 ```
 
 ## Trace lines
@@ -257,7 +310,14 @@ work="$(mktemp -d)"
 awk '/^case / {keep = $2 ~ /^wind_/ || $2 == "thrown_dispensers" || $2 == "rocket_dispensers"} keep' tools/redstone-probe/layouts.txt > "$work/wind.txt"
 tools/redstone-probe/run.sh "$work" "$work/wind.txt"
 GLOWBERRY_REDSTONE_LAYOUTS="$work/wind.txt" GLOWBERRY_REDSTONE_TRACE="$work/vanilla.txt" \
-  cargo test -p glowberry-server matches_vanilla_redstone_traces
+  cargo test -p glowberry-server --lib matches_vanilla_redstone_traces
+```
+
+A breeze's charge has a larger burst. Make its layouts from the same circuits.
+
+```sh
+awk '/^case / {keep = $2 ~ /^wind_/} keep' tools/redstone-probe/layouts.txt |
+  sed 's/ wind_charge/ breeze_wind_charge/; s/^case wind_/case gust_/' > "$work/gust.txt"
 ```
 
 ## Honey
@@ -364,6 +424,8 @@ visible.
   facing a hive. `eject` faces droppers towards a sign and a bell.
 * `ammo`, `boats` and `eggs` check the entities after their first tick.
   Projectile spread and the animal's random voice variant can vary.
+* `brush` takes scutes off a grown armadillo, wears a brush out and finds
+  nobody and a baby.
 * `overrides` selects a named and an inline behaviour, drops a lava
   bucket from a dropper and launches a boat above water.
 
@@ -376,8 +438,8 @@ loot pickup flag. In `return` any of nine identical stacks can be chosen.
 The replay compares all nine remaining counts and the ejected bucket.
 
 Use `dispense-pending.txt` in place of `layouts.txt` for a vanilla-only
-record of armour stands, snow and iron golems, the Wither, brushing an
-armadillo and fitting a donkey chest. These need the corresponding mobs
+record of armour stands, snow and iron golems, the Wither and fitting a
+donkey chest. These need the corresponding mobs
 before the server can replay them.
 
 ## Shelves and jukeboxes
@@ -536,6 +598,81 @@ the first ticks of the boss in a fresh directory.
 
 ```sh
 export GLOWBERRY_REDSTONE_LAYOUTS="$PWD/tools/redstone-probe/wither.txt"
+tools/redstone-probe/run.sh "$ref" "$GLOWBERRY_REDSTONE_LAYOUTS"
+GLOWBERRY_REDSTONE_TRACE="$ref/vanilla.txt" cargo test -p glowberry-server --lib matches_vanilla_redstone_traces
+```
+
+## Command blocks
+
+`commands.txt` covers impulse, chain and repeating blocks and command carts:
+power that flickers, conditions, turning and looping chains, the sequence
+limit, comparators, the game rules, commands that change their own chain,
+`/setblock`, `/fill`, `/clone` and `/data`, reloads and activator rails.
+`run <command>` gives a console command whose `~` counts from the layout's
+corner and `rule <name> <value>` sets a game rule.
+
+The `command_` cases add these rows. The replay checks the first two in order
+with the block changes.
+
+| Row | What it holds |
+| --- | --- |
+| `run x y z command` | A block or cart giving its command, and from where |
+| `t pos block delay priority` | A scheduled tick being asked for |
+| `k pos auto powered conditionMet TrackOutput UpdateLastExecution SuccessCount age output` | What the block entity would save. `age` counts ticks since `LastExecution` |
+| `out pos signal` | What a comparator puts out |
+
+A TNT blast tears up random blocks, so that tick only compares the command
+blocks.
+
+```sh
+export GLOWBERRY_REDSTONE_LAYOUTS="$PWD/tools/redstone-probe/commands.txt"
+tools/redstone-probe/run.sh "$ref" "$GLOWBERRY_REDSTONE_LAYOUTS"
+GLOWBERRY_REDSTONE_TRACE="$ref/vanilla.txt" cargo test -p glowberry-server --lib matches_vanilla_redstone_traces
+```
+
+## Projectiles, bells and heads
+
+`switches.txt` shoots at things that react. Its rows are the usual ones, with
+`summon` for the shots.
+
+```sh
+export GLOWBERRY_REDSTONE_LAYOUTS="$PWD/tools/redstone-probe/switches.txt"
+tools/redstone-probe/run.sh "$ref" "$GLOWBERRY_REDSTONE_LAYOUTS"
+GLOWBERRY_REDSTONE_TRACE="$ref/vanilla.txt" cargo test -p glowberry-server --lib matches_vanilla_redstone_traces
+```
+
+What it showed:
+
+- Only arrows, spectral arrows and tridents press a wooden button, and only by
+  touching its outline as it stands. The button looks again every 30 ticks and
+  stays in while an arrow touches the pressed outline. Stone ones never notice.
+- Every projectile but llama spit presses plates and tripwires, on its own turn
+  after moving and before its hit. A rocket does so before its launch sound and
+  before it bursts, even when its fuse ends inside a tripwire. A shot a breeze
+  turns back presses what is under it first.
+- A rocket without stars doesn't burst on a target. It strikes it again on every
+  tick it pushes against it, so the target lights up again as soon as it goes
+  out.
+- A target changes state before the hit sound. Arrows and tridents hold it for
+  20 ticks, everything else for eight.
+- A bell takes the same sides from a projectile as from a hand. A wind charge
+  rings it twice, once for the hit and once for the burst.
+- A note block plays the head on top of it. A player head plays its
+  `note_block_sound`, or nothing without one. Heads on a wall don't count.
+- Every head and skull follows power, on the floor or on a wall.
+
+## World edits
+
+`edits.txt` runs `/setblock`, `/fill`, `/clone` and `/place` beside wire,
+lamps, observers and comparators: the order rows fill in, `strict`, `destroy`,
+clones that overlap, move or carry pending ticks, a feature and a template.
+The `command_shape_` cases put down one of nearly everything in the air, on
+stone, on sand and beside water. A block takes its shape from its neighbours
+and asks for the ticks that calls for, so a cactus on nothing breaks a tick
+later. Its rows are the command block ones above.
+
+```sh
+export GLOWBERRY_REDSTONE_LAYOUTS="$PWD/tools/redstone-probe/edits.txt"
 tools/redstone-probe/run.sh "$ref" "$GLOWBERRY_REDSTONE_LAYOUTS"
 GLOWBERRY_REDSTONE_TRACE="$ref/vanilla.txt" cargo test -p glowberry-server --lib matches_vanilla_redstone_traces
 ```

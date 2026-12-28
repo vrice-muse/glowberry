@@ -124,9 +124,11 @@ fn contact(game: &mut Game, f: &[&str], case: &str) {
     let mob = game.entities.mob_mut(slot);
     assert_eq!(f64::from(health - mob.health), number(4), "{case}");
     let first = mob.pos;
+    // Without AI it would stay where it is.
+    mob.no_ai = false;
     mob.vel = [0.2, 0.1, 0.2];
-    game.tick_entities();
-    let end = game.entities.mob(slot).pos;
+    mob.tick(&game.world, None, None, &mut game.rng);
+    let end = mob.pos;
     for axis in 0..3 {
         assert!(
             (end[axis] - first[axis] - number(5 + axis)).abs() < 1e-8,
@@ -170,6 +172,10 @@ fn landing(
                         on_ground: y == floor,
                     },
                 );
+                game.handle_packet(
+                    0,
+                    glowberry_protocol::packets::play::Serverbound::ClientTickEnd,
+                );
                 game.tick_player_use(0);
                 game.tick_player_contact(0);
                 if game.players[0].on_ground {
@@ -187,7 +193,7 @@ fn landing(
         }
         "pig" => {
             let slot = game
-                .summon("minecraft:pig", start, Compound::new().with("NoAI", true))
+                .summon("minecraft:pig", start, Compound::new())
                 .unwrap();
             let mob = game.entities.mob_mut(slot);
             game.players[0].tracking.insert(mob.id);
@@ -303,7 +309,7 @@ fn picking_glow_berries_removes_the_light_but_keeps_the_vine() {
         (&meal, UseResult::Consumed, 14),
         (&ItemStack::EMPTY, UseResult::DefaultAction, 0),
     ] {
-        let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+        let mut level = blocks!(game);
         assert_eq!(click(&mut level, P, held), result);
         let effects = level.effects;
         game.apply_effects(effects);

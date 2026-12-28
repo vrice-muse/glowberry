@@ -1,0 +1,424 @@
+//! Compare the packets from the cached visibility pass with a fresh scan of
+//! every directed pair. Only chunk delivery and player state are inputs.
+use super::*;
+use glowberry_data::packets::play::clientbound::{
+    ADD_ENTITY, ENTITY_POSITION_SYNC, MOVE_ENTITY_POS, REMOVE_ENTITIES,
+};
+use glowberry_protocol::Reader;
+
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    Move(i32, i32),
+    Deliver(usize),
+    Radius(i32),
+    Percentage(u16),
+    Idle,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    player: usize,
+    action: Action,
+    busy: Option<usize>,
+}
+
+fn draw(rng: &mut crate::rng::Rng) -> Vec<Step> {
+    // Bias towards chunk edges, the two-chunk radius and the 10% broadcast cap.
+    let axis = |rng: &mut crate::rng::Rng| {
+        let edge = [0, 16, 32, 51][rng.below(4) as usize];
+        let sign = if rng.below(4) == 0 { -1 } else { 1 };
+        sign * edge + rng.between(-1, 1) as i32
+    };
+    (0..64)
+        .map(|_| Step {
+            player: rng.below(3) as usize,
+            action: match rng.below(10) {
+                0..=3 => Action::Move(axis(rng), axis(rng)),
+                4 | 5 => Action::Deliver(rng.below(3) as usize),
+                6 => Action::Radius(rng.between(2, 4) as i32),
+                7 => Action::Percentage(if rng.below(2) == 0 { 10 } else { 100 }),
+                _ => Action::Idle,
+            },
+            busy: (rng.below(5) == 0).then(|| rng.below(3) as usize),
+        })
+        .collect()
+}
+
+fn visible(viewer: &Player, target: &Player, percentage: u16) -> bool {
+    let [x, _, z] = target.position;
+    let chunk = ChunkPos {
+        x: (x / 16.).floor() as i32,
+        z: (z / 16.).floor() as i32,
+    };
+    let radius = (16 * viewer.view.radius).min(512 * i32::from(percentage) / 100);
+    viewer.chunks.sent.contains(&chunk)
+        && (x - viewer.position[0]).hypot(z - viewer.position[2]) <= f64::from(radius)
+}
+
+impl Step {
+    fn apply(self, game: &mut Game) {
+        let Self { player, action, .. } = self;
+        match action {
+            Action::Move(x, z) => {
+                game.players[player].position = [f64::from(x), 64., f64::from(z)];
+                game.players[player].moved = true;
+                game.update_view_centre(player);
+            }
+            Action::Deliver(target) => {
+                let pos = game.players[target].view.center;
+                let chunks = &mut game.players[player].chunks;
+                if let Some(i) = chunks.pending.iter().position(|&p| p == pos) {
+                    chunks.sent_chunk(i);
+                }
+            }
+            Action::Radius(radius) => game.set_view(
+                player,
+                View {
+                    radius,
+                    ..game.players[player].view
+                },
+            ),
+            Action::Percentage(value) => game.shared.config.entity_broadcast_range.set(value),
+            Action::Idle => {}
+        }
+    }
+}
+
+fn packets(reader: &mut OutboundReceiver, players: &[Player]) -> Vec<(i32, i32)> {
+    let mut actual = Vec::new();
+    while let Ok(body) = reader.try_recv() {
+        let mut r = Reader::new(&body);
+        let kind = r.varint().unwrap();
+        match kind {
+            REMOVE_ENTITIES => assert_eq!(r.varint().unwrap(), 1),
+            ADD_ENTITY | ENTITY_POSITION_SYNC | MOVE_ENTITY_POS => {}
+            _ => continue,
+        }
+        let id = r.varint().unwrap();
+        if kind == ENTITY_POSITION_SYNC {
+            assert_eq!(r.varint().unwrap(), 1);
+            assert_eq!(r.varint().unwrap(), 1);
+            let position = std::array::from_fn(|_| r.f64().unwrap());
+            assert_eq!(
+                Some(position),
+                players
+                    .iter()
+                    .find(|p| p.entity_id == id)
+                    .map(|p| p.position)
+            );
+        }
+        actual.push((kind, id));
+    }
+
+    actual
+}
+
+#[test]
+fn peer_packets_match_a_full_visibility_scan() {
+    let (_dir, mut game, alice) = joined_game();
+    let mut readers = [
+        alice,
+        join_reader(&mut game, 2, "bob"),
+        join_reader(&mut game, 3, "carol"),
+    ];
+    // Reuse one buffer to put a viewer over the bulk threshold for one tick.
+    let backlog = Bytes::from(vec![0; 1024 * 1024]);
+    crate::checks::compare(
+        0..32,
+        draw,
+        |step| {
+            step.busy
+                .map(|_| Step {
+                    busy: None,
+                    ..*step
+                })
+                .into_iter()
+                .collect()
+        },
+        |steps| {
+            let mut known = [[false; 3]; 3];
+            game.shared.config.entity_broadcast_range.set(100);
+            for player in &mut game.players {
+                player.position = [0., 64., 0.];
+                player.view = View {
+                    center: ChunkPos { x: 0, z: 0 },
+                    radius: 2,
+                };
+                player.peers.clear();
+                player.chunks = ChunkSender::new(player.view);
+                let centre = player.chunks.pending.len() - 1;
+                player.chunks.sent_chunk(centre);
+                player.moved = false;
+                player.stream = None;
+                player.age = 0;
+            }
+            for (tick, &step) in steps.iter().enumerate() {
+                let before = known;
+                let from = game.players[step.player].position;
+                step.apply(&mut game);
+                let percentage = game.shared.config.entity_broadcast_range.get();
+                for reader in &mut readers {
+                    while reader.try_recv().is_ok() {}
+                }
+                if let Some(i) = step.busy {
+                    game.players[i].out.send(backlog.clone());
+                    assert!(!game.players[i].out.can_send_bulk());
+                }
+                game.sync_peers();
+                for (i, reader) in readers.iter_mut().enumerate() {
+                    let viewer = &game.players[i];
+                    let actual = packets(reader, &game.players);
+                    let mut expected = Vec::new();
+                    for (j, target) in game.players.iter().enumerate() {
+                        let was = known[i][j];
+                        let now = i != j
+                            && visible(viewer, target, percentage)
+                            && (was || step.busy != Some(i));
+                        known[i][j] = now;
+                        if now != was {
+                            expected.push((
+                                if now { ADD_ENTITY } else { REMOVE_ENTITIES },
+                                target.entity_id,
+                            ));
+                        }
+                        if now
+                            && j == step.player
+                            && from != target.position
+                            && before.iter().any(|row| row[j])
+                        {
+                            let fits = from
+                                .iter()
+                                .zip(target.position)
+                                .all(|(a, b)| (-8.0..8.0).contains(&(b - a)));
+                            expected.push((
+                                if fits {
+                                    MOVE_ENTITY_POS
+                                } else {
+                                    ENTITY_POSITION_SYNC
+                                },
+                                target.entity_id,
+                            ));
+                        }
+                    }
+                    if actual != expected {
+                        return Err(format!(
+                            "tick {tick}, viewer {i}: got {actual:?}, expected {expected:?}"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+    game.shutdown();
+}
+
+/// The client retains the precise coordinate on axes with a zero delta.
+fn follow(reader: &mut OutboundReceiver, actor: i32, position: &mut [f64; 3]) -> Vec<i32> {
+    let mut events = Vec::new();
+    while let Ok(body) = reader.try_recv() {
+        let mut r = Reader::new(&body);
+        let kind = r.varint().unwrap();
+        if !matches!(kind, ADD_ENTITY | MOVE_ENTITY_POS | ENTITY_POSITION_SYNC)
+            || r.varint().unwrap() != actor
+        {
+            continue;
+        }
+        events.push(kind);
+        match kind {
+            ADD_ENTITY => {
+                r.uuid().unwrap();
+                r.varint().unwrap();
+                *position = std::array::from_fn(|_| r.f64().unwrap());
+            }
+            ENTITY_POSITION_SYNC => {
+                assert_eq!(r.varint().unwrap(), 1);
+                assert_eq!(r.varint().unwrap(), 1);
+                *position = std::array::from_fn(|_| r.f64().unwrap());
+                assert_eq!(r.varint().unwrap(), 2);
+                assert!(!r.bool().unwrap());
+            }
+            MOVE_ENTITY_POS => {
+                assert_eq!(r.varint().unwrap(), 3);
+                assert!(!r.bool().unwrap());
+                assert_eq!(r.varint().unwrap(), 2);
+                for x in position.iter_mut() {
+                    let offset = r.u16().unwrap() as i16;
+                    if offset != 0 {
+                        *x = ((*x * 4096. + 0.5).floor() + f64::from(offset)) / 4096.;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    events
+}
+
+#[test]
+fn observers_reconstruct_a_random_walk_across_corrections() {
+    let (_dir, mut game, _alice) = joined_game();
+    let mut bob = join_reader(&mut game, 2, "bob");
+    let mut carol = join_reader(&mut game, 3, "carol");
+    let actor = game.players[0].entity_id;
+    let start = [-0.5 / 4096., 64., 0.12345];
+    crate::checks::compare(
+        0..8,
+        |rng| {
+            (0..1800)
+                .map(|_| [rng.between(-2000, 2000), rng.between(-2000, 2000)])
+                .collect()
+        },
+        |_| vec![],
+        |steps| {
+            for player in &mut game.players {
+                player.peers.clear();
+                player.stream = None;
+                player.position = start;
+                player.on_ground = true;
+                player.age = 0;
+                player.chunks.peer_view = None;
+                player.chunks.sent.clear();
+                for x in -2..=2 {
+                    for z in -2..=2 {
+                        player.chunks.sent.insert(ChunkPos { x, z });
+                    }
+                }
+            }
+            game.players[2].position[0] = 1000.;
+            game.sync_peers();
+            let mut first = [0.; 3];
+            let mut late = [0.; 3];
+            assert_eq!(follow(&mut bob, actor, &mut first), [ADD_ENTITY]);
+            assert_eq!(first, start);
+            assert!(follow(&mut carol, actor, &mut late).is_empty());
+            let mut base = start;
+            let mut expected = start;
+            let mut expected_late = start;
+            let mut samples = 0;
+            for (i, &[dx, dz]) in steps.iter().enumerate() {
+                let tick = i + 1;
+                // Join on a sample tick, so spawn and step share one queue.
+                if tick == 374 {
+                    game.players[2].position = start;
+                    expected_late = base;
+                }
+                let p = &mut game.players[0];
+                p.age = tick as u32;
+                p.position[0] += dx as f64 / 10000.;
+                p.position[2] += dz as f64 / 10000.;
+                p.moved = true;
+                let pos = p.position;
+                let mut updates = Vec::new();
+                if tick.is_multiple_of(2) {
+                    samples += 1;
+                    if samples > 400 {
+                        expected = pos;
+                        expected_late = pos;
+                        base = pos;
+                        samples = 0;
+                        updates.push(ENTITY_POSITION_SYNC);
+                    } else if tick.is_multiple_of(60)
+                        || (pos[0] - base[0]).hypot(pos[2] - base[2]) >= 7.629_394_5e-6_f64.sqrt()
+                    {
+                        for axis in [0, 2] {
+                            let units = |x: f64| (x * 4096. + 0.5).floor();
+                            if units(pos[axis]) != units(base[axis]) {
+                                expected[axis] = units(pos[axis]) / 4096.;
+                                expected_late[axis] = expected[axis];
+                            }
+                        }
+                        base = pos;
+                        updates.push(MOVE_ENTITY_POS);
+                    }
+                }
+                game.sync_peers();
+                assert_eq!(follow(&mut bob, actor, &mut first), updates);
+                assert_eq!(first, expected);
+                if tick == 374 {
+                    updates.insert(0, ADD_ENTITY);
+                }
+                let seen = follow(&mut carol, actor, &mut late);
+                if tick >= 374 {
+                    assert_eq!(seen, updates);
+                    assert_eq!(late, expected_late);
+                } else {
+                    assert!(seen.is_empty());
+                }
+            }
+            Ok(())
+        },
+    );
+    game.shutdown();
+}
+
+#[test]
+fn peer_steps_respect_precision_and_mount_boundaries() {
+    let (_dir, mut game, _alice) = joined_game();
+    let mut bob = join_reader(&mut game, 2, "bob");
+    let actor = game.players[0].entity_id;
+    let start = [0., 64., 0.];
+    for player in &mut game.players {
+        player.position = start;
+        player.on_ground = true;
+        player.chunks.sent.insert(ChunkPos { x: 0, z: 0 });
+    }
+    let mut seen = [0.; 3];
+    let mut step = |game: &mut Game, age, x, expected: &[i32]| {
+        let p = &mut game.players[0];
+        p.age = age;
+        p.position[0] = x;
+        p.moved = true;
+        game.sync_peers();
+        assert_eq!(follow(&mut bob, actor, &mut seen), expected);
+        seen[0]
+    };
+    step(&mut game, 0, 0., &[ADD_ENTITY]);
+    step(&mut game, 2, 0.00276, &[]);
+    assert_eq!(step(&mut game, 4, 0.00277, &[MOVE_ENTITY_POS]), 11. / 4096.);
+    step(&mut game, 58, 0.003, &[]);
+    assert_eq!(step(&mut game, 60, 0.003, &[MOVE_ENTITY_POS]), 12. / 4096.);
+    step(&mut game, 62, 0., &[MOVE_ENTITY_POS]);
+    step(&mut game, 64, 8., &[ENTITY_POSITION_SYNC]);
+    step(&mut game, 66, 0., &[MOVE_ENTITY_POS]);
+    game.players[0].controls.vehicle = 123;
+    step(&mut game, 68, 0.5, &[]);
+    game.players[0].controls.vehicle = 0;
+    assert_eq!(step(&mut game, 70, 0.75, &[ENTITY_POSITION_SYNC]), 0.75);
+    game.shutdown();
+}
+
+#[test]
+fn a_new_observer_never_sees_where_a_teleport_began() {
+    let (_dir, mut game, _alice) = joined_game();
+    let mut bob = join_reader(&mut game, 2, "bob");
+    let mut carol = join_reader(&mut game, 3, "carol");
+    let actor = game.players[0].entity_id;
+    let (start, end) = ([0., 64., 0.], [1000., 64., 0.]);
+    for (player, x) in game.players.iter_mut().zip([0., 0., 1000.]) {
+        player.position = [x, 64., 0.];
+        player.on_ground = true;
+        player.age = 0;
+        player.chunks.sent.clear();
+        player.chunks.sent.insert(ChunkPos::containing(x, 0.));
+    }
+    game.sync_peers();
+    let mut seen = [0.; 3];
+    assert_eq!(follow(&mut bob, actor, &mut seen), [ADD_ENTITY]);
+    assert_eq!(seen, start);
+
+    let alice = &mut game.players[0];
+    alice.age = 1;
+    alice.position = end;
+    alice.send_teleport(end, [0.; 2], 0);
+    game.sync_peers();
+    assert_eq!(follow(&mut carol, actor, &mut seen), [ADD_ENTITY]);
+    assert_eq!(seen, end);
+    // Mounting drops the correction that would have followed.
+    game.players[0].age = 2;
+    game.players[0].controls.vehicle = 123;
+    game.sync_peers();
+    assert!(follow(&mut carol, actor, &mut seen).is_empty());
+    game.players[0].controls.vehicle = 0;
+    game.shutdown();
+}

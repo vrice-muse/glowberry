@@ -25,7 +25,18 @@ fn name(entities: &Entities, slot: Slot) -> (&'static str, Name<'_>) {
     let (kind, custom) = entities.description(slot);
     let name = match custom {
         Some(tag) => Name::Custom(tag),
-        None if slot.is_mob() => Name::Translated(entities.mob(slot).ty.translation.into()),
+        None if slot.is_mob() => {
+            let mob = entities.mob(slot);
+            let key = mob.ty.translation;
+            Name::Translated(match mob.villager() {
+                // Villagers go by their trade.
+                Some(villager) => {
+                    let trade = villager.profession_name().trim_start_matches("minecraft:");
+                    format!("{key}.{trade}").into()
+                }
+                None => key.into(),
+            })
+        }
         None if slot.pool() == ITEMS => item_name(&entities.item(slot).stack),
         None if slot.pool() == FALLING_BLOCKS => {
             let block = entities.falling_block(slot).state.block();
@@ -64,6 +75,43 @@ fn item_name(stack: &ItemStack) -> Name<'_> {
     }
 }
 
+/// Vanilla's `[Item Name]`, which shows the item when pointed at.
+pub(crate) fn item_display_name(stack: &ItemStack) -> Text {
+    let renamed = ComponentType::from_name("minecraft:custom_name")
+        .and_then(|ty| stack.patch()?.get(ty)?)
+        .and_then(|name| match name {
+            Component::Text(name) => Some(
+                Text::default()
+                    .append(Text::from_nbt(name.clone()))
+                    .italic(),
+            ),
+            _ => None,
+        });
+    let name = renamed.unwrap_or_else(|| Text::default().append(shown(item_name(stack))));
+    let text = Text::translate("chat.square_brackets", [name.into()]);
+    match stack.public().to_nbt(|_| {}) {
+        Some(saved) => text.hover_item(saved),
+        None => text,
+    }
+}
+
+/// An item's name in English, for the messages that send it as such.
+pub(super) fn item_plain_name(stack: &ItemStack) -> Text {
+    Text::plain(plain(&shown(item_name(stack))))
+}
+
+fn shown(name: Name<'_>) -> Text {
+    let translated =
+        |key: String| Text::from_nbt(Tag::compound(Compound::new().with("translate", key)));
+    match name {
+        Name::Empty => Text::default(),
+        Name::Custom(tag) => Text::from_nbt(tag.clone()),
+        Name::Translated(Cow::Borrowed(key)) => Text::translate(key, []),
+        Name::Translated(Cow::Owned(key)) => translated(key),
+        Name::Falling(key) => Text::translate(FALLING, [translated(key).into()]),
+    }
+}
+
 fn potion_name(fields: &[V]) -> &str {
     let [V::Optional(potion), _, _, V::Optional(custom)] = fields else {
         return "empty";
@@ -97,16 +145,7 @@ pub(in crate::game) fn entity_display_name(
 
 pub(super) fn entity_name(entities: &Entities, slot: Slot) -> (&'static str, Text) {
     let (kind, name) = name(entities, slot);
-    let translated =
-        |key: String| Text::from_nbt(Tag::compound(Compound::new().with("translate", key)));
-    let text = match name {
-        Name::Empty => Text::default(),
-        Name::Custom(tag) => Text::from_nbt(tag.clone()),
-        Name::Translated(Cow::Borrowed(key)) => Text::translate(key, []),
-        Name::Translated(Cow::Owned(key)) => translated(key),
-        Name::Falling(key) => Text::translate(FALLING, [translated(key).into()]),
-    };
-    (kind, text)
+    (kind, shown(name))
 }
 
 pub(super) fn entity_name_matches(entities: &Entities, slot: Slot, filter: &str) -> bool {
@@ -137,6 +176,8 @@ pub(super) fn plain(message: &Text) -> String {
 fn append_text(tag: &Tag, text: &mut String) {
     match tag {
         Tag::Int(n) => text.push_str(&n.to_string()),
+        Tag::Long(n) => text.push_str(&n.to_string()),
+        Tag::Float(n) => text.push_str(&format!("{n:?}")),
         Tag::String(value) => text.push_str(value),
         Tag::List(parts) => {
             for part in parts {

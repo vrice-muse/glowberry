@@ -8,7 +8,7 @@ use glowberry_protocol::packets::{
 
 use super::{Arrival, COOLDOWN, SpawnTarget, Travel, load_exit};
 use crate::{
-    block::{BlockWorld, flags},
+    block::flags,
     game::{
         Game,
         respawn::{Search, respawn_at},
@@ -32,6 +32,7 @@ impl Game {
                 player.seen_credits = true;
                 player.credits_pending = true;
                 player.moved = false;
+                player.stream = None;
                 if let Some(data) = &mut player.data {
                     data.set_seen_credits();
                 }
@@ -39,12 +40,7 @@ impl Game {
                     kind: play::GameEventKind::WinGame,
                     param: 0.0,
                 });
-                let gone = glowberry_protocol::encode(&play::RemoveEntities(&[player.entity_id]));
-                for other in &self.players {
-                    if other.conn != self.players[index].conn {
-                        other.send_bytes(gone.clone());
-                    }
-                }
+                self.unpair_player(index);
             } else {
                 self.queue_respawn(index, false);
             }
@@ -180,17 +176,7 @@ impl Game {
         self.players[index].portal_cooldown = COOLDOWN;
         if self.dimension() == travel.to {
             self.players[index].credits_pending = false;
-            let player = &self.players[index];
-            let remove = glowberry_protocol::encode(&play::RemoveEntities(&[player.entity_id]));
-            for other in self
-                .players
-                .iter()
-                .filter(|other| other.conn != player.conn)
-            {
-                other.send_bytes(remove.clone());
-            }
             self.teleport_player(index, position, rotation, [false; 5]);
-            self.pair_with_others(&self.players[index]);
             return true;
         }
         let index = self.change_dimension(index, travel.to, position, rotation, to_platform);
@@ -205,51 +191,6 @@ impl Game {
         true
     }
 
-    /// The fountain belongs to the fight, outside biome decoration. Until
-    /// the dragon is implemented the first player gets the active exit.
-    pub(in crate::game) fn prepare_end_exit(&mut self) {
-        if !self.world.load_end_exit() {
-            return;
-        }
-        let active = self.world.has_end_exit() || self.build_end_exit();
-        self.world.finish_end_exit(active);
-        self.views_changed = true;
-    }
-
-    fn build_end_exit(&mut self) -> bool {
-        let origin = ChunkPos { x: 0, z: 0 };
-        // A torch above the ground does not raise the fountain.
-        let y = self.world.loaded(origin).unwrap().height(3, 0, 0) - 1;
-        // Preserve old void chunks, player builds and existing fountains,
-        // including inactive ones in imported worlds.
-        if y <= 0
-            || ![-1, 0].into_iter().all(|x| {
-                [-1, 0]
-                    .into_iter()
-                    .all(|z| self.world.block(BlockPos::new(x, y - 2, z)) == block::END_STONE)
-            })
-        {
-            return false;
-        }
-        let mut natural = true;
-        glowberry_features::end::podium([0, y, 0], true, |[x, y, z], _| {
-            let state = self.world.block(BlockPos::new(x, y, z));
-            natural &= state == block::END_STONE
-                || state.data().is_air()
-                || (x == 0 && z == 0 && state == block::TORCH);
-        });
-        if !natural {
-            return false;
-        }
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
-        glowberry_features::end::podium([0, y, 0], true, |[x, y, z], state| {
-            level.set_block(BlockPos::new(x, y, z), state, flags::DEFAULT);
-        });
-        let effects = level.effects;
-        self.apply_effects(effects);
-        true
-    }
-
     pub(super) fn build_end_platform(&mut self) {
         for z in -2..=2 {
             for x in -2..=2 {
@@ -260,17 +201,8 @@ impl Game {
                     if old == state {
                         continue;
                     }
-                    let container = self.world.remove_block_entity(at);
-                    let mut level =
-                        BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
-                    level.break_unsupported(at);
-                    let effects = level.effects;
-                    self.apply_effects(effects);
-                    if let Some(container) = container {
-                        self.drop_removed_block_entity(at, old, container);
-                    }
-                    let mut level =
-                        BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                    self.demolish(at);
+                    let mut level = blocks!(self);
                     level.set_block(at, state, flags::DEFAULT);
                     let effects = level.effects;
                     self.apply_effects(effects);
@@ -411,97 +343,24 @@ mod tests {
     }
 
     #[test]
-    fn first_visit_holds_the_exit_across_unloads_and_never_rebuilds_it() {
-        let (dir, mut game) = portal_game(true);
-        let player = bottom_centre(END_ARRIVAL);
-        let _packets = join_probe(&mut game, player);
-        game.change_dimension(0, Dimension::End, player, [0.0; 2], false);
-        game.players[0].view.radius = 3;
-        game.players[0].chunks.pending.clear();
+    fn credits_hide_the_player_until_return() {
+        let (_dir, mut game) = portal_game(true);
+        game.enter(Dimension::End);
         load(&mut game, ORIGIN);
-        game.prepare_end_exit();
-        game.ticks = 20;
-        game.finish_dimension_tick();
-        assert!(game.world.loaded(ORIGIN).is_some());
-        for pos in crate::world::EXIT_CHUNKS {
-            load(&mut game, pos);
+        let pos = [0.5, 64.4, 0.5];
+        let _a = join_probe(&mut game, pos);
+        game.change_dimension(0, Dimension::End, pos, [0.; 2], false);
+        let _b = join_probe(&mut game, pos);
+        game.change_dimension(0, Dimension::End, pos, [0.; 2], false);
+        for player in &mut game.players {
+            player.chunks.sent.insert(ORIGIN);
         }
-        let y = 61;
-        game.world
-            .set_block(BlockPos::new(0, y + 1, 0), block::TORCH);
-        game.prepare_end_exit();
-        for x in [-1, 1] {
-            for z in [-1, 1] {
-                let pos = BlockPos::new(x, y, z);
-                assert_eq!(game.world.block(pos), block::END_PORTAL);
-                assert!(game.world.block_entity(pos).is_some());
-            }
-            assert_eq!(
-                game.world.block(BlockPos::new(x, y + 2, 0)).block(),
-                block::WALL_TORCH.block()
-            );
-        }
-        // Restore a plausible island surface so that only the saved fight
-        // state can distinguish this from a fresh End after a restart.
-        glowberry_features::end::podium([0, y, 0], true, |[x, h, z], _| {
-            let state = if h <= y { block::END_STONE } else { block::AIR };
-            game.world.set_block(BlockPos::new(x, h, z), state);
-        });
-        game.save_and_flush();
-        let path = Dimension::End
-            .folder(&dir.0)
-            .join("data/minecraft/ender_dragon_fight.dat");
-        let (data, version) = glowberry_anvil::world_state::read_saved_data(&path)
-            .unwrap()
-            .unwrap();
-        assert_eq!(version, glowberry_data::WORLD_VERSION);
-        assert_eq!(data.bool("needs_state_scanning"), Some(false));
-        assert_eq!(data.bool("dragon_killed"), Some(true));
-        assert_eq!(data.bool("previously_killed"), Some(true));
-        assert_eq!(data.list("gateways").unwrap().len(), 20);
-        game.ticks = 40;
-        game.finish_dimension_tick();
-        assert!(game.world.loaded(ORIGIN).is_none());
-        game.shutdown();
-
-        let mut game = open_game(&dir.0);
-        game.enter(Dimension::End);
-        for pos in crate::world::EXIT_CHUNKS {
-            load(&mut game, pos);
-        }
-        game.prepare_end_exit();
-        assert_eq!(game.world.block(BlockPos::new(1, y, 0)), block::END_STONE);
-        game.shutdown();
-    }
-
-    #[test]
-    fn the_exit_does_not_rebuild_a_saved_void_chunk() {
-        let (dir, mut game) = portal_game(true);
-        game.enter(Dimension::End);
-        // A build in one of the old generator's void chunks, with no
-        // neighbours on disk. The other three will have natural terrain.
-        let corner = ChunkPos { x: -1, z: -1 };
-        let marker = BlockPos::new(-8, 40, -8);
-        let biome = glowberry_data::SyncedRegistry::get("minecraft:worldgen/biome")
-            .unwrap()
-            .id_of("minecraft:the_end")
-            .unwrap();
-        game.world.add_test_chunk(corner, biome as u16);
-        game.world.set_block(marker, block::GLASS);
-        game.save_and_flush();
-        game.shutdown();
-
-        let mut game = open_game(&dir.0);
-        game.enter(Dimension::End);
-        for x in -1..=0 {
-            for z in -1..=0 {
-                load(&mut game, ChunkPos { x, z });
-            }
-        }
-        game.prepare_end_exit();
-        assert_eq!(game.world.block(marker), block::GLASS);
-        assert_eq!(game.world.block(BlockPos::new(-1, 61, -1)), block::AIR);
-        assert_eq!(game.world.block(BlockPos::new(0, 61, 0)), block::END_STONE);
+        game.sync_peers();
+        assert!(game.players.iter().all(|p| p.peers.len() == 1));
+        game.enter_end_portal(0);
+        game.sync_peers();
+        assert!(game.players[0].credits_pending);
+        assert!(game.players.iter().all(|p| p.peers.is_empty()));
         game.shutdown();
     }
 
@@ -567,10 +426,17 @@ mod tests {
     #[test]
     fn arrival_rebuilds_the_platform_and_drops_replaced_blocks_and_contents() {
         let (dir, mut game) = portal_game(true);
+        crate::game::commands::console(&mut game, "gamerule spawn_mobs false");
         game.enter(Dimension::End);
         for z in [-1, 0] {
             load(&mut game, ChunkPos { x: 6, z });
         }
+        let packed = BlockPos::new(102, 49, 0);
+        let mut box_data = StorageBlockEntity::new(StorageKind::ShulkerBox);
+        box_data.items[2] = ItemStack::new(ItemId::from_name("minecraft:apple").unwrap(), 3, None);
+        game.world.set_block(packed, block::BLUE_SHULKER_BOX);
+        game.world
+            .set_block_entity(packed, BlockEntityData::Storage(box_data));
         let chest = BlockPos::new(101, 49, 0);
         let diamond = ItemId::from_name("minecraft:diamond").unwrap();
         let mut storage = StorageBlockEntity::new(StorageKind::Chest);
@@ -604,6 +470,23 @@ mod tests {
         }
         assert_eq!(game.world.block(outside), block::DIRT);
         assert!(game.world.block_entity(chest).is_none());
+        let packed = game
+            .entities
+            .all_slots()
+            .map(|slot| &game.entities.item(slot).stack)
+            .find(|stack| stack.item().name() == "minecraft:blue_shulker_box")
+            .unwrap();
+        let nbt = packed.to_nbt(|_| panic!()).unwrap();
+        let contents = nbt
+            .compound("components")
+            .unwrap()
+            .list("minecraft:container")
+            .unwrap();
+        let entry = contents[0].as_compound().unwrap();
+        assert_eq!(entry.int("slot"), Some(2));
+        let apples = entry.compound("item").unwrap();
+        assert_eq!(apples.str("id"), Some("minecraft:apple"));
+        assert_eq!(apples.int("count"), Some(3));
         let mut drops: Vec<_> = (0..game.entities.len())
             .map(|index| game.entities.at(index))
             .map(|slot| game.entities.item(slot))
@@ -613,6 +496,7 @@ mod tests {
         assert_eq!(
             drops,
             [
+                ("minecraft:blue_shulker_box", 1),
                 ("minecraft:chest", 1),
                 ("minecraft:diamond", 3),
                 ("minecraft:dirt", 1),

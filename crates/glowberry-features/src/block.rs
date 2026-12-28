@@ -4,6 +4,23 @@
 use glowberry_data::{Aabb, BlockId, BlockState, TagKey, property, tags::block as tags};
 use serde_json::Value;
 
+/// Generated blocks that request a gravity check on a shape update.
+pub fn falling(id: BlockId) -> bool {
+    use glowberry_data::block;
+    [
+        block::SAND,
+        block::RED_SAND,
+        block::GRAVEL,
+        block::SUSPICIOUS_SAND,
+        block::SUSPICIOUS_GRAVEL,
+        block::ANVIL,
+        block::CHIPPED_ANVIL,
+        block::DAMAGED_ANVIL,
+    ]
+    .iter()
+    .any(|state| state.block() == id)
+}
+
 /// A block state as the data writes one: a bare id, or an object with
 /// `id` (or `Name`) and `properties`.
 pub fn state(json: &Value) -> BlockState {
@@ -36,6 +53,19 @@ pub fn block(name: &str) -> BlockId {
 
 pub(crate) fn is_water(state: BlockState) -> bool {
     state.data().fluid.is_water()
+}
+
+/// A leaf already the right distance from a log via this neighbour
+/// needs no scheduled check when a feature or template touches it.
+pub fn supports_leaf_distance(neighbour: BlockState, distance: u8) -> bool {
+    if distance == 1 {
+        tags::LOGS.contains(neighbour.block().0)
+    } else {
+        neighbour.data().is_leaves()
+            && neighbour
+                .get(property::DISTANCE)
+                .is_some_and(|d| d + 1 == distance)
+    }
 }
 
 pub fn supports_seagrass(state: BlockState) -> bool {
@@ -261,6 +291,11 @@ pub fn supports_on(state: BlockState, direction: Direction) -> bool {
         return false;
     }
     covers_face(state.data().collision.boxes(), direction)
+}
+
+/// Vines and pale moss can also cling to leaves by their collision face.
+pub(crate) fn supports_climber(state: BlockState, face: Direction) -> bool {
+    supports_on(state, face) || covers_face(state.data().collision.boxes(), face)
 }
 
 /// Refreshes one side of a fence after a neighbouring block changes.

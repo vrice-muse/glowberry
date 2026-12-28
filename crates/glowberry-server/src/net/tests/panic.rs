@@ -23,6 +23,11 @@ impl Drop for ServerProcess {
 }
 
 #[test]
+fn stopped_io_stops_server() {
+    check_shutdown("test-io", "chunk IO thread stopped unexpectedly");
+}
+
+#[test]
 fn injected_panic_stops_server() {
     check_shutdown("test-panic", "injected game panic");
 }
@@ -86,7 +91,7 @@ fn check_shutdown(trigger: &str, cause: &str) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             };
             let mut client = Client {
-                conn: Conn::new(TcpStream::connect(address).await.unwrap()),
+                conn: Conn::new(TcpStream::connect(address).await.unwrap(), None),
             };
             client.begin(PROTOCOL_VERSION, 2, "alice").await;
             let threshold = client.compression_threshold().await;
@@ -129,7 +134,7 @@ fn check_shutdown(trigger: &str, cause: &str) {
             }
             positions
         };
-        tokio::time::timeout(Duration::from_secs(120), run)
+        tokio::time::timeout(HANG, run)
             .await
             .unwrap_or_else(|_| panic!("{}", fs::read_to_string(&log).unwrap()))
     });
@@ -143,16 +148,13 @@ fn check_shutdown(trigger: &str, cause: &str) {
         .unwrap_or_else(|| panic!("{output}"));
     let mut world = World::open(&Config {
         world: path,
+        inline_io: true,
         ..Config::default()
     })
     .unwrap();
-    let start = Instant::now();
     for pos in positions {
-        while world.chunk(ChunkPos::of_block(pos)).is_none() {
-            assert!(start.elapsed() < Duration::from_secs(10));
-            thread::sleep(Duration::from_millis(5));
-            world.tick();
-        }
+        world.chunk(ChunkPos::of_block(pos));
+        world.wait_for_chunks();
         assert_eq!(
             world.block(pos),
             glowberry_data::block::DIAMOND_BLOCK,

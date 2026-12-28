@@ -7,3 +7,274 @@ The bot uses loopback port 25659, overridable with `GLOWBERRY_TEST_PORT`. It rec
 Run `GLOWBERRY_ADMIN_PROBE="$ref" cargo test -p glowberry-server -- game::tests::admin expiring_ban dedicated_console` in the same time zone. Record and compare once with `TZ=Europe/London` for GMT and British Summer Time, then with `TZ=UTC` for UTC. The tests compare the three disguised chat packets byte for byte, the expiry text, the ordered English responses to [commands.txt](commands.txt) in `console.log` and all four JSON lists. They ignore creation times on new bans. Without a bot, run just the `dedicated_console` comparison.
 
 Vanilla asks Mojang for names even in offline mode and uses the premium UUID when available. Glowberry derives the offline login UUID locally. The transcript compares the unknown UUID reply separately because vanilla can log it after shutdown starts. Online tests use a loopback fixture.
+
+## Damaged lists
+
+Run `python3 tools/admin-probe/lists.py "$ref"` with a fresh absolute directory outside the checkout, then `GLOWBERRY_LIST_TRACE="$ref" cargo test -p glowberry-server --lib damaged_lists_match_vanilla`. The script writes `ops.json`, `whitelist.json`, `banned-players.json` and `banned-ips.json` with one damaged entry or a damaged document per case. The probe loads each with Mojang's list classes, records who is listed and any error in `vanilla.json`, adds one entry and leaves the saved file under `after/`. No server starts.
+
+Vanilla silently drops an entry with no name or a bad UUID. Any other bad entry stops the read there and loses the rest of the list. A stock server then refuses to start if it was reading a ban list, but carries on with what it has for the other two and writes over the file on the next change. If a file can't be opened, it starts with an empty list even for bans. Glowberry's own rules are in [Console and operators](../../docs/running.md#console-and-operators). It also takes a comma after the last entry.
+
+## Other players
+
+Run `tools/replays.sh record "$ref" peers` and `tools/replays.sh run "$ref" peers`.
+Alice sprints, takes damage and gains Speed while Bob watches. Carol joins partway
+through. The clients record health, speed modifiers, punches, equipment,
+head turns and entity events in order through two hand swaps, raising an
+offhand shield, healing and death.
+
+## Player movement
+
+Run `tools/replays.sh record "$ref" player-motion` and `tools/replays.sh run "$ref" player-motion`.
+Alice walks, turns, doubles back and jumps twice. The second launch has the same
+velocity as the first, so vanilla leaves its velocity packet out. Bob records the packet types and
+payloads in order each tick, excluding Alice's entity id. The grounded correction
+after teleport sets the sampling phase. The recording runs at five ticks per
+second to leave the clients time to send one position per tick.
+
+## Join announcements and difficulty
+
+Run `tools/replays.sh record "$ref" joins` and `tools/replays.sh run "$ref" joins`.
+Two clients compare the join announcement with position, tab list and spawn packets.
+The probe also compares repeated difficulty commands from a player and the console,
+public announcements and the absence of private or suppressed messages in the log.
+
+## Game modes
+
+Run `python3 tools/admin-probe/modes.py "$ref"` in the repository root with a fresh directory outside the checkout. This accepts the Minecraft EULA for two temporary offline servers on loopback. Set `GLOWBERRY_SERVER_JAR` to select another bundled jar. Replay both recordings with `GLOWBERRY_MODE_TRACE="$ref" python3 tools/admin-probe/modes.py target/debug/glowberry`.
+
+The client records the hardcore and death screen flags, current and previous modes on login and respawn, difficulty and lock updates, death and mode changes. It tries a difficulty change while locked, changes the default with and without forcing, then reconnects, and checks that `/difficulty` leaves `server.properties` unchanged. On the forced server it mines waxed signs and tries to place stone on them with empty hands, ordinary items and matching and mismatched block, tag, rotation and block entity tests. It also checks component filters on chests and signs, off-hand and main-hand stone placement on an unsneaked waxed sign, mining a sign with a stick and Haste 255 with no movement packets after teleporting onto the floor or into the air, sending status-only movement packets claiming the opposite ground state, sampling across small gaps above the floor (0.05 to 2.0 blocks), rejoining on the floor or in the air, and respawning, then tests frames, paintings, minecarts, spawn eggs and water buckets with missing, mismatched and matching permissions. It checks a lever on both sides of a mode change. The hardcore server records death, a respawn request and the next login.
+
+CI records both worlds and replays them against the integration test binary.
+
+## Spectators and held items
+
+Run `tools/replays.sh record "$ref" spectator held-items` in a fresh directory outside the checkout, then `tools/replays.sh run "$ref" spectator held-items`. Both use temporary offline servers on loopback. The clients acknowledge teleports and send the play packets directly.
+
+The spectator plot records menu access, camera switches between a pig and a player, death, sneaking, mode changes, a dimension change, logout and chunk generation with the rule off. An ordinary attack and the dedicated spectator action are separate packets. When the target crosses dimensions the observer arrives there on their own camera. The plot also checks marker refusal, picking a block, the crafting grid after a mode change and the refusal message on a cart with unopened loot.
+
+The held item plot checks knowledge books in both hands, debug stick selection and reverse cycling, horn listeners inside and at the range limit, spyglass use, configured spawn eggs and trial spawners. A survival book is spent even if a recipe is missing. No part of that list is granted. Standing players can open a chest and toggle a lever while holding a debug stick. Sneaking bypasses those actions. Only creative operators can edit the block. The egg plot checks whether the resulting pig has the supplied UUID and whether a chicken passenger appears.
+
+## Survival tools
+
+Run `tools/replays.sh record "$ref" survival-tools` in a fresh directory, then `tools/replays.sh run "$ref" survival-tools`. This accepts the EULA for a temporary offline server on loopback. Alice clicks with either hand while Bob watches. Each row in `tools.json` gives the tool, target, hand, other stack and sneak input, then both clients’ events, sounds and particles. The final flags check the block predicate, whether the original item remains, one use, one break and, for pumpkins, four dropped seeds. Wheat and carrots test whether the crop stayed at age zero because the growth amount varies.
+
+## Harvests, placement and shared inventories
+
+Use `tools/replays.sh record "$ref" harvest-drops placement-obstacles shared-chest using-items` with a fresh directory. Replace `record` with `run` to compare Glowberry. Each recording accepts the EULA for an offline server on loopback.
+
+* `harvest-drops` watches all four horizontal faces from near and far. Both players must see the same spawns and pickups. Random draws vary, so each trace checks the fixed coordinates, packed velocity bounds and immediate pickup of four seeds. Hives, vines and bushes use ordinary drops.
+* `placement-obstacles` checks the item count, sound and block updates when Bob stands in the way.
+* `shared-chest` measures the cursor and both views of the chest after creative middle drags. Bob then kills Alice with a named sword and both clients check the item tooltip.
+* `using-items` compares spyglass interruptions, throw sounds and cooldowns in packet order.
+
+## Menu clicks and distance
+
+Run `tools/replays.sh record "$ref" menu-routes` and `tools/replays.sh run "$ref" menu-routes`.
+A stale click requests all slots and the cursor after each shift click at an
+anvil, loom, stonecutter, cartography table, beacon, brewing stand and horse.
+The probe also checks when a chest, crafting table and furnace close as the
+player moves away, including changes to block interaction range.
+
+## Game rules
+
+Run `python3 tools/admin-probe/gamerules.py "$ref"` in the repository root with a fresh directory outside the checkout. This accepts the Minecraft EULA for two temporary offline servers on loopback: a stock world (58 active rules) and a world with `minecraft:minecart_improvements` enabled (all 59 rules). Set `GLOWBERRY_SERVER_JAR` to select another bundled jar. Replay both recordings with `GLOWBERRY_GAMERULE_TRACE="$ref" python3 tools/admin-probe/gamerules.py target/debug/glowberry`.
+
+The probe records defaults, bounds, permission checks across levels 0 to 4, `/gamerule` query and set feedback (bare and namespaced forms) and `execute store result` values, reactive client packets on rule changes, authorised and unauthorised `set_game_rule` client packets and persistence across a restart.
+
+CI records both worlds and replays them against the integration test binary.
+
+## Neutral anger
+
+Run `python3 tools/admin-probe/anger.py "$ref"` in the repository root with a fresh directory outside the checkout. This accepts the Minecraft EULA for a temporary offline server on loopback and writes `universal-anger.json` (the `universal_anger` and `forgive_dead_players` matrix) and `pack-alerts.json` (tick-stepped pack alert timing for wolves, zombified piglins and bees in both summon orders). Set `GLOWBERRY_SERVER_JAR` to select another bundled jar, or `MODE=matrix` / `MODE=pack` to record one file.
+
+Replay both recordings against Glowberry with `GLOWBERRY_ANGER_TRACE="$ref/universal-anger.json" GLOWBERRY_PACK_ALERT_TRACE="$ref/pack-alerts.json" cargo test -p glowberry-server --lib game::tests::gamerules::`. `GLOWBERRY_PACK_ALERT_TRACE` also accepts a colon-separated list of recordings.
+
+## Client tick end
+
+Run `python3 tools/admin-probe/tick_end.py "$ref"` in the repository root with a fresh directory outside the checkout. This accepts the Minecraft EULA for a temporary offline server on loopback and writes `tick_end.json`. Set `GLOWBERRY_SERVER_JAR` to select another bundled jar. Replay against Glowberry with `GLOWBERRY_TICK_END_TRACE="$ref" python3 tools/admin-probe/tick_end.py target/debug/glowberry`.
+
+The client checks position, position-and-rotation, rotation-only, status-only and vehicle movement packets, confirming that only `move_player_pos` and `move_player_pos_rot` count towards the one-per-client-tick limit, that only `client_tick_end` (and a new login) resets it rather than server ticks, teleport accepts, respawn or dimension changes, and that a second position packet disconnects with `multiplayer.disconnect.invalid_player_movement`.
+
+## Command blocks
+
+Run `python3 tools/admin-probe/command_blocks.py "$ref/<mode>" <mode>` in the repository root for each mode below, with a fresh `$ref` outside the checkout. This accepts the Minecraft EULA for temporary offline servers on loopback. Add a server binary after the mode to drive Glowberry, then run `python3 tools/admin-probe/command_blocks.py compare <vanilla.tsv> <glowberry.tsv>`.
+
+| Mode | What it records |
+| --- | --- |
+| `players` | Opening, editing, breaking and copying a block at each permission level and game mode |
+| `editor` | Every change of mode and flags on each kind of block, powered and not, and bad input |
+| `placing` | Items with and without block entity data, at each level |
+| `commands` | What a block may run, its name, its output and who hears of it |
+| `carts` | The cart editor, its metadata and items with entity data |
+| `restart` | A running chain and what is saved, before and after a restart |
+| `watch` | What other players are sent of an item with a command in it, whether a player or a mob holds it, it lies on the ground or a block shows it. Edits of blocks and carts from far away, and merges that only change the id or coordinates |
+
+Some steps race the server's ticks and can land one step later. Only creative operators get tag query replies in `players` and `carts`. Glowberry also differs on purpose where vanilla shows a command to players who can't edit it: pick block with data and a cart's metadata reach operators only, an item's entity data takes level 2, and `watch` finds no command in what other players are sent of an item.
+
+## Forced chunks, searches and spreads
+
+Run `python3 tools/admin-probe/locations.py "$ref/<mode>" <mode>` in the repository root for each mode below, with a fresh `$ref` outside the checkout. This accepts the Minecraft EULA for temporary offline servers on loopback. Modes can run side by side. `locate` tries every structure, biome and tag from seven places and takes most of an hour. The others take a few minutes each.
+
+| Mode | What it records |
+| --- | --- |
+| `force` | `/forceload` replies and results, what ticks in and around a forced chunk with a player online, with none and after a restart, and the saved file |
+| `locate` | Every structure, biome and tag in all three dimensions on seed 42 |
+| `worlds` | Searches in flat worlds and in one without structures |
+| `poi` | Range, ties between equal distances, claimed sites and saved chunks that aren't loaded |
+| `complete` | Tab completions for the three commands |
+| `surfaces`, `heights` | Which blocks `/spreadplayers` lands on, and how `under` picks a floor |
+| `spacing`, `teams`, `refusals` | Distances, team grouping, the world border, other dimensions and failures |
+| `edges` | Spreads at, across and far beyond the edge of the world |
+| `dead` | Spreads that name a player who has died, in their first second and after it |
+| `far` | Searches and forced chunks from beyond the edge of the world |
+
+Record the command trees with `tools/run-java.sh tools/scoreboard-probe/ScoreboardProbe.java "$ref/tree" locations`. Then replay the lot:
+
+```sh
+GLOWBERRY_LOCATE_TRACE="$ref" cargo test --release -p glowberry-server --lib -- commands::replay world::locate world::poi
+```
+
+`/spreadplayers` is random, so the replay compares its reply without the distance. It then checks both recordings for range, spacing, shared team spots, the height landed on and that the distance adds up. Give `pace`, `floating` or an autosave mode a server binary after its name to drive that instead of vanilla.
+
+Run `tools/azbot/run-e2e.sh locations <server> <bot>` as an operator in survival. The bot forces a chunk 4,000 blocks away and watches a hopper there before and after a restart, finds a village and a desert, and spreads itself near spawn.
+
+## Teleports
+
+Run `python3 tools/admin-probe/teleport.py "$ref/<mode>" <mode>` in the repository root for each mode below, with a fresh `$ref` outside the checkout. This accepts the Minecraft EULA for temporary offline servers on loopback. Modes can run side by side. The world is frozen, so each row shows what the command did before anything ticked. Two clients watch. Vanilla only shows a client the entities in chunks it has sent and waits for each batch to be acknowledged, so both answer every batch and the script starts once their chunks are in.
+
+| Mode | What it records |
+| --- | --- |
+| `forms` | Every form of `/teleport` and `/tp`, with replies, results and errors |
+| `mobs`, `flying`, `placed`, `others` | Every kind of entity moved near, far and to the Nether |
+| `riders`, `players`, `turns` | Mounts, riders and players on either, and how a turn carries over |
+| `leads`, `sleepers` | Leads pulled apart and a villager taken out of bed |
+| `crossings`, `views`, `far` | Other dimensions, what viewers are sent and chunks nobody has loaded |
+| `many` | Several targets at once, and functions that move a mob every tick |
+| `carts` | A command cart that moves or kills others, itself or everyone, with a fuse on each to count its turns |
+| `cart_trips` | What goes and comes back in one command, and carts that act on the other dimension |
+| `cart_riders`, `cart_seats` | A cart with riders, on a mount or with a player in it |
+| `cart_order` | Who comes after whom in the tick list afterwards |
+
+Then replay the lot:
+
+```sh
+GLOWBERRY_TELEPORT_TRACE="$ref" cargo test -p glowberry-server --lib teleport::recorded
+```
+
+The replay skips the kinds Glowberry can't summon or select yet. [recorded.rs](../../crates/glowberry-server/src/commands/teleport/recorded.rs) lists those and every other known difference with its reason. A villager summoned asleep into an occupied bed walks back asleep after a teleport. One that took a free bed gets up beside it instead.
+
+## World edits
+
+Run `python3 tools/admin-probe/world_edit.py "$ref/<mode>" <mode>` in the repository root for each mode below, with a fresh `$ref` outside the checkout. This accepts the Minecraft EULA for temporary offline servers on loopback. Modes can run side by side and take a few minutes at most. The world is frozen and two clients watch.
+
+| Mode | What it records |
+| --- | --- |
+| `setblock`, `fill`, `clone` | Every mode and filter with its reply, result, limits and refusals, and the blocks, block entities, events and drops each client was sent |
+| `dimensions` | Clones into and out of the Nether, open and closed |
+| `biomes` | `/fillbiome` with and without a filter, its limits and the packets |
+| `gaps` | Edits whose corners are loaded and whose middle isn't |
+| `wide` | A strict fill across 545 chunks. Vanilla changes all 8,705 blocks. Glowberry refuses before the first write because more than 512 chunks would have to stay loaded together. |
+| `overhangs` | Layouts with a tree or a portal that reaches past every piece's box into a chunk nobody loaded |
+| `template`, `jigsaw` | `/place template` under every turn, mirror, integrity and seed, and `/place jigsaw` at several depths |
+| `features-0`, `features-1` | `/place feature` for one of each kind, twice on the ground and once in the air |
+| `structures-0` to `structures-3` | `/place structure` for all of them |
+| `complete` | Tab completions |
+
+In 26.4, `structures-2` includes `place structure nether_fossil 24 -60 24`.
+Both attempts replace the grass at y = -61. The replay compares every bone
+block the client sees, including its axis.
+
+Record the command trees with `tools/run-java.sh tools/scoreboard-probe/ScoreboardProbe.java "$ref/tree" edits`. Then replay the lot:
+
+```sh
+GLOWBERRY_WORLD_EDIT_TRACE="$ref" cargo test --release -p glowberry-server --lib edit::recorded
+```
+
+[recorded.rs](../../crates/glowberry-server/src/commands/edit/recorded.rs) says which features and structures come from the level's own random. For most of those the replay only compares the reply and whether anything changed. A few can fail or change nothing on a second try at the same spot, so it only runs them. It skips what Glowberry refuses to place. Vanilla also sends clients one more ring of chunks than Glowberry, so blocks out there aren't compared. The [redstone probe](../redstone-probe/README.md#world-edits) checks the order of updates.
+
+## Structure and jigsaw blocks
+
+Run `python3 tools/admin-probe/structure_blocks.py "$ref/<mode>" <mode>` in the repository root for each mode below, with a fresh `$ref` outside the checkout. This accepts the Minecraft EULA for temporary offline servers on loopback. Modes can run side by side and take about a minute each. The editing player and a watcher record what they are sent.
+
+| Mode | What it records |
+| --- | --- |
+| `players-0` to `players-4` | Placing, editing, breaking and copying both blocks at each permission level and game mode |
+| `actions` | Every button in every mode, with the state, data and messages that follow |
+| `limits`, `loose` | Sizes, offsets, integrity and names past every limit, and data no editor would write |
+| `detect`, `detect-names` | Finding a size from corner blocks: how far, how many, which names and in which mode |
+| `power` | Redstone beside a block in each mode, and what it leaves in memory |
+| `saving`, `creatures` | The saved file: blocks, order, palette, block entities and entities, and entities coming back out, also from a structure without blocks |
+| `names`, `files` | Where a name puts its file, bad names, overwriting, missing and corrupt files, suggestions and names the jar has too |
+| `loading`, `odd-0`, `odd-1` | Every turn, mirror, integrity and flag, and damaged or strange files |
+| `jigsaws`, `generate-0` to `generate-2` | The jigsaw editor's fields, and generating with levels, joints and kept jigsaws |
+| `restart` | What a stop keeps |
+| `swaps`, `memory`, `kinds` | Only to read. The first two change files under a running server, which vanilla notices after a `/reload` and Glowberry once the structure has left its small cache. `kinds` saves one of every block |
+
+Replay the lot against a server binary, which takes a few minutes:
+
+```sh
+GLOWBERRY_STRUCTURE_BLOCK_TRACE="$ref" python3 tools/admin-probe/structure_blocks.py <server>
+```
+
+`tools/replays.sh run <folder> structure-blocks` does the same. Answers that wait for the disk can come a line later than vanilla's, so rows from the log are compared without their order. A kind of row the replay doesn't know is an error. Three things vanilla saves aren't kept: an empty entry for a lightning bolt, how a pig is being steered, and the yaw of an item frame turned on a floor or ceiling, which nobody can see.
+
+## Test blocks and tag queries
+
+Run `tools/replays.sh record "$ref" test-blocks` in the repository root with a fresh directory outside the checkout. This accepts the Minecraft EULA for a temporary offline server on loopback. Replay with `tools/replays.sh run "$ref" test-blocks`.
+
+Two clients record placing, editing, copying and breaking test blocks, the four modes, input changes, lamps, log messages and a restart. They query a command block, an empty chest, air, a command cart and a missing entity. Vanilla answers level 2 in survival too. The replay requires silence there because commands can be inside items and passengers.
+
+## Test instance blocks
+
+Record with `tools/replays.sh record "$ref" test-instances` and replay with `tools/replays.sh run "$ref" test-instances`. This accepts the Minecraft EULA for temporary offline servers on loopback.
+
+Two clients check permission levels 1 and 2 in creative and level 2 in survival. The replay compares block changes, saved data, copied items, screen descriptions, template sizes, files and replies. It includes packets aimed at air and an unloaded chunk, an unknown test, saving without air, a rotated reset, export and a restart. The comparison treats a line break in a text component list the same whether NBT wraps it in a compound or leaves it as a string.
+
+## Game tests
+
+Record with `tools/replays.sh record "$ref" game-tests` and compare with `tools/replays.sh run "$ref" game-tests`. This accepts the Minecraft EULA for a temporary offline server on loopback.
+
+Two clients check the dedicated command tree through all 17 subcommands, completions, permission errors, stored successes and results, selection, the bytes of position highlights, the editor and a frozen run stepped one tick at a time. The comparison ignores elapsed milliseconds. For an indefinite repeat it checks that the test ran, since the stop can arrive a tick earlier or later. Verification runs 100 copies in each of four rotations.
+
+For tests that need a pack, `python3 tools/admin-probe/test_instances.py "$ref/runs" runs` records vanilla only. It saves the generated command tree and checks the branches visible through `/help test`. A temporary pack supplies block tests for missing and oversized structures, success, failure, logging and timeout. The clients record the replies and the console reads the stored success and result. Two requests while frozen, a stop, and a save and restart with a running test show what survives. On 26.4 the status still says `running` after the restart. These cases are separate from the editor replay.
+
+## Tick control, stopwatches and random numbers
+
+Run `python3 tools/admin-probe/tick.py "$ref/<mode>" <mode>` in the repository root for each mode below, with a fresh `$ref` outside the checkout. This accepts the Minecraft EULA for temporary offline servers on loopback. Most modes take a few minutes.
+
+| Mode | What it records |
+| --- | --- |
+| `replies` | Every form of `/tick`, its results, the packets two players get and what a restart keeps |
+| `frozen` | Entities, mounts, blocks, clocks, borders, functions, deaths and portals in a frozen world, then one step, four more and forty |
+| `living` | Sleeping, throwing pearls, eating, loading chunks and spawning while frozen |
+| `more`, `edges` | Who hears each command, how steps count down, how rates round, freezing around a sprint and 5,000 stopwatches and sequences |
+| `travel` | Where the two tick packets go on a change of dimension |
+| `floating` | How long a survival player can hover at each rate, frozen and in a sprint |
+| `stopwatch` | `/stopwatch` replies, `execute if stopwatch`, freezes, rates and the saved file |
+| `random` | `/random` ranges, sequences, seeds and flags, who sees them and the saved file |
+| `diagnostics` | `/debug`, `/perf`, `/jfr`, `/version` and the debug subscriptions before and after losing operator status |
+| `diagnostic_limits` | Missing macro arguments, recursive and delayed function traces, two stops in one tick and the report after losing operator status |
+| `pace` | Ticks, time packets and keep-alives at different rates and in a sprint. Run it alone |
+| `autosave_<rate>`, `autosave_sprint`, `autosave_frozen` | When the world saves itself. These take ten minutes |
+
+Record the command trees with `tools/run-java.sh tools/scoreboard-probe/ScoreboardProbe.java "$ref/trees" ticks`. Run `python3 tools/admin-probe/diagnostics.py "$ref/perms"` to check the commands on a dedicated server with five clients, one per permission level. Level 3 gets `/debug` and level 4 gets `/perf`. The diagnostics replay checks feedback and stored results, allowing for elapsed times and generated filenames.
+
+```sh
+GLOWBERRY_TICK_TRACE="$ref" cargo test -p glowberry-server --lib -- commands::tick commands::diagnostics
+```
+
+Subscription 0 sends a `debug_sample` each tick at operator levels 1 to 4. The list replaces the previous one. One last packet can arrive after unsubscribing. The replay checks the shape of the four nanosecond counters and the sample type. World overlays use separate block, chunk, entity and event packets.
+
+Vanilla reports a missing macro argument and a trace of zero commands in zero functions, leaving an empty file. Hitting the command limit leaves a partial trace with no completion message. Both stops in one tick succeed and only one report arrives. The starter still receives the timing and report filename after losing operator status.
+
+Every sample in `frozen` and `living` says how many ticks the player has had since the scene began, so the replay asks at the same moment without a clock. Measured times are left out of the comparison. Give `pace`, `floating` or an autosave mode a server binary after its name to drive that instead of vanilla.
+
+Run `tools/azbot/run-e2e.sh tick <server> <bot>` as an operator in survival. The bot hangs a diamond in a frozen world, steps until it lands, sprints through ten minutes and draws twice from the same seed.
+
+## Input order
+
+Run `tools/replays.sh record "$ref" input-order` and `tools/replays.sh run "$ref" input-order`. The offline operator sends an action and a state query in one write, then repeats the query after a console barrier. A slower tick gives the batch room to arrive together. Each pair in `order.json` records which queries saw the condition. The snowball and cow start with the condition true. The other actions make it true.
+
+Both command packets see the state before movement, a held slot change, a container swap, digging, emptying a composter, throwing a snowball and hitting a cow. Neither a client tick boundary nor a separate write after a list reply makes the server apply the slot change early. Between two messages the unsigned command answers first. The signed command answers between the messages once chat is active. A cold first chat can arrive after either command. The signed command packet carries no argument signatures on this offline server. The chat probe covers signed arguments.
+
+The completion case sends a tab request immediately before a list command. Stock replies with suggestions before the list reply.

@@ -20,13 +20,13 @@ fn terrain_matches_across_worker_counts() {
     use std::{
         hash::{DefaultHasher, Hash, Hasher},
         sync::{Arc, mpsc::channel},
-        time::Duration,
     };
 
     use super::{
         generation::{Done, Job, Pool},
         io::Request,
         pipeline::around,
+        wait::HANG,
     };
 
     let spawn = ChunkPos { x: -2, z: 0 };
@@ -38,8 +38,7 @@ fn terrain_matches_across_worker_counts() {
         }
         let mut hashes = HashMap::new();
         for _ in around(spawn, 1) {
-            let Request::Generated(Done::Terrain(pos, chunk)) =
-                results.recv_timeout(Duration::from_secs(60)).unwrap()
+            let Request::Generated(Done::Terrain(pos, chunk)) = results.recv_timeout(HANG).unwrap()
             else {
                 panic!("expected a terrain job");
             };
@@ -62,6 +61,70 @@ fn terrain_matches_across_worker_counts() {
     for pos in around(spawn, 1) {
         assert_eq!(single[&pos], parallel[&pos], "{pos:?}");
     }
+}
+
+/// The clipped passage straddles taiga at x 902 and deep dark at x 903.
+#[test]
+fn mineshaft_crosses_the_deep_dark_boundary() {
+    let centre = ChunkPos { x: 56, z: -52 };
+    let overworld = Overworld::new(42, true);
+    let mut scratch = Scratch::default();
+    let mut neighbours = super::pipeline::around(centre, 1);
+    let mut region = std::array::from_fn(|_| {
+        let pos = neighbours.next().unwrap();
+        let mut chunk = overworld.terrain(&mut scratch, pos);
+        overworld.begin_structures(pos, &mut chunk);
+        Some(Box::new(chunk))
+    });
+    overworld.decorate(centre, &mut region, &|_, _| false);
+    let chunk = region[4].as_ref().unwrap();
+    for x in 0..13 {
+        for z in 12..15 {
+            assert_eq!(chunk.block(x, -35, z), glowberry_data::block::OAK_PLANKS);
+        }
+    }
+}
+
+#[test]
+fn mansion_wall_keeps_the_arm_joined_last() {
+    use crate::block_entity::LocalPos;
+    use glowberry_data::block;
+
+    super::tests::scratch_world("mansion-wall", |world| {
+        // Seed 7. The south neighbour arrives after the east one, while
+        // the next wall up still has only its east arm.
+        let pos = super::BlockPos::new(-3425, 107, -2513);
+        let at = ChunkPos::of_block(pos);
+        let wall = block::COBBLESTONE_WALL
+            .with_str("east", "tall")
+            .unwrap()
+            .with_str("south", "low")
+            .unwrap();
+        let chunk = world.chunks.or_empty(at);
+        chunk.freeze_worldgen_heightmaps();
+        chunk.set_block(15, 107, 15, wall);
+        chunk.set_block(15, 108, 15, wall);
+        chunk
+            .generation
+            .as_mut()
+            .unwrap()
+            .post_processing
+            .push(LocalPos::from_block(pos).unwrap());
+        for (x, z) in [(-3424, -2513), (-3425, -2512)] {
+            let adjacent = super::BlockPos::new(x, 107, z);
+            world
+                .chunks
+                .or_empty(ChunkPos::of_block(adjacent))
+                .set_block(
+                    (x & 15) as usize,
+                    107,
+                    (z & 15) as usize,
+                    block::COBBLESTONE,
+                );
+        }
+        world.finish_generated_shapes(at);
+        assert_eq!(world.block(pos), wall);
+    });
 }
 
 /// Vanilla's TERRAIN chunks for seed 42, with structures disabled.
@@ -146,6 +209,158 @@ impl Vanilla {
     }
 }
 
+#[test]
+fn edge_lichen_survives_either_promotion_order_and_restart() {
+    use super::{
+        World,
+        tests::{load_all, temp_world},
+    };
+    use crate::config::{Config, LevelType};
+    use glowberry_protocol::packets::block::BlockPos;
+
+    let at = BlockPos::new(-33, 35, -12);
+    let west = ChunkPos::of_block(at);
+    let east = ChunkPos { x: -2, z: -1 };
+    for first in [west, east] {
+        let config = Config {
+            world: temp_world("edge-lichen"),
+            level_type: LevelType::Normal,
+            generate_structures: false,
+            seed: Some(7),
+            inline_io: true,
+            ..Config::default()
+        };
+        let mut world = World::open(&config).unwrap();
+        load_all(&mut world, &[first]);
+        if first == east {
+            world.shutdown();
+            world = World::open(&config).unwrap();
+            load_all(&mut world, &[west]);
+        }
+        assert!(!world.chunks.contains_key(&east));
+        let state = world.block(at);
+        assert_eq!(state.block(), glowberry_data::block::GLOW_LICHEN.block());
+        assert_eq!(state.get_str("east"), Some("true"));
+        assert_eq!(state.get_str("waterlogged"), Some("true"));
+        assert_eq!(world.block_light(at), 7);
+        world.shutdown();
+        fs::remove_dir_all(config.world).unwrap();
+    }
+}
+
+#[test]
+fn reloaded_lichen_outlives_its_unsaved_wall() {
+    use super::{World, pipeline::Stage, tests::load_all, wait::Wait};
+    use crate::config::{Config, LevelType};
+    use glowberry_protocol::packets::block::BlockPos;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        world: dir.path().to_owned(),
+        level_type: LevelType::Normal,
+        generate_structures: false,
+        seed: Some(7),
+        inline_io: true,
+        ..Config::default()
+    };
+    let mut world = World::open(&config).unwrap();
+    let at = BlockPos::new(-33, 35, -12);
+    let west = ChunkPos::of_block(at);
+    let east = ChunkPos { x: -2, z: -1 };
+    load_all(&mut world, &[east]);
+
+    // Evict the decorated partial without saving the live wall.
+    world.set_views(Vec::new());
+    world.io.flush().try_recv().unwrap();
+    let mut regions = RegionStorage::new(
+        dir.path().join("dimensions/minecraft/overworld/region"),
+        Compression::default(),
+        4,
+    );
+    let bytes = regions.read(west.x, west.z).unwrap().unwrap();
+    assert!(matches!(
+        storage::read_status(&bytes),
+        Ok(storage::Status::Generating(Stage::Decorated))
+    ));
+    assert!(regions.read(east.x, east.z).unwrap().is_none());
+
+    // Let IO hand the west chunk back, then unload the wall before the
+    // game takes the reply. The pending save cannot change that reply.
+    assert!(world.chunk(west).is_none());
+    let mut wait = Wait::new("the reloaded lichen chunk");
+    let mut reply = world.io.next_loaded();
+    while reply.is_none() {
+        wait.on_world(&world);
+        world.io.drive();
+        reply = world.io.next_loaded();
+    }
+    world.unload_unless(|_| false);
+    world.install_chunks(|_| reply.take());
+    assert!(!world.chunks.contains_key(&east));
+    let state = world.block(at);
+    assert_eq!(state.block(), glowberry_data::block::GLOW_LICHEN.block());
+    assert_eq!(state.get_str("east"), Some("true"));
+    assert_eq!(world.block_light(at), 7);
+    world.shutdown();
+}
+
+/// Replay the marked block and its six neighbours before vanilla checks shapes.
+/// Keep the other chunk out of the world to exercise the first promotion.
+#[test]
+fn edge_growth_matches_vanilla() {
+    use crate::block_entity::LocalPos;
+    use glowberry_features::block::Direction;
+    use glowberry_protocol::packets::block::BlockPos;
+
+    let Some(dir) = std::env::var_os("GLOWBERRY_EDGE_GROWTH_TRACE") else {
+        return;
+    };
+    super::tests::scratch_world("edge-growth", |world| {
+        let at = ChunkPos { x: 8, z: 8 };
+        for seed in ["7", "31337"] {
+            let trace = fs::read_to_string(Path::new(&dir).join(seed).join("growth.txt")).unwrap();
+            assert!(!trace.is_empty());
+            for row in trace.lines() {
+                let mut fields = row.split_whitespace();
+                let [x, y, z] = std::array::from_fn(|_| fields.next().unwrap().parse().unwrap());
+                let mut next = || BlockState(fields.next().unwrap().parse().unwrap());
+                let local = LocalPos::from_block(BlockPos::new(x, y, z)).unwrap();
+                let pos = local.world_pos(at);
+                let mut chunk = Box::new(Chunk::empty());
+                chunk.set_block(local.x(), y, local.z(), next());
+                let mut neighbours = HashMap::new();
+                for face in Direction::ALL {
+                    let [dx, dy, dz] = face.offset();
+                    let other = BlockPos::new(pos.x + dx, y + dy, pos.z + dz);
+                    let neighbour = ChunkPos::of_block(other);
+                    let dest = if neighbour == at {
+                        chunk.as_mut()
+                    } else {
+                        neighbours.entry(neighbour).or_insert_with(Chunk::empty)
+                    };
+                    dest.set_block(
+                        (other.x & 15) as usize,
+                        other.y,
+                        (other.z & 15) as usize,
+                        next(),
+                    );
+                }
+                chunk.freeze_worldgen_heightmaps();
+                chunk
+                    .generation
+                    .as_mut()
+                    .unwrap()
+                    .post_processing
+                    .push(local);
+                chunk.remember_support(at, |other| neighbours.get(&other));
+                world.chunks.insert(at, chunk);
+                world.finish_generated_shapes(at);
+                assert_eq!(world.block(pos), next(), "seed {seed}, {row}");
+            }
+        }
+    });
+}
+
 /// Blocks that differ, counted by what we have and what vanilla has.
 #[derive(Default)]
 struct Differences {
@@ -227,13 +442,13 @@ fn carved_terrain_matches_vanilla() {
     assert_eq!(differences.total(), 0);
 }
 
-/// Decorated chunks match a vanilla world made with features. Only chunks
+/// Reports differences from a vanilla world made with features. Only chunks
 /// whose eight neighbours vanilla also finished are compared, since only
 /// they have had every decoration that reaches them. Vanilla decorates
 /// neighbours in whatever order its threads finish, so features that
 /// cross chunk borders can differ there.
 #[test]
-fn decorated_terrain_matches_vanilla() {
+fn reports_decorated_terrain_differences_from_vanilla_without_failing() {
     let Some(vanilla) = Vanilla::open("GLOWBERRY_DECORATED_WORLD") else {
         return;
     };

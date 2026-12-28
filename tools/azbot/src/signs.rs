@@ -137,7 +137,7 @@ async fn check(bot: &Client, wire: &Wire) -> Result<()> {
     wait_for(bot, "sign was not waxed", || Ok(seen().waxed)).await?;
     click(SIGN, 4);
     write(false, "Changed");
-    bot.wait_ticks(6).await;
+    super::input_barrier(bot).await?;
     {
         let sign = seen();
         ensure!(
@@ -174,11 +174,11 @@ async fn check(bot: &Client, wire: &Wire) -> Result<()> {
         let nbt = &seen().nbt;
         for key in [
             "Journal",
-            "author:\"alice\"",
+            "author: \"alice\"",
             "One",
             "Two",
             "Three",
-            "resolved:1b",
+            "resolved: 1b",
         ] {
             ensure!(nbt.contains(key), "missing {key} in {nbt}");
         }

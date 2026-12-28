@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     config::{Config, LevelType},
-    world::{Dimension, chunk::LIGHT_HEIGHT},
+    world::{Dimension, chunk::LIGHT_HEIGHT, wait::Wait},
 };
 use glowberry_anvil::{ChunkData, Compression, RegionStorage};
 use glowberry_protocol::{Clientbound, item::ItemStack};
@@ -170,6 +170,7 @@ fn copies_share_pixels_but_each_viewer_gets_their_own_first_patch() {
         world: scratch.path().to_owned(),
         level_type: LevelType::Flat,
         generate_structures: false,
+        inline_io: true,
         ..Config::default()
     })
     .unwrap();
@@ -263,6 +264,7 @@ fn shipwreck_map_search_and_missing_destination() {
                 LevelType::Flat
             },
             generate_structures: enabled,
+            inline_io: true,
             ..Config::default()
         })
         .unwrap();
@@ -276,14 +278,13 @@ fn shipwreck_map_search_and_missing_destination() {
                 .with("LootTableSeed", 42_i64),
         ));
         world.set_block_entity(pos, BlockEntityData::Storage(chest));
-        world.roll_container_loot(pos, 0.);
+        assert!(world.roll_container_loot(pos, 0., None, Default::default()));
         assert_eq!(world.waiting_for_map(pos), enabled);
-        let start = std::time::Instant::now();
+        let mut wait = Wait::new("the map's destination");
         while world.waiting_for_map(pos) {
-            assert!(start.elapsed().as_secs() < 60);
+            wait.on_world(&world);
             world.tick();
-            world.finish_map_chests();
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            world.finish_map_chests(Default::default());
         }
         let chest = world.block_entity(pos).unwrap().as_storage().unwrap();
         let found = chest
@@ -327,6 +328,86 @@ fn shipwreck_map_search_and_missing_destination() {
 }
 
 #[test]
+fn repeat_maps_finish_while_chunks_are_still_generating() {
+    let scratch = tempfile::tempdir().unwrap();
+    let mut world = World::open(&Config {
+        world: scratch.path().to_owned(),
+        seed: Some(42),
+        level_type: LevelType::Flat,
+        generate_structures: true,
+        inline_io: true,
+        ..Config::default()
+    })
+    .unwrap();
+    // Each distant request queues its own 5 by 5 square of terrain.
+    for x in [100, 200, 300] {
+        assert!(world.chunk(ChunkPos { x, z: 0 }).is_none());
+    }
+    let target = MapTarget {
+        structures: &["minecraft:village_plains"],
+        decoration: "minecraft:village_plains",
+        radius: 100,
+        zoom: 2,
+        skip_known: true,
+    };
+    for (x, z) in [(9, 11), (-29, -21)] {
+        let mut search = world.search_map(BlockPos::new(8, -60, 8), target);
+        let mut wait = Wait::new("the next village map");
+        let map = loop {
+            wait.on_world(&world);
+            world.tick();
+            assert!(
+                world.waiting_chunks() > 0,
+                "generation drained before the map"
+            );
+            if let Poll::Ready(map) = world.poll_map(&mut search) {
+                break map.unwrap();
+            }
+        };
+        let marker = map
+            .compound("minecraft:map_decorations")
+            .unwrap()
+            .compound("+")
+            .unwrap();
+        assert_eq!(marker.double("x"), Some(f64::from(x * 16)));
+        assert_eq!(marker.double("z"), Some(f64::from(z * 16)));
+    }
+    world.shutdown();
+}
+
+#[test]
+fn one_landmark_search_leaves_the_workers_before_the_next_joins() {
+    let scratch = tempfile::tempdir().unwrap();
+    let world = World::open(&Config {
+        world: scratch.path().to_owned(),
+        level_type: LevelType::Flat,
+        ..Config::default()
+    })
+    .unwrap();
+    let look = || {
+        let target = MapTarget {
+            structures: &[],
+            decoration: "",
+            radius: 1,
+            zoom: 0,
+            skip_known: false,
+        };
+        world.search_landmark(BlockPos::new(0, 0, 0), target)
+    };
+    let resume = world.io.pause();
+    let first = look();
+    assert!(first.is_some() && look().is_none());
+    // The dolphin is gone, but its job is still in the queue.
+    drop(first);
+    assert!(look().is_none());
+    drop(resume);
+    let wait = Wait::new("the first search to end");
+    while look().is_none() {
+        wait.on_thread();
+    }
+}
+
+#[test]
 fn breaking_an_unopened_camp_chest_still_locates_its_map() {
     use crate::block_entity::{StorageBlockEntity, StorageKind};
     use glowberry_data::block;
@@ -340,6 +421,7 @@ fn breaking_an_unopened_camp_chest_still_locates_its_map() {
         seed: Some(42),
         level_type: LevelType::Normal,
         generate_structures: true,
+        inline_io: true,
         ..Config::default()
     })
     .unwrap();
@@ -353,14 +435,13 @@ fn breaking_an_unopened_camp_chest_still_locates_its_map() {
             .with("LootTableSeed", 5_i64),
     ));
     assert!(world.broken_chest(pos, block::CHEST, chest).is_none());
-    let start = std::time::Instant::now();
+    let mut wait = Wait::new("the map's destination");
     let (at, storage) = loop {
-        assert!(start.elapsed().as_secs() < 60);
+        wait.on_world(&world);
         world.tick();
-        if let Some(drop) = world.finish_map_chests().pop() {
+        if let Some(drop) = world.finish_map_chests(Default::default()).pop() {
             break drop;
         }
-        std::thread::sleep(std::time::Duration::from_millis(1));
     };
     assert_eq!(at, pos);
     let item = storage

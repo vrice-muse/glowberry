@@ -5,7 +5,11 @@ use std::sync::Arc;
 use glowberry_data::Aabb;
 use glowberry_nbt::Compound;
 
-use super::physics::{self, Terrain};
+use super::{
+    current::Immersion,
+    physics::{self, Terrain},
+    riding::MotionSync,
+};
 
 pub const NAME: &str = "minecraft:tnt";
 /// Ticks from lighting to the blast.
@@ -23,7 +27,9 @@ pub struct PrimedTnt {
     pub cause_id: Option<std::num::NonZeroI32>,
     pub fuse: i16,
     pub on_ground: bool,
+    pub fall: f64,
     pub removed: bool,
+    pub sync: MotionSync,
     pub extra: Option<Arc<Compound>>,
 }
 
@@ -39,7 +45,12 @@ impl PrimedTnt {
             cause_id: None,
             fuse,
             on_ground: false,
+            fall: 0.,
             removed: false,
+            sync: MotionSync {
+                base: pos,
+                ..MotionSync::default()
+            },
             extra: None,
         }
     }
@@ -56,21 +67,56 @@ impl PrimedTnt {
 
     /// One tick of movement. Returns whether the fuse has run out.
     pub fn advance(&mut self, terrain: &dyn Terrain) -> bool {
-        self.velocity[1] -= 0.04;
+        let extra = self.extra.as_ref();
+        if extra.is_none_or(|extra| extra.bool("NoGravity") != Some(true)) {
+            self.velocity[1] -= 0.04;
+        }
         let wanted = self.velocity;
         let moved = physics::collide(terrain, &self.bounds(), wanted);
-        for (axis, delta) in moved.delta.into_iter().enumerate() {
-            self.pos[axis] += delta;
+        moved.apply_to(&mut self.pos, wanted);
+        for axis in 0..3 {
             if moved.collided[axis] {
                 self.velocity[axis] = 0.0;
             }
         }
         self.on_ground = moved.landed(wanted[1]);
-        self.velocity = self.velocity.map(|v| v * 0.98);
+        let bounds = self.bounds();
+        if self.on_ground {
+            let falls = [0.04, f64::from(0.98_f32)];
+            physics::touch_down(
+                terrain,
+                &bounds,
+                moved.delta,
+                wanted[1],
+                falls,
+                &mut self.velocity,
+            );
+        }
+        physics::BlockContact::apply(
+            terrain,
+            bounds,
+            [moved.delta, wanted],
+            self.on_ground,
+            &mut self.velocity,
+        );
+        self.velocity = self.velocity.map(|v| v * f64::from(0.98_f32));
         if self.on_ground {
             let [x, y, z] = self.velocity;
             self.velocity = [x * 0.7, y * -0.5, z * 0.7];
         }
+        let landed = self.on_ground.then_some(moved.delta);
+        let grip = f64::from(physics::grip(terrain, self.pos, || {
+            physics::footing(terrain, &bounds, landed, physics::REACH)
+        }));
+        self.velocity[0] *= grip;
+        self.velocity[2] *= grip;
+        let immersion = Immersion::of(terrain, bounds);
+        immersion.carry(&mut self.velocity);
+        self.fall = physics::fall_after(
+            self.fall,
+            moved.delta[1],
+            self.on_ground || immersion.water().is_some(),
+        );
         self.fuse -= 1;
         self.fuse <= 0
     }

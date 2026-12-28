@@ -1,9 +1,8 @@
 //! Launch and flight parameters shared by registered projectiles.
 
 use glowberry_data::Aabb;
-use glowberry_protocol::packets::block::BlockPos;
 
-use super::physics::{Terrain, fluid_at};
+use super::physics::{Terrain, fluid_over};
 use crate::rng::Rng;
 
 use super::{arrow, fireball};
@@ -79,6 +78,11 @@ pub const WIND: ProjectileType = ProjectileType {
     pool: super::WIND_CHARGES,
 };
 
+pub const GUST: ProjectileType = ProjectileType {
+    name: "minecraft:breeze_wind_charge",
+    pool: super::WIND_CHARGES,
+};
+
 pub const TYPES: &[ProjectileType] = &[
     ARROW,
     SPECTRAL,
@@ -90,6 +94,14 @@ pub const TYPES: &[ProjectileType] = &[
         name: fireball::SKULL_NAME,
         pool: super::LARGE_FIREBALLS,
     },
+    ProjectileType {
+        name: fireball::BULLET_NAME,
+        pool: super::LARGE_FIREBALLS,
+    },
+    ProjectileType {
+        name: fireball::BREATH_NAME,
+        pool: super::LARGE_FIREBALLS,
+    },
     ICE_BALL,
     SNOWBALL,
     SPIT,
@@ -99,6 +111,7 @@ pub const TYPES: &[ProjectileType] = &[
     LINGERING,
     PEARL,
     WIND,
+    GUST,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +133,8 @@ pub enum Thrown {
     Lingering,
     Pearl,
     Wind,
+    /// A breeze's wind charge, which is no item.
+    Gust,
     Rocket {
         flight: RocketFlight,
         age: u16,
@@ -142,6 +157,20 @@ impl Thrown {
         })
     }
 
+    pub fn is_wind(self) -> bool {
+        matches!(self, Self::Wind | Self::Gust)
+    }
+
+    /// Whether it turns back from a mob that deflects projectiles.
+    pub fn bounces(self) -> bool {
+        !self.is_wind()
+    }
+
+    /// How many ticks it flies before a punch can turn it.
+    pub fn unturnable_ticks(self) -> u8 {
+        if self == Self::Wind { 5 } else { 0 }
+    }
+
     pub fn projectile(self) -> &'static ProjectileType {
         match self {
             Self::Ice => &ICE_BALL,
@@ -153,6 +182,7 @@ impl Thrown {
             Self::Lingering => &LINGERING,
             Self::Pearl => &PEARL,
             Self::Wind => &WIND,
+            Self::Gust => &GUST,
             Self::Rocket { .. } => &ROCKET,
         }
     }
@@ -214,19 +244,16 @@ pub fn touches_water(terrain: &dyn Terrain, bounds: Aabb) -> bool {
     touches_fluid(terrain, bounds, true)
 }
 
-/// Full columns cover the gap above a fluid's exposed surface.
+/// Tests the lowest point of the box in each block it reaches.
 pub fn touches_fluid(terrain: &dyn Terrain, bounds: Aabb, water_only: bool) -> bool {
     let min = bounds.min.map(|v| (v + 0.001).floor() as i32);
     let max = bounds.max.map(|v| (v - 0.001).floor() as i32);
     for x in min[0]..=max[0] {
         for z in min[2]..=max[2] {
             for y in min[1]..=max[1] {
-                let pos = BlockPos::new(x, y, z);
-                if let Some((surface, water)) = fluid_at(terrain, pos)
-                    && (water || !water_only)
-                    && (surface >= bounds.min[1] + 0.001
-                        || fluid_at(terrain, BlockPos::new(x, y + 1, z))
-                            .is_some_and(|(_, above)| above == water))
+                let low = f64::from(y).max(bounds.min[1] + 0.001);
+                if fluid_over(terrain, [f64::from(x), low, f64::from(z)])
+                    .is_some_and(|water| water || !water_only)
                 {
                     return true;
                 }

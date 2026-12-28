@@ -7,7 +7,15 @@
 //! `LootTable`) in an optional boxed `Compound` so loading and saving a vanilla
 //! world is lossless. Furnaces box their three slots, timers and recipe tally.
 
-use std::ops::{Deref, DerefMut};
+use crate::world::{
+    catalysts::{self, Catalyst},
+    gateways::{self, Gateway},
+    springs::{self, Spring},
+};
+use std::{
+    ops::{Deref, DerefMut},
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 use bytes::{BufMut, BytesMut};
 use glowberry_data::{BlockId, StaticRegistry};
@@ -19,13 +27,17 @@ use glowberry_protocol::{
 };
 use tracing::warn;
 
-use crate::{effects::EffectId, world::chunk::ChunkPos};
+use crate::{effects::EffectId, game::tables::Stopped, world::chunk::ChunkPos};
 
 pub mod brewing;
 pub mod campfire;
+pub mod command;
 pub mod display;
+mod edit;
 pub mod furnace;
 mod hive;
+pub mod structure;
+pub use edit::tidy;
 pub use glowberry_block_updates::{DIRECTION_IDS, MovingBlock, scheduled::LocalPos};
 pub use hive::Hive;
 pub mod writing;
@@ -133,7 +145,7 @@ impl StorageKind {
 
 /// Unsaved tick state. Atomic so the IO worker can share a chunk snapshot
 /// while the game thread advances a timer without a copy or dirty mark.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct TickScratch(std::sync::atomic::AtomicU16);
 
 impl TickScratch {
@@ -156,10 +168,57 @@ impl Clone for TickScratch {
     }
 }
 
+/// When a machine's last try to fill a container was stopped, as one more than
+/// `Retry::clock` read, or 0 if none was. Trying on every tick would leave no
+/// steps for anything else. It isn't saved, and a player who opens the
+/// container never waits.
+#[derive(Debug)]
+pub struct Retry(AtomicU32);
+
+impl Retry {
+    /// How many ticks a machine leaves the container alone for.
+    const WAIT: i64 = 20;
+    /// The clock starts again after this many ticks, which is almost seven years.
+    const ROUND: i64 = u32::MAX as i64;
+
+    pub fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    /// The game time, moved on by a whole wait for every change of packs, so
+    /// that a change ends them all.
+    fn clock(now: i64) -> i64 {
+        let swapped = i64::from(glowberry_data::swaps()) * Self::WAIT;
+        now.wrapping_add(swapped).rem_euclid(Self::ROUND)
+    }
+
+    /// Whether a machine has to leave the container as it is for now.
+    pub fn holds_back(&self, table: &str, now: i64) -> bool {
+        let last = self.0.load(Relaxed).checked_sub(1);
+        let waiting = last.is_some_and(|last| {
+            (Self::clock(now) - i64::from(last)).rem_euclid(Self::ROUND) < Self::WAIT
+        });
+        waiting || crate::game::tables::hopeless(table)
+    }
+
+    /// Notes that a machine's try has just been stopped.
+    pub fn stopped(&self, table: &str, now: i64) {
+        crate::game::tables::note_stopped(table);
+        self.0.store(Self::clock(now) as u32 + 1, Relaxed);
+    }
+}
+
+impl Clone for Retry {
+    fn clone(&self) -> Self {
+        Self(AtomicU32::new(self.0.load(Relaxed)))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StorageBlockEntity {
     pub kind: StorageKind,
     cooldown: Cooldown,
+    pub(crate) retry: Retry,
     /// Tick order for hopper transfers. This scratch value is never saved.
     pub last_transfer_tick: TickScratch,
     pub items: Box<StorageItems>,
@@ -170,6 +229,7 @@ pub struct StorageBlockEntity {
 #[derive(Clone, Copy, Debug)]
 enum Cooldown {
     Saved,
+    Fresh,
     Running,
     Ready,
 }
@@ -252,6 +312,7 @@ impl StorageBlockEntity {
             extra: None,
             cooldown: Cooldown::Saved,
             last_transfer_tick: TickScratch::new(0),
+            retry: Retry::new(),
         }
     }
 
@@ -261,6 +322,7 @@ impl StorageBlockEntity {
         };
         match self.cooldown {
             Cooldown::Ready => 0,
+            Cooldown::Fresh => -i32::from(time <= *cooldown),
             Cooldown::Saved => *cooldown as i32,
             Cooldown::Running => cooldown.saturating_sub(time).clamp(0, i64::from(i32::MAX)) as i32,
         }
@@ -280,7 +342,15 @@ impl StorageBlockEntity {
 
     pub fn activate_cooldown(&mut self, time: i64) -> bool {
         let delay = self.cooldown_at(time);
-        self.set_cooldown(time, delay);
+        // A new hopper reports -1 until its first tick, even when locked.
+        if delay == -1
+            && let StorageItems::Hopper { cooldown, .. } = &mut *self.items
+        {
+            *cooldown = time;
+            self.cooldown = Cooldown::Fresh;
+        } else {
+            self.set_cooldown(time, delay);
+        }
         delay > 0
     }
 
@@ -297,18 +367,19 @@ impl StorageBlockEntity {
         self.cooldown_at(time) > 0
     }
 
-    /// Rolls pending loot so callers can read the world before mutating the container.
+    /// Rolls pending loot so callers can read the world before mutating the
+    /// container, which keeps its table if that is stopped.
     pub fn roll_loot(
         &self,
         context: &crate::loot::Breaking<'_>,
         rng: &mut impl crate::loot::LootRandom,
-        maps: &mut crate::loot::ChestMaps,
-    ) -> Option<[ItemStack; STORAGE_SLOTS]> {
+        maps: &crate::loot::ChestMaps,
+    ) -> Option<Result<[ItemStack; STORAGE_SLOTS], Stopped>> {
         let extra = self.extra.as_deref()?;
         let table = extra.str("LootTable")?;
         let seed = extra.long("LootTableSeed").unwrap_or_default();
         let mut items = std::array::from_fn(|i| self.items.get(i).cloned().unwrap_or_default());
-        crate::loot::fill_container(
+        let filled = crate::loot::fill_container(
             table,
             seed,
             context,
@@ -316,7 +387,7 @@ impl StorageBlockEntity {
             &mut items[..self.kind.slots()],
             maps,
         );
-        Some(items)
+        Some(filled.map(|()| items))
     }
 
     /// Commits the items and clears the saved table so it can only roll once.
@@ -371,48 +442,11 @@ impl StorageBlockEntity {
         stack
     }
 
-    pub fn unpack_item(&mut self, stack: &ItemStack) {
-        let component = |name| crate::enchantments::component(stack, name).flatten();
-        if let Some(Component::Container(slots)) = component("minecraft:container") {
-            for (target, slot) in self.items[..self.kind.slots()].iter_mut().zip(slots) {
-                *target = slot.clone().unwrap_or_default();
-            }
-        }
-        let metadata = container_metadata(stack);
-        if !metadata.is_empty() {
-            self.extra = Some(Box::new(metadata));
-        }
-        if let Some(Component::Other(ComponentValue::Nbt(Tag::Compound(loot)))) =
-            component("minecraft:container_loot")
-            && let Some(table) = loot.str("loot_table")
-        {
-            let extra = self.extra.get_or_insert_with(Default::default);
-            extra.insert("LootTable", table);
-            if let Some(seed) = loot.long("seed") {
-                extra.insert("LootTableSeed", seed);
-            }
-        }
-    }
-
     pub fn into_items(mut self) -> impl Iterator<Item = ItemStack> {
         (0..self.items.len())
             .map(move |i| std::mem::take(&mut self.items[i]))
             .filter(|stack| !stack.is_empty())
     }
-}
-
-pub fn container_metadata(stack: &ItemStack) -> Compound {
-    use crate::enchantments::component;
-    let mut metadata = Compound::new();
-    if let Some(Some(Component::Text(name))) = component(stack, "minecraft:custom_name") {
-        metadata.insert("CustomName", name.clone());
-    }
-    if let Some(Some(Component::Other(ComponentValue::Nbt(lock)))) =
-        component(stack, "minecraft:lock")
-    {
-        metadata.insert("lock", lock.clone());
-    }
-    metadata
 }
 
 fn with_shulker_component(stack: ItemStack, name: &str, value: Component) -> ItemStack {
@@ -449,7 +483,7 @@ impl MovingNbt for MovingBlock {
             "blockState",
             crate::world::block_entry(self.state).into_tag(),
         );
-        nbt.insert("facing", facing.unwrap_or(0) as i32);
+        nbt.insert("facing", facing.unwrap_or(0) as i8);
         // Vanilla resumes at the start of the last half step.
         nbt.insert("progress", f32::from(self.saved_steps) / 2.0);
         nbt.insert("extending", i8::from(self.extending));
@@ -522,10 +556,19 @@ pub enum BlockEntityData {
     Conduit(Box<Compound>, TickScratch),
     /// A comparator's output level, which vanilla keeps beside the block.
     Comparator(u8),
+    Sensor(crate::world::vibrations::Sensor),
+    Catalyst(Catalyst),
+    Spring(Spring),
+    Gateway(Box<Gateway>),
     Moving(MovingBlock),
     EndPortal,
     Sign(Box<Sign>),
     Lectern(Box<Lectern>),
+    Command(Box<command::CommandBlock>),
+    Structure(Box<structure::StructureBlock>),
+    Jigsaw(Box<structure::Jigsaw>),
+    Test(Box<structure::TestBlock>),
+    Instance(Box<structure::Instance>),
     /// Any block entity type Glowberry doesn't model yet, preserved losslessly.
     Unmodelled(Box<Compound>),
 }
@@ -538,6 +581,10 @@ impl BlockEntityData {
             BlockEntityData::Storage(storage) => storage.extra.as_deref(),
             BlockEntityData::Furnace(furnace) => Some(&furnace.extra),
             BlockEntityData::Hive(hive) => Some(&hive.data),
+            Self::Sensor(sensor) => sensor.extra(),
+            Self::Catalyst(catalyst) => catalyst.extra(),
+            Self::Spring(spring) => spring.extra(),
+            Self::Gateway(gateway) => gateway.extra(),
             Self::Beacon(beacon) => beacon.extra.as_deref(),
             Self::Conduit(nbt, _) | Self::Unmodelled(nbt) => Some(nbt),
             _ => None,
@@ -547,7 +594,7 @@ impl BlockEntityData {
     /// Only the fields sent in chunk and block entity update packets.
     pub fn power_update(&self) -> Option<(&'static str, Tag)> {
         let (id, tag) = match self {
-            Self::Unmodelled(nbt) if is_spawner(nbt) => {
+            Self::Unmodelled(nbt) if TickerKind::of(nbt) == Some(TickerKind::Spawner) => {
                 let mut update = Compound::new();
                 for key in [
                     "Delay",
@@ -565,6 +612,52 @@ impl BlockEntityData {
                 }
                 ("minecraft:mob_spawner", update)
             }
+            Self::Unmodelled(nbt) if TickerKind::of(nbt) == Some(TickerKind::TrialSpawner) => {
+                let mut update = Compound::new();
+                for key in ["next_mob_spawns_at", "spawn_data"] {
+                    if let Some(value) = nbt.get(key) {
+                        update.insert(key, value.clone());
+                    }
+                }
+                ("minecraft:trial_spawner", update)
+            }
+            Self::Unmodelled(nbt) if TickerKind::of(nbt) == Some(TickerKind::Vault) => {
+                let shared = nbt.compound("shared_data").cloned().unwrap_or_default();
+                (
+                    "minecraft:vault",
+                    Compound::new().with("shared_data", shared),
+                )
+            }
+            // What these look like is all in their data.
+            Self::Unmodelled(nbt) if nbt.str("id") == Some("minecraft:banner") => {
+                let mut update = Compound::new().with("components", Compound::new());
+                for key in ["CustomName", "components", "patterns"] {
+                    if let Some(value) = nbt.get(key) {
+                        update.insert(key, value.clone());
+                    }
+                }
+                ("minecraft:banner", update)
+            }
+            Self::Unmodelled(nbt) if nbt.str("id") == Some("minecraft:skull") => {
+                let mut update = Compound::new();
+                for key in ["custom_name", "note_block_sound", "profile"] {
+                    if let Some(value) = nbt.get(key) {
+                        update.insert(key, value.clone());
+                    }
+                }
+                ("minecraft:skull", update)
+            }
+            Self::Gateway(gateway) => (gateways::ID, gateway.show(Compound::new())),
+            Self::Unmodelled(nbt) if nbt.str("id") == Some("minecraft:copper_golem_statue") => {
+                ("minecraft:copper_golem_statue", Compound::new())
+            }
+            Self::Unmodelled(nbt) if nbt.str("id") == Some("minecraft:creaking_heart") => {
+                ("minecraft:creaking_heart", Compound::new())
+            }
+            Self::Structure(block) => (structure::STRUCTURE, block.write(Compound::new())),
+            Self::Jigsaw(block) => (structure::JIGSAW, block.write(Compound::new())),
+            Self::Instance(block) => (structure::INSTANCE, block.write(Compound::new())),
+            Self::Test(block) => (structure::TEST, block.write(Compound::new())),
             Self::Beacon(beacon) => (
                 "minecraft:beacon",
                 beacon.write(Compound::new(), beacon.level()),
@@ -578,15 +671,17 @@ impl BlockEntityData {
             }
             _ => return None,
         };
-        Some((id, Tag::compound(tag)))
+        Some((id, glowberry_protocol::item::public_data(tag)))
     }
 
     pub fn ticks_in_order(&self) -> bool {
         matches!(
             self,
             Self::Furnace(_)
+                | Self::Sensor(_)
                 | Self::Beacon(..)
                 | Self::Conduit(..)
+                | Self::Gateway(_)
                 | Self::Campfire(_)
                 | Self::Storage(StorageBlockEntity {
                     kind: StorageKind::Hopper | StorageKind::BrewingStand | StorageKind::Crafter,
@@ -594,9 +689,10 @@ impl BlockEntityData {
                 })
         ) || matches!(self, Self::Display(d) if matches!(&d.contents, display::Contents::Disc { item, .. } if !item.is_empty()))
             || matches!(self, Self::Hive(hive) if !hive.occupants().is_empty())
+            || matches!(self, Self::Catalyst(catalyst) if !catalyst.charges().is_empty())
     }
 
-    pub fn from_nbt(nbt: Box<Compound>) -> Self {
+    pub fn from_nbt(mut nbt: Box<Compound>) -> Self {
         let id = nbt.str("id").unwrap_or_default();
         if let Some(kind) = StorageKind::from_id(id) {
             Self::Storage(parse_storage(kind, *nbt))
@@ -619,8 +715,37 @@ impl BlockEntityData {
             Self::Conduit(nbt, TickScratch::new(0))
         } else if id == "minecraft:beehive" {
             Self::Hive(Box::new(Hive::new(*nbt)))
+        } else if id == "minecraft:vault" {
+            // Vanilla writes the count but never reads it back.
+            if let Some(data) = nbt.compound_mut("server_data") {
+                data.remove("total_ejections_needed");
+            }
+            Self::Unmodelled(nbt)
+        } else if id == command::ID {
+            Self::Command(Box::new(command::CommandBlock::load(*nbt)))
+        } else if id == structure::STRUCTURE {
+            Self::Structure(Box::new(structure::StructureBlock::load(&nbt)))
+        } else if id == structure::INSTANCE {
+            Self::Instance(Box::new(structure::Instance::load(*nbt)))
+        } else if id == structure::TEST {
+            Self::Test(Box::new(structure::TestBlock::load(&nbt)))
+        } else if id == structure::JIGSAW {
+            Self::Jigsaw(Box::new(structure::Jigsaw::load(&nbt)))
         } else if id == "minecraft:lectern" {
             Self::Lectern(Box::new(Lectern::load(*nbt)))
+        } else if matches!(
+            id,
+            "minecraft:sculk_sensor"
+                | "minecraft:calibrated_sculk_sensor"
+                | "minecraft:sculk_shrieker"
+        ) {
+            crate::world::vibrations::Sensor::load(*nbt)
+        } else if id == catalysts::ID {
+            Self::Catalyst(Catalyst::load(*nbt))
+        } else if id == springs::ID {
+            Self::Spring(Spring::load(*nbt))
+        } else if id == gateways::ID {
+            Self::Gateway(Box::new(Gateway::load(*nbt)))
         } else if id == COMPARATOR_ID {
             Self::Comparator(nbt.int("OutputSignal").unwrap_or(0).clamp(0, 15) as u8)
         } else if id == MOVING_ID
@@ -726,6 +851,8 @@ fn parse_storage(kind: StorageKind, nbt: Compound) -> StorageBlockEntity {
     }
     for (key, tag) in nbt {
         match &*key {
+            // As good as none, and vanilla doesn't write it either.
+            "LootTableSeed" if tag.as_long() == Some(0) => {}
             "id" | "x" | "y" | "z" => {}
             "Items" if !unrolled => load_items(Some(tag), &mut storage.items),
             "Items" => {}
@@ -777,9 +904,8 @@ pub(crate) fn load_items(tag: Option<Tag>, slots: &mut [ItemStack]) {
         let Tag::Compound(item_nbt) = entry else {
             continue;
         };
-        let Some(slot) = item_nbt.byte("Slot").and_then(|s| usize::try_from(s).ok()) else {
-            continue;
-        };
+        // One that doesn't say goes in the first slot.
+        let slot = usize::from(item_nbt.byte("Slot").unwrap_or(0) as u8);
         if let Some(target) = slots.get_mut(slot) {
             match ItemStack::from_nbt(&item_nbt) {
                 Ok(stack) => *target = stack,
@@ -835,9 +961,6 @@ impl BlockEntityData {
                 } = &*storage.items
                 {
                     nbt.insert("components", Compound::new());
-                    if !nbt.contains("Items") {
-                        nbt.insert("Items", Tag::list(Vec::new()));
-                    }
                     nbt.insert("triggered", i32::from(*triggered));
                     nbt.insert("crafting_ticks_remaining", *remaining);
                     nbt.insert(
@@ -850,9 +973,6 @@ impl BlockEntityData {
                     );
                 }
                 if let StorageItems::Stand { progress, .. } = &*storage.items {
-                    if !nbt.contains("Items") {
-                        nbt.insert("Items", Tag::list(Vec::new()));
-                    }
                     progress.save(&mut nbt);
                 }
                 if storage.kind == StorageKind::Hopper {
@@ -862,6 +982,12 @@ impl BlockEntityData {
                     for (key, value) in kept.iter() {
                         nbt.insert(key, value.clone());
                     }
+                }
+                if storage.kind != StorageKind::ShulkerBox
+                    && !nbt.contains("Items")
+                    && !nbt.contains("LootTable")
+                {
+                    nbt.insert("Items", Tag::list(Vec::new()));
                 }
                 nbt
             }
@@ -873,9 +999,13 @@ impl BlockEntityData {
                 furnace.write_nbt(&mut nbt);
                 nbt
             }
-            Self::Comparator(output) => {
-                base(COMPARATOR_ID).with("OutputSignal", i32::from(*output))
-            }
+            Self::Sensor(sensor) => sensor.save(base(sensor.id())),
+            Self::Catalyst(catalyst) => catalyst.save(base(catalysts::ID)),
+            Self::Spring(spring) => spring.save(base(springs::ID), time),
+            Self::Gateway(gateway) => gateway.save(base(gateways::ID)),
+            Self::Comparator(output) => base(COMPARATOR_ID)
+                .with("components", Compound::new())
+                .with("OutputSignal", i32::from(*output)),
             Self::Moving(moving) => {
                 let mut nbt = base(MOVING_ID);
                 moving.write_nbt(&mut nbt);
@@ -883,6 +1013,11 @@ impl BlockEntityData {
             }
             Self::Sign(sign) => sign.save(base(sign.id())),
             Self::Lectern(desk) => desk.save(base("minecraft:lectern")),
+            Self::Command(block) => block.save(base(command::ID)),
+            Self::Structure(block) => block.save(base(structure::STRUCTURE)),
+            Self::Jigsaw(block) => block.save(base(structure::JIGSAW)),
+            Self::Instance(block) => block.save(base(structure::INSTANCE)),
+            Self::Test(block) => block.save(base(structure::TEST)),
             Self::EndPortal => base("minecraft:end_portal"),
             Self::Hive(hive) => hive.snapshot(time),
             Self::Beacon(beacon) => {
@@ -894,7 +1029,15 @@ impl BlockEntityData {
                 }
                 beacon.write(data, i32::from(beacon.saved_level))
             }
-            Self::Conduit(nbt, _) | Self::Unmodelled(nbt) => (**nbt).clone(),
+            Self::Conduit(nbt, _) | Self::Unmodelled(nbt) => {
+                let mut nbt = (**nbt).clone();
+                // A block placed without data has no position of its own yet,
+                // and loading goes by the one saved.
+                for (key, at) in [("x", pos.x), ("y", pos.y), ("z", pos.z)] {
+                    nbt.insert(key, at);
+                }
+                nbt
+            }
         }
     }
 }
@@ -933,6 +1076,18 @@ pub fn write_chunk_block_entities(block_entities: &[BlockEntity], out: &mut Byte
             BlockEntityData::Furnace(furnace) => StaticRegistry::get("minecraft:block_entity_type")
                 .and_then(|r| r.id_of(furnace.kind.id()))
                 .map(|id| id as i32),
+            BlockEntityData::Sensor(sensor) => StaticRegistry::get("minecraft:block_entity_type")
+                .and_then(|r| r.id_of(sensor.id()))
+                .map(|id| id as i32),
+            BlockEntityData::Catalyst(_) => StaticRegistry::get("minecraft:block_entity_type")
+                .and_then(|r| r.id_of(catalysts::ID))
+                .map(|id| id as i32),
+            BlockEntityData::Spring(_) => StaticRegistry::get("minecraft:block_entity_type")
+                .and_then(|r| r.id_of(springs::ID))
+                .map(|id| id as i32),
+            BlockEntityData::Gateway(_) => StaticRegistry::get("minecraft:block_entity_type")
+                .and_then(|r| r.id_of(gateways::ID))
+                .map(|id| id as i32),
             BlockEntityData::Comparator(_) => StaticRegistry::get("minecraft:block_entity_type")
                 .and_then(|r| r.id_of(COMPARATOR_ID))
                 .map(|id| id as i32),
@@ -944,6 +1099,21 @@ pub fn write_chunk_block_entities(block_entities: &[BlockEntity], out: &mut Byte
                 .map(|id| id as i32),
             BlockEntityData::Lectern(_) => StaticRegistry::get("minecraft:block_entity_type")
                 .and_then(|r| r.id_of("minecraft:lectern"))
+                .map(|id| id as i32),
+            BlockEntityData::Command(_) => StaticRegistry::get("minecraft:block_entity_type")
+                .and_then(|r| r.id_of(command::ID))
+                .map(|id| id as i32),
+            BlockEntityData::Structure(_) => StaticRegistry::get("minecraft:block_entity_type")
+                .and_then(|r| r.id_of(structure::STRUCTURE))
+                .map(|id| id as i32),
+            BlockEntityData::Instance(_) => StaticRegistry::get("minecraft:block_entity_type")
+                .and_then(|r| r.id_of(structure::INSTANCE))
+                .map(|id| id as i32),
+            BlockEntityData::Test(_) => StaticRegistry::get("minecraft:block_entity_type")
+                .and_then(|r| r.id_of(structure::TEST))
+                .map(|id| id as i32),
+            BlockEntityData::Jigsaw(_) => StaticRegistry::get("minecraft:block_entity_type")
+                .and_then(|r| r.id_of(structure::JIGSAW))
                 .map(|id| id as i32),
             BlockEntityData::Hive(_) => StaticRegistry::get("minecraft:block_entity_type")
                 .and_then(|r| r.id_of("minecraft:beehive"))
@@ -995,10 +1165,23 @@ pub fn write_chunk_block_entities(block_entities: &[BlockEntity], out: &mut Byte
     }
 }
 
-/// A monster spawner's saved NBT. It stays as vanilla saves it, whatever the
-/// server does with its timers.
-pub fn is_spawner(nbt: &Compound) -> bool {
-    nbt.str("id") == Some("minecraft:mob_spawner")
+/// Blocks whose saved NBT is their whole state and which act on every tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TickerKind {
+    Spawner,
+    TrialSpawner,
+    Vault,
+}
+
+impl TickerKind {
+    pub fn of(nbt: &Compound) -> Option<Self> {
+        match nbt.str("id")? {
+            "minecraft:mob_spawner" => Some(Self::Spawner),
+            "minecraft:trial_spawner" => Some(Self::TrialSpawner),
+            "minecraft:vault" => Some(Self::Vault),
+            _ => None,
+        }
+    }
 }
 
 pub fn insert_sorted(list: &mut Vec<BlockEntity>, entry: BlockEntity) {
@@ -1033,6 +1216,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn structure_chests_list_empty_slots_only_after_the_loot_roll() {
+        let at = BlockPos::new(-3385, 107, -2508);
+        let mut chest = BlockEntityData::from_nbt(Box::new(
+            Compound::new()
+                .with("id", "minecraft:chest")
+                .with("components", Compound::new())
+                .with("LootTable", "minecraft:chests/woodland_mansion"),
+        ));
+        assert!(!chest.save_nbt(at, 0).contains("Items"));
+        let BlockEntityData::Storage(storage) = &mut chest else {
+            panic!("expected a chest");
+        };
+        storage.store_rolled_loot([const { ItemStack::EMPTY }; STORAGE_SLOTS]);
+        let saved = chest.save_nbt(at, 0);
+        assert_eq!(saved.list("Items"), Some([].as_slice()));
+        let loaded = BlockEntityData::from_nbt(Box::new(saved.clone()));
+        assert_eq!(loaded.save_nbt(at, 1), saved);
+    }
+
+    #[test]
+    fn moving_pistons_read_both_direction_widths_and_write_a_byte() {
+        for facing in [Tag::Byte(5), Tag::Int(5)] {
+            let data = Compound::new()
+                .with("blockState", "minecraft:stone")
+                .with("facing", facing);
+            let moving = MovingBlock::from_nbt(&data).unwrap();
+            let mut saved = Compound::new();
+            moving.write_nbt(&mut saved);
+            assert_eq!(saved.get("facing"), Some(&Tag::Byte(5)));
+        }
+    }
+
+    #[test]
     fn shulker_keeps_name_lock_contents_and_pending_loot_when_replaced() {
         let mut box_entity = StorageBlockEntity::new(StorageKind::ShulkerBox);
         let item = ItemStack::new(
@@ -1042,35 +1258,55 @@ mod tests {
         );
         let stone = glowberry_data::ItemId::from_name("stone").unwrap();
         let lock = Compound::new().with("items", "minecraft:stick");
-        let extra = Compound::new()
+        let mut extra = Compound::new()
             .with("CustomName", "Named shulker")
-            .with("lock", lock)
-            .with("LootTable", "minecraft:chests/simple_dungeon")
-            .with("LootTableSeed", 42_i64);
-        box_entity.extra = Some(Box::new(extra.clone()));
-        box_entity.items[4] = ItemStack::new(stone, 12, None);
-
-        let dropped = box_entity.pack_shulker(item);
-        let saved = dropped
-            .to_nbt(|ty| panic!("missing saved component {ty:?}"))
-            .unwrap();
-        let loaded = ItemStack::from_nbt(&saved).unwrap();
-        let mut replaced = StorageBlockEntity::new(StorageKind::ShulkerBox);
-        replaced.unpack_item(&loaded);
-
-        assert_eq!(replaced.extra.as_deref(), Some(&extra));
-        assert_eq!(replaced.items[4].item(), stone);
-        assert_eq!(replaced.items[4].count(), 12);
+            .with("lock", lock);
+        for pending in [false, true] {
+            if pending {
+                extra.insert("LootTable", "minecraft:chests/simple_dungeon");
+                extra.insert("LootTableSeed", 42_i64);
+            } else {
+                box_entity.items[4] = ItemStack::new(stone, 12, None);
+            }
+            box_entity.extra = Some(Box::new(extra.clone()));
+            let dropped = box_entity.pack_shulker(item.clone());
+            let saved = dropped
+                .to_nbt(|ty| panic!("missing saved component {ty:?}"))
+                .unwrap();
+            let loaded = ItemStack::from_nbt(&saved).unwrap();
+            let replaced = crate::block::placed::unpack_shulker(&loaded);
+            assert_eq!(replaced.extra.as_deref(), Some(&extra));
+            if pending {
+                assert!(replaced.items[4].is_empty());
+            } else {
+                assert_eq!(replaced.items[4].item(), stone);
+                assert_eq!(replaced.items[4].count(), 12);
+            }
+        }
     }
 
-    #[test]
-    fn block_entity_layout_stays_compact() {
-        // 16 B per ItemStack -> 432 B for a 27-slot chest array.
-        assert_eq!(size_of::<ItemStack>(), 16);
-        assert_eq!(size_of::<[ItemStack; STORAGE_SLOTS]>(), 432);
+    const _: () = {
         assert!(size_of::<StorageItems>() <= 440);
-        // Sorted Vec entry stays compact (32 bytes inline).
         assert!(size_of::<BlockEntity>() <= 32);
+        assert!(size_of::<StorageBlockEntity>() <= 24);
+        assert!(size_of::<display::Contents>() <= size_of::<([ItemStack; 6], [i32; 2])>());
+    };
+
+    /// However long the world has run, a wait lasts as long, and one that is
+    /// over stays over.
+    #[test]
+    fn a_wait_ends_once() {
+        const TABLE: &str = "t:box";
+        let round = Retry::ROUND;
+        for start in [0, 65_516, 65_536, round - 21, round - 20, round - 1, round] {
+            let retry = Retry::new();
+            assert!(!retry.holds_back(TABLE, start), "{start}");
+            retry.stopped(TABLE, start);
+            for after in 0..70_000 {
+                let held = retry.holds_back(TABLE, start + after);
+                assert_eq!(held, after < 20, "{after} after {start}");
+            }
+        }
     }
 
     #[test]
@@ -1114,6 +1350,25 @@ mod tests {
         let saved = data.save_nbt(pos, 0);
         assert_eq!(saved.int("BrewTime"), Some(0));
         assert_eq!(saved.int("Fuel"), Some(19));
+    }
+
+    #[test]
+    fn blocks_placed_without_data_load_where_they_were_saved() {
+        let pos = BlockPos::new(-7, 70, 25);
+        let chunk = ChunkPos::of_block(pos);
+        for id in ["trial_spawner", "vault", "mob_spawner", "conduit"] {
+            let nbt = Compound::new().with("id", format!("minecraft:{id}"));
+            let placed = BlockEntity {
+                pos: LocalPos::from_block(pos).unwrap(),
+                data: BlockEntityData::from_nbt(Box::new(nbt)),
+            };
+            let mut extra = Compound::new();
+            save_into_extra(chunk, &[placed], 0, &mut extra);
+            let mut loaded = Vec::new();
+            load_from_extra(&mut extra, &mut loaded);
+            assert_eq!(loaded.len(), 1, "{id}");
+            assert_eq!(loaded[0].pos.world_pos(chunk), pos, "{id}");
+        }
     }
 
     #[test]
@@ -1247,10 +1502,12 @@ mod tests {
             luck: 0.0,
             explosion_radius: None,
             block_at: &|_| glowberry_data::block::AIR,
+            stage: None,
         };
         let mut fallback = crate::rng::Rng::seeded(1);
         let rolled = storage
-            .roll_loot(&context, &mut fallback, &mut Default::default())
+            .roll_loot(&context, &mut fallback, &Default::default())
+            .unwrap()
             .unwrap();
         storage.store_rolled_loot(rolled);
 
@@ -1299,7 +1556,7 @@ mod tests {
         );
         assert!(
             storage
-                .roll_loot(&context, &mut fallback, &mut Default::default())
+                .roll_loot(&context, &mut fallback, &Default::default())
                 .is_none()
         );
     }

@@ -4,6 +4,12 @@ use glowberry_block_updates::block::Table;
 use glowberry_data::{BlockId, BlockState, ItemId};
 use std::collections::HashMap;
 
+#[derive(Clone, Copy)]
+pub struct MiningExperience {
+    pub range: [u8; 2],
+    pub affected_by_enchantments: bool,
+}
+
 /// How a landing block affects fall damage and vertical speed.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum LandingRule {
@@ -12,10 +18,14 @@ pub enum LandingRule {
     Normal,
     /// Reduce damage to a fifth after the safe fall allowance.
     Cushioned,
+    /// The same, and nothing springs back off it.
+    Sticky,
     /// Cancel damage and rebound at full speed unless sneaking.
     Slime,
     /// Halve the fall distance and rebound at three quarters speed unless sneaking.
     Bed,
+    /// Cancel damage.
+    Powder,
     /// Add 2.5 blocks to the fall and double the damage.
     Stalagmite,
 }
@@ -32,19 +42,35 @@ impl LandingRule {
     /// Speed before the usual end-of-tick gravity and drag. Contact can
     /// happen part way through the requested downward move.
     pub fn rebound(self, down: f64, dy: f64, gravity: f64) -> f64 {
+        self.spring(down, dy, gravity, 0., f64::from(0.98_f32))
+    }
+
+    /// The same for a body with a `bounce` of its own, which counts where it
+    /// beats the block's. Each tick it `keeps` this share of its speed.
+    pub fn spring(self, down: f64, dy: f64, gravity: f64, bounce: f64, keeps: f64) -> f64 {
         // The resting fall speed (-0.0784) must not start another bounce.
-        if down > -gravity {
+        if down >= -gravity || self == Self::Sticky {
             return 0.;
         }
         let fraction = dy / down;
-        self.bounce_scale()
+        self.bounce_scale().max(bounce)
             * (gravity * fraction - down)
-            * (1. - (1. - f64::from(0.98_f32)) * fraction)
+            * (1. - (1. - keeps) * fraction)
     }
 }
 
 pub struct Rules {
-    landings: Vec<(BlockId, LandingRule)>,
+    pub(crate) placement: Box<[Option<vanilla::placed::Placement>]>,
+    pub(crate) listeners: Vec<(BlockId, Vec<crate::world::vibrations::Listener>)>,
+    pub(crate) frequencies: Box<[u8]>,
+    /// Blocks that take in the experience of a death nearby.
+    pub(crate) catalysts: Vec<BlockId>,
+    /// Blocks that erupt and give off gas under water.
+    pub(crate) springs: Vec<BlockId>,
+    /// The experience in a block mined by hand, from least to most.
+    experience: Vec<(BlockId, MiningExperience)>,
+    /// One for each block, since whatever falls or slides asks every tick.
+    landings: Box<[LandingRule]>,
     table: Table<World>,
     pub(super) dispensers: Vec<(ItemId, super::dispenser::Handler)>,
     cauldron_exchanges: HashMap<(BlockState, ItemId), CauldronExchange>,
@@ -64,27 +90,70 @@ impl std::ops::DerefMut for Rules {
 impl Rules {
     pub fn new() -> Self {
         Self {
-            landings: Vec::new(),
+            placement: Box::default(),
+            listeners: Vec::new(),
+            frequencies: vec![
+                0;
+                glowberry_data::StaticRegistry::get("minecraft:game_event")
+                    .unwrap()
+                    .entries
+                    .len()
+            ]
+            .into_boxed_slice(),
+            catalysts: Vec::new(),
+            springs: Vec::new(),
+            experience: Vec::new(),
+            landings: vec![LandingRule::Normal; glowberry_data::BLOCKS.len()].into(),
             table: Table::vanilla(vanilla::extend),
             dispensers: Vec::new(),
             cauldron_exchanges: HashMap::new(),
             containers: Vec::new(),
         }
     }
-    pub fn register_landing(&mut self, block: BlockId, rule: LandingRule) {
-        match self.landings.binary_search_by_key(&block.0, |(id, _)| id.0) {
-            Ok(i) => self.landings[i].1 = rule,
-            Err(i) => self.landings.insert(i, (block, rule)),
+    /// Has the block bloom for a death nearby and spread sculk with its
+    /// experience. Its block entity has to be a sculk catalyst's.
+    pub fn register_catalyst(&mut self, block: BlockId) {
+        if !self.catalysts.contains(&block) {
+            self.catalysts.push(block);
         }
+    }
+
+    /// Has the block sicken and lift whoever is over it, as its
+    /// `potent_sulfur_state` says. Its block entity has to be potent
+    /// sulphur's.
+    pub fn register_spring(&mut self, block: BlockId) {
+        if !self.springs.contains(&block) {
+            self.springs.push(block);
+        }
+    }
+
+    pub fn register_experience(&mut self, block: BlockId, range: MiningExperience) {
+        match self
+            .experience
+            .binary_search_by_key(&block.0, |(id, _)| id.0)
+        {
+            Ok(i) => self.experience[i].1 = range,
+            Err(i) => self.experience.insert(i, (block, range)),
+        }
+    }
+
+    pub fn experience(&self, block: BlockId) -> Option<MiningExperience> {
+        let index = self
+            .experience
+            .binary_search_by_key(&block.0, |(id, _)| id.0)
+            .ok()?;
+        Some(self.experience[index].1)
+    }
+
+    pub fn register_landing(&mut self, block: BlockId, rule: LandingRule) {
+        self.landings[usize::from(block.0)] = rule;
     }
 
     pub fn landing(&self, state: BlockState) -> LandingRule {
         if super::upwards_icicle_tip(state) {
             return LandingRule::Stalagmite;
         }
-        self.landings
-            .binary_search_by_key(&state.block().0, |(id, _)| id.0)
-            .map_or(LandingRule::Normal, |i| self.landings[i].1)
+        self.landings[usize::from(state.block().0)]
     }
 
     /// Registers the inventory that machines can access on this block.

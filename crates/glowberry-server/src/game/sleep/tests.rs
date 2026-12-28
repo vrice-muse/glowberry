@@ -1,8 +1,5 @@
-use std::{
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use crate::world::wait::Wait;
+use std::{path::PathBuf, sync::Arc};
 
 use glowberry_anvil::{RuleValue, gamerules::find_rule};
 use glowberry_data::{custom_stat as stat, stat_type::CUSTOM};
@@ -419,6 +416,13 @@ fn refusals_preserve_or_set_spawn_and_occupancy() {
         .sleeping = Some(SITE);
     game.world
         .set_block(SITE, game.world.block(SITE).with(OCCUPIED, true).unwrap());
+    // Beside the bed it sleeps on, and the bed counts as taken.
+    refused(&mut game, &mut packets, "block.minecraft.bed.occupied");
+    assert_eq!(
+        game.entities.mob(villager).villager().unwrap().sleeping,
+        Some(SITE)
+    );
+    game.entities.put(villager, [8.5, 160.6875, 8.5]);
     game.use_respawn_block(0, SITE);
     assert!(
         game.entities
@@ -438,10 +442,9 @@ fn reconnect(dir: &TestWorld, uuid: Uuid) -> (Game, OutboundReceiver) {
     let mut game = new_game(dir);
     let (hello, packets) = joining(uuid, 1);
     game.begin_join(hello);
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut wait = Wait::new("the player");
     while game.online() == 0 {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
+        wait.on_world(&game.world);
         game.world.tick();
         game.finish_joins();
     }
@@ -809,7 +812,7 @@ fn a_villager_wakes_on_the_tick_after_its_bed_breaks() {
     let asleep = |game: &Game| game.entities.mob(slot).villager().unwrap().sleeping == Some(SITE);
     game.villager_goal(slot);
     assert!(asleep(&game));
-    let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+    let mut level = blocks!(game);
     level.set_block(SITE, block::AIR, flags::DEFAULT);
     let broken = asleep(&game);
     game.villager_goal(slot);
@@ -988,6 +991,10 @@ fn dying_far_from_home_resends_the_level_and_other_players() {
             load(&mut game, CHUNK);
             layout(&mut game, "open", block::RESPAWN_ANCHOR);
         }
+        for player in &mut game.players {
+            player.chunks.sent.insert(CHUNK);
+        }
+        game.sync_peers();
         game.use_respawn_block(0, SITE);
         game.teleport_player(0, [520.5, 160.0, 8.5], [0.0; 2], [false; 5]);
         game.views_changed = false;
@@ -995,6 +1002,9 @@ fn dying_far_from_home_resends_the_level_and_other_players() {
         while packets.try_recv().is_ok() {}
         while other.try_recv().is_ok() {}
         die(&mut game);
+        assert!(game.players[0].peers.is_empty());
+        game.players[0].chunks.sent.insert(CHUNK);
+        game.sync_peers();
         let player = &game.players[0];
         let neighbour = &game.players[1];
         let bodies: Vec<_> = std::iter::from_fn(|| packets.try_recv().ok()).collect();
@@ -1038,5 +1048,185 @@ fn dying_far_from_home_resends_the_level_and_other_players() {
         expect(&mut other, &play::RemoveEntities(&[player.entity_id]));
         expect(&mut other, &player.add_entity(game.player_entity_type));
     }
+    game.shutdown();
+}
+
+/// Replays the scoreboard probe's `sleep-clock` recording on whole ticks: the
+/// night skipped with the clock running, paused and stopped by the game rule,
+/// and through a storm. Start both counters at the probe's join.
+#[test]
+fn skipping_the_night_matches_vanilla_clock() {
+    let Some(path) = std::env::var_os("GLOWBERRY_SLEEP_CLOCK_TRACE") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(path).unwrap();
+    let mut lines = trace.lines();
+    let mut start = lines.next().unwrap().split('\t');
+    assert_eq!(start.next(), Some("join"), "record sleep-clock again");
+    let dir = TestWorld(std::env::temp_dir().join(format!("glowberry-clock-{}", Uuid::new_v4())));
+    let mut game = new_game(&dir);
+    game.world.tick_at(start.next().unwrap().parse().unwrap());
+    game.ticks = start.next().unwrap().parse().unwrap();
+    let mut packets = join(&mut game);
+    let clock_packets = |packets: &mut OutboundReceiver| {
+        std::iter::from_fn(|| packets.try_recv().ok())
+            .filter_map(|body| {
+                let mut r = glowberry_protocol::Reader::new(&body);
+                (r.varint().unwrap() == glowberry_data::packets::play::clientbound::SET_TIME)
+                    .then(|| r.bytes(r.remaining()).unwrap().to_vec())
+            })
+            .collect::<Vec<_>>()
+    };
+    let decode = |hex: &str| -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let mut scenario = "";
+    let mut expected = Vec::new();
+    for line in lines {
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields[0] {
+            "travel" => {
+                let dimension = match fields[1] {
+                    "the_nether" => Dimension::Nether,
+                    "overworld" => Dimension::Overworld,
+                    _ => panic!("{line}"),
+                };
+                game.change_dimension(0, dimension, HERE, None, false);
+            }
+            "scenario" => scenario = fields[1],
+            "setup" => crate::game::commands::console(&mut game, fields[1]),
+            "warmup" => {
+                for _ in 0..fields[1].parse::<u32>().unwrap() {
+                    game.tick();
+                }
+            }
+            "sleeping" => {
+                layout(&mut game, "open", block::RED_BED);
+                game.players[0].position = HERE;
+                game.use_respawn_block(0, SITE);
+                assert_eq!(game.players[0].sleep.bed.is_some().to_string(), fields[1]);
+                assert_eq!(clock_packets(&mut packets), expected, "{scenario} setup");
+                expected.clear();
+            }
+            "tick" => game.tick(),
+            "alice" if fields[1] == "clientbound/minecraft:set_time" => {
+                expected.push(decode(fields[2]));
+            }
+            "state" => {
+                let tick = fields[1];
+                let value = |key: &str| {
+                    fields
+                        .iter()
+                        .find_map(|f| f.strip_prefix(key)?.strip_prefix('='))
+                        .unwrap()
+                };
+                let world = &game.world;
+                let context = format!("{scenario} tick {tick}");
+                assert_eq!(
+                    world.game_time(),
+                    value("game").parse::<i64>().unwrap(),
+                    "{context}"
+                );
+                assert_eq!(world.day_time().to_string(), value("clock"), "{context}");
+                assert_eq!(world.sky_darken().to_string(), value("sky"), "{context}");
+                let rain = world.rain_level();
+                for (actual, key) in [(rain, "rain"), (world.thunder_level() * rain, "thunder")] {
+                    let expected: f32 = value(key).parse().unwrap();
+                    assert!((actual - expected).abs() < 1e-6, "{context} {key} {actual}");
+                }
+                assert_eq!(
+                    world.is_raining().to_string(),
+                    value("raining"),
+                    "{context}"
+                );
+                assert_eq!(
+                    world.is_thundering().to_string(),
+                    value("thundering"),
+                    "{context}"
+                );
+                assert_eq!(
+                    game.players[0].sleep.bed.is_some().to_string(),
+                    value("sleeping"),
+                    "{context}"
+                );
+                assert_eq!(clock_packets(&mut packets), expected, "{context}");
+                expected.clear();
+            }
+            _ => {}
+        }
+    }
+    assert!(!scenario.is_empty(), "no scenarios recorded");
+    game.shutdown();
+}
+
+fn saved_sleeper() -> (TestWorld, Uuid) {
+    let (dir, mut game, _packets) = plot();
+    game.world.set_day_time(18000);
+    game.use_respawn_block(0, SITE);
+    let id = game.players[0].uuid;
+    assert_eq!(game.players[0].sleep.bed, Some(SITE));
+    game.save_and_flush();
+    game.world.shutdown();
+    (dir, id)
+}
+
+#[test]
+fn a_full_server_leaves_the_rejected_sleepers_bed_occupied() {
+    let (dir, id) = saved_sleeper();
+    let mut game = new_game(&dir);
+    game.shared.config.max_players.set(1);
+    let (hello, _packets) = joining(id, 2);
+    game.begin_join(hello);
+    let _other = join(&mut game);
+    let mut wait = Wait::new("admission decision");
+    while !game.joining.is_empty() {
+        wait.on_world(&game.world);
+        game.world.tick();
+        game.finish_joins();
+    }
+    assert_eq!(game.online(), 1);
+    assert_eq!(game.world.block(SITE).get(OCCUPIED), Some(true));
+    game.shutdown();
+}
+
+#[test]
+fn a_sleeping_join_holds_the_exit_through_an_unload() {
+    let (dir, id) = saved_sleeper();
+    let mut game = open_game(&dir.0);
+    let (hello, _packets) = joining(id, 1);
+    game.begin_join(hello);
+    let mut wait = Wait::new("bed exit");
+    while !game.world.is_loading(CHUNK) {
+        wait.on_world(&game.world);
+        game.world.tick();
+        game.finish_joins();
+    }
+    load(&mut game, CHUNK);
+    game.unload_chunks();
+    assert!(game.world.loaded(CHUNK).is_some());
+    game.finish_joins();
+    assert_eq!(game.online(), 1);
+    assert_eq!(game.world.block(SITE).get(OCCUPIED), Some(false));
+    game.shutdown();
+}
+
+#[test]
+fn a_cross_dimension_respawn_precedes_sleep_progress() {
+    use glowberry_data::packets::play::clientbound as ids;
+    let (_dir, mut game, _sleeper) = plot();
+    let mut packets = join(&mut game);
+    game.world.set_day_time(18000);
+    game.use_respawn_block(0, SITE);
+    game.change_dimension(1, Dimension::Nether, HERE, None, false);
+    while packets.try_recv().is_ok() {}
+    game.finish_respawn(0, Dimension::Overworld, HERE, [0.; 2]);
+    let order: Vec<_> = std::iter::from_fn(|| packets.try_recv().ok())
+        .map(|body| glowberry_protocol::Reader::new(&body).varint().unwrap())
+        .filter(|&id| id == ids::RESPAWN || id == ids::SYSTEM_CHAT)
+        .collect();
+    assert_eq!(order, [ids::RESPAWN, ids::SYSTEM_CHAT]);
     game.shutdown();
 }

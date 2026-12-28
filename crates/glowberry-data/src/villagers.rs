@@ -2,7 +2,7 @@
 //! generator's `trade_set`, `villager_trade` and `timeline` folders.
 
 use crate::{
-    ItemId,
+    ItemId, TagKey,
     bake::gameplay::villagers::{schedule_data, trade_data},
 };
 
@@ -42,16 +42,16 @@ pub struct Cost {
 pub enum Modifier {
     None,
     /// Enchants as a table would at a level drawn from `min..=max`, from
-    /// these enchantment ids in their tag's order.
+    /// the enchantments of a tag, in its order.
     EnchantWithLevels {
         min: i32,
         max: i32,
-        options: &'static [u32],
+        options: TagKey,
         extra_cost: bool,
     },
     /// One enchantment from the list at a random level.
     EnchantRandomly {
-        options: &'static [u32],
+        options: TagKey,
         only_compatible: bool,
         extra_cost: bool,
     },
@@ -64,12 +64,12 @@ pub enum Modifier {
     /// One of these effects, with its duration in seconds.
     StewEffect(&'static [(&'static str, i32)]),
     Potion(&'static str),
-    RandomPotion(&'static [&'static str]),
+    RandomPotion(TagKey),
     /// A map to the nearest structure of a kind.
     ExplorationMap(MapTarget),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapTarget {
     pub structures: &'static [&'static str],
     pub decoration: &'static str,
@@ -87,9 +87,18 @@ pub enum Activity {
     Play,
 }
 
+impl Activity {
+    pub fn from_name(name: &str) -> Option<Self> {
+        crate::bake::gameplay::villagers::ACTIVITIES
+            .iter()
+            .find_map(|&(id, value)| (id == name).then_some(value))
+    }
+}
+
 /// The trade sets for levels 1 to 5 of a profession.
 pub fn trade_sets(profession: &str) -> Option<&'static [TradeSet; 5]> {
     trade_data()
+        .0
         .iter()
         .find(|(name, _)| *name == profession)
         .map(|(_, sets)| sets)
@@ -107,6 +116,140 @@ pub fn activity(day_time: i64, baby: bool) -> Activity {
         .find(|(start, _)| *start <= time)
         .or(schedule.last())
         .map_or(Activity::Idle, |(_, activity)| *activity)
+}
+
+pub(crate) const WANDERING_SETS: [&str; 3] = ["buying", "uncommon", "common"];
+
+/// Only the sets that differ from the baked ones. Trade and set files
+/// stay fixed until restart. Their tags can change on each reload.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Book {
+    pub files: std::sync::Arc<[File]>,
+    pub sets: Box<[Changed]>,
+}
+
+#[derive(PartialEq)]
+pub(crate) struct File {
+    pub path: Box<str>,
+    pub text: Option<Box<str>>,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct Changed {
+    pub profession: Box<str>,
+    pub level: usize,
+    pub sequence: Option<Box<str>>,
+    pub amount: u8,
+    pub trades: Box<[Index]>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(
+        dead_code,
+        reason = "only the pack loader makes one, and wasm leaves it out"
+    )
+)]
+pub(crate) enum Index {
+    Stock(u16),
+    Pack(u16),
+}
+
+pub enum Candidate {
+    Stock(&'static Trade),
+    Pack {
+        path: &'static str,
+        text: &'static str,
+    },
+}
+
+/// A draw keeps the generation it started with across map searches.
+/// The stock case holds exactly the old set pointer and list of trades.
+pub struct Pool(Choices);
+
+enum Choices {
+    Stock(&'static TradeSet, Vec<&'static Trade>),
+    Changed(Box<Selection>),
+}
+
+struct Selection {
+    book: &'static Book,
+    set: &'static Changed,
+    left: Vec<Index>,
+}
+
+impl Pool {
+    pub fn changed(&self) -> bool {
+        matches!(self.0, Choices::Changed(_))
+    }
+
+    pub fn sequence(&self) -> Option<&'static str> {
+        match &self.0 {
+            Choices::Stock(set, _) => set.sequence,
+            Choices::Changed(draw) => draw.set.sequence.as_deref(),
+        }
+    }
+
+    pub fn amount(&self) -> usize {
+        usize::from(match &self.0 {
+            Choices::Stock(set, _) => set.amount,
+            Choices::Changed(draw) => draw.set.amount,
+        })
+    }
+
+    pub fn remaining(&self) -> usize {
+        match &self.0 {
+            Choices::Stock(_, left) => left.len(),
+            Choices::Changed(draw) => draw.left.len(),
+        }
+    }
+
+    pub fn take(&mut self, at: usize) -> Candidate {
+        match &mut self.0 {
+            Choices::Stock(_, left) => Candidate::Stock(left.remove(at)),
+            Choices::Changed(draw) => match draw.left.remove(at) {
+                Index::Stock(id) => Candidate::Stock(&trade_data().1[usize::from(id)]),
+                Index::Pack(id) => {
+                    let file = &draw.book.files[usize::from(id)];
+                    Candidate::Pack {
+                        path: &file.path,
+                        text: file.text.as_deref().expect("visible trade"),
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn changed(profession: &str, level: usize) -> Option<(&'static Book, &'static Changed)> {
+    let book = crate::generation::current().trades?;
+    let set = book
+        .sets
+        .iter()
+        .find(|s| s.level == level && &*s.profession == profession)?;
+    Some((book, set))
+}
+
+pub fn needs_subject(profession: &str, level: usize) -> bool {
+    changed(profession, level).is_some_and(|(_, set)| {
+        set.trades
+            .iter()
+            .any(|index| matches!(index, Index::Pack(_)))
+    })
+}
+
+/// Zero-based level, or the position of a wandering trader's set.
+pub fn pool(profession: &str, level: usize) -> Option<Pool> {
+    if let Some((book, set)) = changed(profession, level) {
+        return Some(Pool(Choices::Changed(Box::new(Selection {
+            book,
+            set,
+            left: set.trades.to_vec(),
+        }))));
+    }
+    let set = trade_sets(profession)?.get(level)?;
+    Some(Pool(Choices::Stock(set, set.trades.to_vec())))
 }
 
 #[cfg(test)]

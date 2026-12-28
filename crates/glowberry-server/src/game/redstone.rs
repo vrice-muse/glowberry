@@ -8,27 +8,39 @@ pub(super) mod tests;
 
 use glowberry_data::{Aabb, property::Direction};
 use glowberry_protocol::{item::ItemStack, packets::block::BlockPos};
+use smallvec::SmallVec;
 
-use super::{GameMode, Player, projectiles::Shot};
+use super::{
+    GameMode, Player,
+    fixtures::{Blow, Force},
+    projectiles::Shot,
+};
 use crate::{
     block::{
-        BlockWorld, DirectionExt, Dispense, EntityView, dispense_slot, entered_tripwire,
-        hit_target, is_plate, is_target, is_tripwire, stepped_on,
+        BlockWorld, DirectionExt, Dispense, EntityView, Felt, dispense_slot, dispenser::Launch,
+        entered_tripwire, hit_target, is_plate, is_target, is_tripwire, stepped_on,
     },
-    entity::{Entities, arrow::Pickup, intersects, projectile},
+    entity::{Entities, Slot, arrow::Pickup, intersects, projectile},
+    world::vibrations::Cause,
 };
 
 #[cfg(test)]
 pub(super) use glowberry_block_updates::block::interact::builder;
 /// The players and entities, as blocks see them.
+#[derive(Clone, Copy)]
 pub struct Present<'a> {
     pub entities: &'a Entities,
     pub(super) players: &'a [Player],
 }
 
-fn ejection(
+/// How far a dispenser's throws stray from their line.
+const DISPENSER_SPREAD: f64 = 0.103365;
+
+/// Where a block throws an item from and how fast.
+pub(super) fn ejection(
     pos: BlockPos,
     facing: Direction,
+    spread: f64,
     mut draw: impl FnMut() -> f64,
 ) -> ([f64; 3], [f64; 3]) {
     let mut position = dispense_slot(pos, facing);
@@ -40,8 +52,45 @@ fn ejection(
     let step = facing.step().map(f64::from);
     let speed = draw() * 0.1 + 0.2;
     let velocity =
-        [step[0] * speed, 0.2, step[2] * speed].map(|centre| centre + 0.103365 * (draw() - draw()));
+        [step[0] * speed, 0.2, step[2] * speed].map(|centre| centre + spread * (draw() - draw()));
     (position, velocity)
+}
+
+/// The blocks a body reaches along one axis.
+fn span(bounds: &Aabb, axis: usize) -> std::ops::RangeInclusive<i32> {
+    (bounds.min[axis] + 1e-5).floor() as i32..=(bounds.max[axis] - 1e-5).floor() as i32
+}
+
+/// The blocks a body reaches into, and the one its feet are in.
+fn cells(bounds: &Aabb) -> impl Iterator<Item = BlockPos> + use<> {
+    let feet = bounds.min[1].floor() as i32;
+    let [xs, ys, zs] = [0, 1, 2].map(|axis| span(bounds, axis));
+    (feet.min(*ys.start())..=*ys.end()).flat_map(move |y| {
+        let zs = zs.clone();
+        xs.clone()
+            .flat_map(move |x| zs.clone().map(move |z| BlockPos::new(x, y, z)))
+    })
+}
+
+/// Steps on whatever a body stands on or reaches into.
+fn press_within(level: &mut BlockWorld<'_>, bounds: &Aabb, grounded: bool) {
+    // A plate is felt in the block the feet are in, a tripwire in any block
+    // the body reaches.
+    let feet = bounds.min[1].floor() as i32;
+    for pos in cells(bounds) {
+        let state = level.block(pos);
+        if pos.y == feet
+            && grounded
+            && let Some(stand) = level.behaviour(state).stood_on
+        {
+            stand(level, pos, state, bounds.min[1] - f64::from(pos.y));
+        }
+        if pos.y == feet && is_plate(state) {
+            stepped_on(level, pos, state);
+        } else if is_tripwire(state) {
+            entered_tripwire(level, pos, state);
+        }
+    }
 }
 
 impl EntityView for Present<'_> {
@@ -68,6 +117,10 @@ impl EntityView for Present<'_> {
         signal
     }
 
+    fn frame_signal(&self, at: BlockPos, face: Direction) -> Option<u8> {
+        self.entities.frame_signal(at, face)
+    }
+
     fn player_near(&self, pos: BlockPos, radius: i32) -> bool {
         self.players.iter().any(|player| {
             let [x, y, z] = player.position;
@@ -81,14 +134,17 @@ impl EntityView for Present<'_> {
         })
     }
 
-    fn count_in(&self, area: &Aabb, living: bool) -> u32 {
+    fn count_in(&self, area: &Aabb, felt: Felt) -> u32 {
+        if felt == Felt::Arrows {
+            return self.entities.count_in(area, felt);
+        }
         let players = self
             .players
             .iter()
             .filter(|player| player.game_mode != GameMode::Spectator)
             .filter(|player| intersects(area, &player.hitbox()))
             .count();
-        players as u32 + self.entities.count_in(area, living)
+        players as u32 + self.entities.count_in(area, felt)
     }
 }
 
@@ -96,50 +152,98 @@ impl super::Game {
     /// Presses the idle pressure plates that players and entities stand in,
     /// and the slack tripwire they touch.
     pub(super) fn step_on_plates(&mut self) {
+        if !self.world.has_step_triggers(&self.rules) {
+            self.world.blame(Cause::default());
+            return;
+        }
+        // In a frozen world only the players and what they are on.
+        let still = self.pace.is_still().then(|| self.player_mounts());
         let view = Present {
             entities: &self.entities,
             players: &self.players,
         };
-        let mut level =
-            BlockWorld::new(&mut self.world, &self.rules, &mut self.changes).with_entities(&view);
+        let mut level = blocks!(self);
+        let listening = level.world_mut().is_some_and(|world| world.listening());
         let players = view
             .players
             .iter()
             .filter(|player| player.game_mode != GameMode::Spectator)
-            .map(|player| (player.hitbox(), player.on_ground));
+            .map(|player| (player.hitbox(), player.on_ground, player.cause()));
         let entities = (0..view.entities.len()).filter_map(|index| {
             let slot = view.entities.at(index);
-            Some((view.entities.bounds(slot)?, view.entities.on_ground(slot)))
-        });
-        for (bounds, grounded) in players.chain(entities) {
-            let span = |axis: usize| {
-                (bounds.min[axis] + 1e-5).floor() as i32..=(bounds.max[axis] - 1e-5).floor() as i32
+            let waits = |mounts: &SmallVec<[Slot; 2]>| !mounts.contains(&view.entities.root(slot));
+            // Projectiles have pressed what they are in already.
+            if slot.is_projectile()
+                || view.entities.intangible(slot)
+                || still.as_ref().is_some_and(waits)
+            {
+                return None;
+            }
+            let cause = if listening {
+                super::shriekers::cause(view.entities, view.players, slot)
+            } else {
+                Cause::default()
             };
-            // A plate is felt in the block the feet are in, a tripwire in
-            // any block the body reaches.
-            let feet = bounds.min[1].floor() as i32;
-            for y in feet.min(*span(1).start())..=*span(1).end() {
-                for x in span(0) {
-                    for z in span(2) {
-                        let pos = BlockPos::new(x, y, z);
-                        let state = level.block(pos);
-                        if y == feet
-                            && grounded
-                            && let Some(stand) = level.behaviour(state).stood_on
-                        {
-                            stand(&mut level, pos, state, bounds.min[1] - f64::from(y));
-                        }
-                        if y == feet && is_plate(state) {
-                            stepped_on(&mut level, pos, state);
-                        } else if is_tripwire(state) {
-                            entered_tripwire(&mut level, pos, state);
-                        }
-                    }
+            Some((
+                view.entities.bounds(slot)?,
+                view.entities.on_ground(slot),
+                cause,
+            ))
+        });
+        for (bounds, grounded, cause) in players.chain(entities) {
+            if let Some(world) = level.world_mut() {
+                if !world.has_step_triggers_in(&self.rules, span(&bounds, 0), span(&bounds, 2)) {
+                    continue;
                 }
+                world.blame(cause);
+            }
+            press_within(&mut level, &bounds, grounded);
+        }
+        let effects = level.effects;
+        self.world.blame(Cause::default());
+        self.apply_effects(effects);
+    }
+
+    /// Presses the plates, wires and buttons around a projectile that was at
+    /// `before` when its turn began. It does so once it has got to where it is
+    /// going and before it hits anything there.
+    pub(super) fn press_in_flight(&mut self, slot: Slot, before: [f64; 3]) {
+        let Some(bounds) = self.entities.bounds(slot) else {
+            return;
+        };
+        let arrow = slot.pool() == crate::entity::ARROWS;
+        let (x, z) = (span(&bounds, 0), span(&bounds, 2));
+        if !(self.world).has_flight_triggers_in(&self.rules, x, z, arrow) {
+            return;
+        }
+        let (world, rules) = (&self.world, &self.rules);
+        if !cells(&bounds).any(|pos| {
+            let state = world.block(pos);
+            is_plate(state)
+                || is_tripwire(state)
+                || arrow && rules.behaviour(state).arrow_inside.is_some()
+        }) {
+            return;
+        }
+        // The blocks look for it where it is now.
+        let at = self.entities.identity(slot).2;
+        self.entities.file(slot, before, at);
+        let mut level = blocks!(self);
+        // The box of a wind charge reaches into the block below, so its feet
+        // don't say which plate it is in.
+        for pos in cells(&bounds) {
+            let state = level.block(pos);
+            if is_plate(state) {
+                stepped_on(&mut level, pos, state);
+            } else if is_tripwire(state) {
+                entered_tripwire(&mut level, pos, state);
+            } else if arrow && let Some(enter) = level.behaviour(state).arrow_inside {
+                enter(&mut level, pos, state);
             }
         }
         let effects = level.effects;
         self.apply_effects(effects);
+        self.entities.file(slot, at, before);
     }
 
     /// Tells the comparators beside each container whose contents changed.
@@ -148,7 +252,7 @@ impl super::Game {
             return;
         }
         let mut changed = std::mem::take(&mut self.world.container_changes);
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         for pos in changed.drain(..) {
             crate::block::display::changed(&mut level, pos);
         }
@@ -157,49 +261,85 @@ impl super::Game {
         self.apply_effects(effects);
     }
 
-    /// Projectiles tilt dripleaves and pulse targets. Burning arrows can also ignite a dry block.
+    /// Projectiles tilt dripleaves, pulse targets and run each block's own
+    /// projectile-hit behaviour. Burning arrows can also ignite a dry block.
     pub(super) fn hit_target_block(
         &mut self,
-        pos: BlockPos,
+        (pos, face): (BlockPos, Direction),
         point: [f64; 3],
         duration: u32,
         burning: bool,
-        projectile: (&str, u128),
+        projectile: (crate::block::ProjectileKind, &str, u128),
+    ) -> Option<u8> {
+        self.hit_target_block_with((pos, face), point, duration, burning, projectile, None)
+    }
+
+    /// Runs the struck block's projectile reaction immediately while deferring
+    /// any resulting item drops into `deferred_drops`.
+    pub(super) fn hit_target_block_deferring_drops(
+        &mut self,
+        (pos, face): (BlockPos, Direction),
+        point: [f64; 3],
+        duration: u32,
+        burning: bool,
+        projectile: (crate::block::ProjectileKind, &str, u128),
+        deferred_drops: &mut Vec<crate::block::Effect>,
+    ) -> Option<u8> {
+        self.hit_target_block_with(
+            (pos, face),
+            point,
+            duration,
+            burning,
+            projectile,
+            Some(deferred_drops),
+        )
+    }
+
+    fn hit_target_block_with(
+        &mut self,
+        (pos, face): (BlockPos, Direction),
+        point: [f64; 3],
+        duration: u32,
+        burning: bool,
+        projectile: (crate::block::ProjectileKind, &str, u128),
+        deferred_drops: Option<&mut Vec<crate::block::Effect>>,
     ) -> Option<u8> {
         let mut score = None;
         let state = self.world.block(pos);
-        if state.block() == glowberry_data::block::DECORATED_POT.block() {
-            let (kind, owner) = projectile;
-            let rules = self.world.game_rules();
-            if !rules.get_bool("minecraft:projectiles_can_break_blocks", true)
-                || !glowberry_data::tags::entity_type::IMPACT_PROJECTILES
-                    .contains(glowberry_data::EntityTypeId::from_name(kind)?.0)
-                || (!rules.get_bool("minecraft:mob_griefing", true)
-                    && self.entities.find_mob_by_uuid(owner).is_some())
-                || self
-                    .players
-                    .iter()
-                    .position(|p| p.uuid.as_u128() == owner)
-                    .is_some_and(|i| {
-                        !self.players[i].game_mode.may_build() || self.spawn_protects(i, pos)
-                    })
-            {
-                return None;
-            }
-        }
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let (kind, name, owner) = projectile;
+        let shooter = self.players.iter().position(|p| p.uuid.as_u128() == owner);
+        let may_break = !((!self
+            .world
+            .game_rules()
+            .get_bool("minecraft:mob_griefing", true)
+            && self.entities.find_mob_by_uuid(owner).is_some())
+            || shooter.is_some_and(|i| {
+                !self.players[i].game_mode.may_build() || self.spawn_protects(i, pos)
+            }));
+        let hit = crate::block::ProjectileHit {
+            face,
+            point,
+            entity_type: glowberry_data::EntityTypeId::from_name(name),
+            kind,
+            may_break,
+            shooter: shooter.map(|i| self.players[i].entity_id),
+        };
+        let mut level = blocks!(self);
         if burning && crate::block::interactions::lightable(state) {
             let lit = state.with(glowberry_data::property::LIT, true).unwrap();
             level.set_block(pos, lit, crate::block::flags::DEFAULT);
-        } else if let Some(hit) = level.behaviour(state).projectile_hit {
-            hit(&mut level, pos, state);
+        } else if let Some(on_hit) = level.behaviour(state).projectile_hit {
+            on_hit(&mut level, pos, state, hit);
         } else if is_target(state) {
             score = Some(hit_target(&mut level, pos, state, point, duration));
         } else {
             return None;
         }
         let effects = level.effects;
-        self.apply_effects(effects);
+        match deferred_drops {
+            Some(out) => self.apply_effects_deferring_drops(effects, out),
+            None => self.apply_effects(effects),
+        }
         score
     }
 
@@ -210,20 +350,20 @@ impl super::Game {
             Dispense::TryVehicle(slot, one) => {
                 let pulse = crate::block::dispenser::Pulse { pos, facing, slot };
                 let vehicle = self.container_vehicle(crate::block::relative(pos, facing));
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
-                if let Some(vehicle) = vehicle {
-                    if self.entities.cargo_mut(vehicle).insert(&one) == 1 {
-                        pulse.transferred(&mut level);
-                    }
-                } else {
-                    pulse.drop(&mut level, &one);
+                let taken =
+                    vehicle.map(|vehicle| self.entities.cargo_mut(vehicle).insert(&one) == 1);
+                let mut level = blocks!(self);
+                match taken {
+                    Some(true) => pulse.transferred(&mut level),
+                    Some(false) => {}
+                    None => pulse.drop(&mut level, &one),
                 }
                 let effects = level.effects;
                 self.apply_effects(effects);
             }
             Dispense::Finish(slot, pending) => {
                 let pulse = crate::block::dispenser::Pulse { pos, facing, slot };
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                let mut level = blocks!(self);
                 pulse.complete(&mut level, pending);
                 let effects = level.effects;
                 self.apply_effects(effects);
@@ -232,7 +372,7 @@ impl super::Game {
                 let pulse = crate::block::dispenser::Pulse { pos, facing, slot };
                 let success =
                     self.dispenser_target(crate::block::relative(pos, facing), target, &stack);
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                let mut level = blocks!(self);
                 pulse.resume(&mut level, &stack, target, next, success);
                 let effects = level.effects;
                 self.apply_effects(effects);
@@ -253,16 +393,27 @@ impl super::Game {
                 self.launch_boat(boat, &stack);
             }
             Dispense::Release(at, stack) => self.release_bucket(at, &stack),
+            Dispense::Stand(cell, stack) => {
+                let yaw = match facing {
+                    Direction::South => 0.,
+                    Direction::West => 90.,
+                    Direction::North => 180.,
+                    _ => 270.,
+                };
+                let [x, y, z] = [cell.x, cell.y, cell.z].map(f64::from);
+                self.dispense_stand(&stack, [x + 0.5, y, z + 0.5], yaw);
+            }
             Dispense::Cart(at, stack) => {
                 if let Some(mut cart) =
-                    crate::entity::cart::Cart::from_item(&stack, at, self.world.block(at))
+                    crate::entity::cart::Cart::from_item(&stack, at, self.world.block(at), false)
                 {
                     // A dispenser places the axle an eighth of a block past the centre.
                     for i in [0, 2] {
                         cart.pos[i] += step[i] * 0.125;
                     }
                     cart.sync.base = cart.pos;
-                    self.spawn_cart(cart);
+                    let at = cart.pos;
+                    self.spawn_cart(cart, at);
                 }
             }
             Dispense::Craft { stack, try_vehicle } => {
@@ -276,8 +427,9 @@ impl super::Game {
                 if left == 0 {
                     return;
                 }
-                let (position, velocity) =
-                    ejection(pos, facing, || self.world.block_random.next_double());
+                let (position, velocity) = ejection(pos, facing, DISPENSER_SPREAD, || {
+                    self.world.block_random.next_double()
+                });
                 #[cfg(test)]
                 if let Some(trace) = &mut self.world.trace {
                     trace.push(crate::world::Traced::Eject(
@@ -292,14 +444,15 @@ impl super::Game {
                     .iter()
                     .position(|&d| d == facing)
                     .unwrap();
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                let mut level = blocks!(self);
                 level.level_event(None, 1049, pos, 0);
                 level.level_event(None, 2010, pos, face as i32);
                 let effects = level.effects;
                 self.apply_effects(effects);
             }
             Dispense::Drop(stack) => {
-                let (position, velocity) = ejection(pos, facing, || self.rng.next_f64());
+                let (position, velocity) =
+                    ejection(pos, facing, DISPENSER_SPREAD, || self.rng.next_f64());
                 self.spawn_item(position, velocity, stack, 0, None);
             }
             Dispense::Shoot(ammunition) => {
@@ -312,38 +465,67 @@ impl super::Game {
                         + step[i] * launch.scale
                         + launch.offset[i]
                 });
-                if ammunition.item().name() == "minecraft:fire_charge" {
-                    // Unlike a blaze the dispenser starts the charge at full speed.
-                    let velocity =
-                        projectile::launch(step, launch.power, launch.uncertainty, &mut self.rng);
-                    let slot = self.launch_small_fireball((0, 0), position, velocity);
-                    self.entities.fireball_mut(slot).velocity = velocity;
-                    return;
-                }
-                let ty = if ammunition.item().name() == projectile::ROCKET.name {
-                    &projectile::ROCKET
-                } else {
-                    projectile::Thrown::from_item(ammunition.item())
-                        .map_or(&projectile::ARROW, |kind| kind.projectile())
-                };
-                self.launch_projectile(
-                    ty,
-                    Shot {
-                        owner: (0, 0),
-                        position,
-                        direction: step,
-                        inherited: [0.; 3],
-                        speed: launch.power,
-                        spread: launch.uncertainty,
-                        base_damage: 2.0,
-                        critical: false,
-                        pickup: Pickup::Allowed,
-                        ammunition,
-                        weapon: ItemStack::EMPTY,
-                    },
+                self.shoot_ammunition(
+                    (0, 0),
+                    position,
+                    facing,
+                    launch,
+                    Pickup::Allowed,
+                    &ammunition,
                 );
             }
         }
+    }
+
+    /// Shoots an item from `position` as fast as a dispenser would.
+    pub(super) fn shoot_ammunition(
+        &mut self,
+        owner: (i32, u128),
+        position: [f64; 3],
+        facing: Direction,
+        launch: Launch,
+        pickup: Pickup,
+        ammunition: &ItemStack,
+    ) {
+        let step = facing.step().map(f64::from);
+        if ammunition.item().name() == "minecraft:fire_charge" {
+            // Unlike a blaze the dispenser starts the charge at full speed.
+            let velocity =
+                projectile::launch(step, launch.power, launch.uncertainty, &mut self.rng);
+            let slot = self.launch_small_fireball(owner, position, velocity);
+            self.entities.fireball_mut(slot).velocity = velocity;
+            return;
+        }
+        let ammunition = ammunition.with_count(1);
+        let trident = ammunition.item().name() == projectile::TRIDENT.name;
+        let ty = if trident {
+            &projectile::TRIDENT
+        } else if ammunition.item().name() == projectile::ROCKET.name {
+            &projectile::ROCKET
+        } else {
+            projectile::Thrown::from_item(ammunition.item())
+                .map_or(&projectile::ARROW, |kind| kind.projectile())
+        };
+        self.launch_projectile(
+            ty,
+            Shot {
+                owner,
+                position,
+                direction: step,
+                inherited: [0.; 3],
+                speed: launch.power,
+                spread: launch.uncertainty,
+                base_damage: 2.0,
+                critical: false,
+                pickup,
+                weapon: if trident {
+                    ammunition.clone()
+                } else {
+                    ItemStack::EMPTY
+                },
+                ammunition,
+            },
+        );
     }
 
     /// Carries every block a piston is moving half a block on, or sets it
@@ -353,6 +535,12 @@ impl super::Game {
             return;
         }
         let mut moving = std::mem::take(&mut self.world.moving_blocks);
+        // The entities move meanwhile, so blocks can't ask about them until the end.
+        let landing = if self.entities.has_frames() {
+            moving.clone()
+        } else {
+            Vec::new()
+        };
         let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
         let mut pushes = piston::Pushes::default();
         let mut frames = smallvec::SmallVec::<[_; 4]>::new();
@@ -371,9 +559,18 @@ impl super::Game {
         moving.append(&mut self.world.moving_blocks);
         self.world.moving_blocks = moving;
         for frame in frames {
-            self.hit_wall_entity(frame, false, true);
+            self.knock(frame, Blow::of(Force::Shove));
         }
         self.apply_effects(effects);
+        if !landing.is_empty() {
+            self.edit_blocks(|level| {
+                for pos in landing {
+                    if level.moving_block(pos).is_none() {
+                        crate::block::redstone::notify_comparators(level, pos);
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -381,50 +578,17 @@ impl super::Game {
 impl super::Game {
     /// Summons what a layout asks for, as the probe's `summon` does.
     pub(super) fn summon_for_trace(&mut self, kind: &str, position: [f64; 3], nbt: &str) {
-        if !matches!(kind, "arrow" | "wind_charge" | "item") {
-            let data = if nbt.is_empty() {
-                Default::default()
-            } else {
-                super::commands::saved_compound(nbt).unwrap()
-            };
-            if kind == "lightning_bolt" {
-                self.strike(position, data.bool("visual").unwrap_or(false), None);
-            } else {
-                self.summon(&format!("minecraft:{kind}"), position, data)
-                    .unwrap();
-            }
-            return;
-        }
-        if matches!(kind, "arrow" | "wind_charge") {
-            let motion = &nbt[nbt.find("Motion:[").expect("the projectile's motion") + 8..];
-            let mut motion = motion
-                .split([',', ']'])
-                .map(|part| part.trim_end_matches('d').parse::<f64>().unwrap());
-            let velocity = std::array::from_fn(|_| motion.next().unwrap());
-            if kind == "wind_charge" {
-                let nbt = glowberry_nbt::Compound::new()
-                    .with("Motion", velocity.map(glowberry_nbt::Tag::Double).to_vec());
-                self.summon("minecraft:wind_charge", position, nbt).unwrap();
-                return;
-            }
-            let mut arrow =
-                crate::entity::arrow::Arrow::new(crate::host::uuid().as_u128(), position, velocity);
-            arrow.id = self.next_entity_id;
-            self.next_entity_id += 1;
-            self.entities.add_arrow(arrow);
-            return;
-        }
-        assert_eq!(kind, "item", "the harness only summons items and arrows");
-        let field = |key: &str| {
-            let rest = &nbt[nbt.find(key).expect("the item's NBT") + key.len()..];
-            rest.trim_start_matches('"')
-                .split(['"', ',', '}'])
-                .next()
-                .unwrap()
+        let data = if nbt.is_empty() {
+            Default::default()
+        } else {
+            super::commands::saved_compound(nbt).unwrap()
         };
-        let item = glowberry_data::ItemId::from_name(field("id:")).expect("a known item");
-        let stack = ItemStack::new(item, field("count:").parse().unwrap(), None);
-        self.spawn_item(position, [0.0; 3], stack, 0, None);
+        if kind == "lightning_bolt" {
+            self.strike(position, data.bool("visual").unwrap_or(false), None);
+        } else {
+            self.summon(&format!("minecraft:{kind}"), position, data)
+                .unwrap();
+        }
     }
 
     /// The moving piston blocks in a layout's bounds, as the probe lists them.
@@ -497,9 +661,7 @@ impl super::Game {
                             }
                         }
                         if item.stack.item().name().ends_with("shulker_box") {
-                            use crate::block_entity::{StorageBlockEntity, StorageKind};
-                            let mut storage = StorageBlockEntity::new(StorageKind::ShulkerBox);
-                            storage.unpack_item(&item.stack);
+                            let storage = crate::block::placed::unpack_shulker(&item.stack);
                             if let Some(extra) = storage.extra {
                                 if let Some(name) = extra.str("CustomName") {
                                     write!(line, " name={name}").unwrap();

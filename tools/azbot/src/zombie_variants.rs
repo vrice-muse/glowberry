@@ -51,8 +51,12 @@ async fn check(bot: &Client) -> eyre::Result<()> {
         bot.write_command_packet("effect give @s instant_health 1 3");
         bot.write_command_packet("tp @s 8.5 -60 8.5");
         bot.wait_ticks(15).await;
-        let distance = if kind == "husk" { 1 } else { 2 };
-        bot.write_command_packet(&format!(r#"summon {kind} ~ ~ ~{distance} {{attributes:[{{id:"minecraft:movement_speed",base:0.0d}}]}}"#));
+        // Summoning with data leaves out the usual weapon.
+        let (distance, gear) = match kind {
+            "husk" => (1, ""),
+            _ => (2, "equipment:{mainhand:{id:bow}},"),
+        };
+        bot.write_command_packet(&format!(r#"summon {kind} ~ ~ ~{distance} {{{gear}attributes:[{{id:"minecraft:movement_speed",base:0.0d}}]}}"#));
         wait_for(bot, &format!("missing {kind} effect"), || {
             Ok(bot.component::<ActiveEffects>()?.get(effect).is_some())
         })
@@ -76,12 +80,16 @@ async fn check(bot: &Client) -> eyre::Result<()> {
     bot.write_command_packet(
         r#"summon drowned 8.5 -62 12.5 {equipment:{mainhand:{id:"minecraft:trident",count:1}}}"#,
     );
-    wait_for(bot, "no thrown trident", || {
-        Ok(bot
-            .nearest_entity_by::<(), With<Trident>>(|_| true)?
-            .is_some())
-    })
-    .await?;
+    // It notices the bot on a random roll, then takes two seconds to draw.
+    let mut ticks = 0;
+    while bot
+        .nearest_entity_by::<(), With<Trident>>(|_| true)?
+        .is_none()
+    {
+        eyre::ensure!(ticks < 400, "no thrown trident");
+        bot.wait_ticks(2).await;
+        ticks += 2;
+    }
     println!("Observed Hunger, Poison, shearing, Weakness and a thrown trident");
     Ok(())
 }

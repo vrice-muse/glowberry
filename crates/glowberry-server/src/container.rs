@@ -879,31 +879,29 @@ impl OpenContainer {
         taken
     }
 
-    /// Whether the container block(s) are still valid and within reach (8
-    /// blocks). A merchant's trader is checked by the game thread, which
-    /// can see entities.
-    pub fn still_valid(&self, player_pos: [f64; 3], world: &World) -> bool {
+    /// Open menus allow four extra blocks beyond the player's interaction range.
+    pub fn still_valid(&self, actor: &crate::block::Actor<'_>, world: &World) -> bool {
+        let near = |pos| actor.within_block_range(pos, 4.);
         match &self.kind {
             ContainerKind::Lectern { pos, .. } => {
                 let state = world.block(*pos);
                 state.block().name() == "minecraft:lectern"
                     && state.get(glowberry_data::property::HAS_BOOK) == Some(true)
-                    && within_reach(player_pos, *pos)
+                    && near(*pos)
             }
             ContainerKind::Merchant(_) => true,
             ContainerKind::Workstation(station) => {
-                within_reach(player_pos, station.pos)
+                near(station.pos)
                     && StationKind::at(world.block(station.pos).block().name())
                         == Some(station.kind)
             }
             ContainerKind::Furnace { block, kind, .. } => {
                 world.open_inventories.contains(*block)
                     && world.block(block.pos).block().name() == kind.id()
-                    && within_reach(player_pos, block.pos)
+                    && near(block.pos)
             }
             ContainerKind::CraftingTable { pos, .. } => {
-                world.block(*pos).block().name() == "minecraft:crafting_table"
-                    && within_reach(player_pos, *pos)
+                world.block(*pos).block().name() == "minecraft:crafting_table" && near(*pos)
             }
             ContainerKind::Storage {
                 kind,
@@ -921,7 +919,7 @@ impl OpenContainer {
                     let pos = block.pos;
                     world.open_inventories.contains(block)
                         && StorageKind::menu_for(state.block()) == Some(*kind)
-                        && within_reach(player_pos, pos)
+                        && near(pos)
                         && (*kind == StorageKind::EnderChest
                             || world
                                 .block_entity(pos)
@@ -1046,13 +1044,6 @@ pub fn container_sound_pos(
             f64::from(primary.z) + 0.5,
         ]
     }
-}
-
-pub fn within_reach(player_pos: [f64; 3], pos: BlockPos) -> bool {
-    let dx = player_pos[0] - (f64::from(pos.x) + 0.5);
-    let dy = player_pos[1] - (f64::from(pos.y) + 0.5);
-    let dz = player_pos[2] - (f64::from(pos.z) + 0.5);
-    dx * dx + dy * dy + dz * dz <= 64.0
 }
 
 /// Maps a 36-slot player inventory section starting at `base` to `Inventory`
@@ -1506,7 +1497,17 @@ impl<S: BlockEntityStore> MenuSlots for StorageView<'_, S> {
             for range in [4..5, 3..4, 0..3] {
                 if self.accepts(range.start, &moving) {
                     accepted = true;
-                    if move_into(self, &mut moving, range, false) {
+                    if range.start == 0 {
+                        // Each empty bottle slot takes just one from the stack.
+                        for slot in range {
+                            if moving.is_empty() {
+                                break;
+                            }
+                            if self.get(slot).is_empty() {
+                                self.set(slot, crate::inventory::take(&mut moving, 1));
+                            }
+                        }
+                    } else if move_into(self, &mut moving, range, false) {
                         break;
                     }
                 }
@@ -1521,7 +1522,16 @@ impl<S: BlockEntityStore> MenuSlots for StorageView<'_, S> {
             }
         } else {
             // Player inventory -> chest fills forwards from slot 0.
-            move_into(self, &mut moving, 0..n, false);
+            let moved = move_into(self, &mut moving, 0..n, false);
+            if !moved && self.store.mount().is_some() {
+                let split = n + 27;
+                let target = if slot < split {
+                    split..n + PLAYER_SLOTS
+                } else {
+                    n..split
+                };
+                move_into(self, &mut moving, target, false);
+            }
         }
         self.set(slot, moving);
     }
@@ -1721,7 +1731,21 @@ mod tests {
         assert_eq!(inventory.slot(36).count(), 64);
         assert!(store.0.items[furnace::FUEL].is_empty());
         assert_eq!(store.0.items[furnace::OUTPUT].count(), 1);
+
+        inventory.set_slot(9, ItemStack::EMPTY);
+        inventory.set_slot(44, ItemStack::EMPTY);
+        store.0.set_slot(furnace::OUTPUT, stack("iron_ingot", 5));
+        for (start, end, left) in [(62, 62, 5), (59, 64, 0)] {
+            menu.carried = stack("iron_ingot", start);
+            let gather = make_click(7, menu.sync.state_id, ContainerInput::PickupAll, 3, 0);
+            let result = menu.click(&mut inventory, &mut store, &gather, &mut |_| {});
+            assert_eq!(menu.carried.count(), end);
+            assert_eq!(store.0.items[furnace::OUTPUT].count(), left);
+            assert_eq!(result.furnace, (left == 0).then_some(pos));
+        }
     }
+
+    mod clicks;
 
     #[test]
     fn crafting_table_shift_click_crafts_all_and_close_returns_grid() {

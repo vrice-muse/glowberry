@@ -8,12 +8,14 @@ use uuid::Uuid;
 use crate::{
     Clientbound, DecodeError, Text, WriteExt,
     item::{ItemStack, StackCodec},
+    nbt::{Compound, Tag},
     packets::{
         block::{
-            BlockPos, Hand, PickItemFromBlock, PickItemFromEntity, PlayerAction, PlayerInput,
-            UseItem, UseItemOn,
+            self, BlockPos, Hand, JigsawGenerate, PickItemFromBlock, PickItemFromEntity,
+            PlayerAction, PlayerInput, SetCommandBlock, SetJigsawBlock, SetStructureBlock, UseItem,
+            UseItemOn,
         },
-        common::{Payload, read_payload},
+        common::{PackAnswer, Payload, read_click, read_cookie, read_payload},
         config::{ClientInformation, MainHand},
         inventory::{
             ContainerClick, ContainerClose, PlaceRecipe, RecipeBookChangeSettings,
@@ -26,9 +28,24 @@ use crate::{
 
 pub use crate::packets::{entity::*, survival::*};
 
+pub struct SetCamera(pub i32);
+
+impl Clientbound for SetCamera {
+    const ID: i32 = clientbound::SET_CAMERA;
+
+    fn write(&self, out: &mut BytesMut) {
+        out.put_varint(self.0);
+    }
+}
+
 #[derive(Debug)]
 pub enum Serverbound {
     AcceptTeleportation(i32),
+    ClientTickEnd,
+    /// The latest subscription list replaces the previous one.
+    DebugSubscriptions {
+        tick_chart: bool,
+    },
     MovePlayer(MovePlayer),
     MoveVehicle(VehiclePosition, bool),
     Chat(Box<ChatInput>),
@@ -47,6 +64,20 @@ pub enum Serverbound {
     PlayerLoaded,
     ClientInformation(ClientInformation),
     SetCreativeModeSlot(SetCreativeModeSlot),
+    SetCommandBlock(SetCommandBlock),
+    SetStructureBlock(Box<SetStructureBlock>),
+    SetJigsawBlock(Box<SetJigsawBlock>),
+    TestInstance(Box<block::InstanceEdit>),
+    SetTestBlock {
+        pos: BlockPos,
+        mode: glowberry_data::property::TestBlockAction,
+        message: String,
+    },
+    TagQuery {
+        transaction: i32,
+        target: QueryTarget,
+    },
+    JigsawGenerate(JigsawGenerate),
     SetCommandMinecart {
         entity: i32,
         command: String,
@@ -89,11 +120,15 @@ pub enum Serverbound {
     UseItem(UseItem),
     PickItemFromBlock(PickItemFromBlock),
     PickItemFromEntity(PickItemFromEntity),
+    SpectatorAction(Option<i32>),
+    TeleportToEntity(Uuid),
     Attack(i32),
     Punch,
     Interact {
         entity_id: i32,
         hand: Hand,
+        /// Where the crosshair meets the entity, from its feet.
+        location: [f64; 3],
         secondary: bool,
     },
     PlayerInput(PlayerInput),
@@ -105,8 +140,16 @@ pub enum Serverbound {
     /// `player_command`: sprinting, leaving a bed, opening a mount's
     /// inventory and so on.
     PlayerCommand(PlayerCommand),
+    /// `change_game_mode`: selection from the game mode switcher.
+    ChangeGameMode(GameMode),
+    /// `change_difficulty`: requested difficulty id.
+    ChangeDifficulty(u8),
+    /// `lock_difficulty`: lock or unlock the world's difficulty.
+    LockDifficulty(bool),
+    /// `set_game_rule`: authorised client updates to one or more game rules.
+    SetGameRule(Vec<(String, String)>),
     /// `client_command`: the death screen's respawn button, or a request
-    /// for statistics.
+    /// for statistics or game rules.
     ClientCommand(ClientCommand),
     PlaceRecipe(PlaceRecipe),
     RecipeBookChangeSettings(RecipeBookChangeSettings),
@@ -114,6 +157,9 @@ pub enum Serverbound {
     /// by display id.
     RecipeBookSeenRecipe(i32),
     SeenAdvancements(Option<String>),
+    ResourcePack(PackAnswer),
+    /// Nobody asks for cookies yet, so only its shape is checked.
+    CookieResponse,
     ModList,
     CustomPayload {
         channel: String,
@@ -132,6 +178,32 @@ pub struct MovePlayer {
 }
 
 impl Serverbound {
+    /// Whether vanilla takes this for a sign of life from the player. Moving
+    /// and using a block are too, but only the game can tell whether a report
+    /// moved them or a click was in reach.
+    pub fn is_activity(&self) -> bool {
+        matches!(
+            self,
+            Self::Attack(_)
+                | Self::Chat(_)
+                | Self::ChatCommand(_)
+                | Self::ClientCommand(_)
+                | Self::ContainerButtonClick { .. }
+                | Self::ContainerClick(_)
+                | Self::Interact { .. }
+                | Self::PlaceRecipe(_)
+                | Self::PlayerAction(_)
+                | Self::PlayerCommand(_)
+                | Self::PlayerInput(_)
+                | Self::Punch
+                | Self::SetCarriedItem(_)
+                | Self::SignUpdate { .. }
+                | Self::SignedCommand(_)
+                | Self::SpectatorAction(_)
+                | Self::UseItem(_)
+        )
+    }
+
     pub fn decode(body: &[u8]) -> Result<Self, DecodeError> {
         Self::decode_play(body, false)
     }
@@ -151,12 +223,24 @@ impl Serverbound {
             serverbound::MOVE_VEHICLE => {
                 let position = position()?;
                 let rotation = [r.f32()?, r.f32()?];
-                if position.iter().any(|v| !v.is_finite() || v.abs() > 3.0e7)
+                if position.iter().any(|v| !v.is_finite())
                     || rotation.iter().any(|v| !v.is_finite())
                 {
                     return Err(DecodeError::Invalid("invalid vehicle movement"));
                 }
                 Self::MoveVehicle(VehiclePosition { position, rotation }, r.bool()?)
+            }
+            serverbound::CLIENT_TICK_END => Self::ClientTickEnd,
+            serverbound::DEBUG_SUBSCRIPTION_REQUEST => {
+                let count = r.varint()?;
+                if !(0..=256).contains(&count) {
+                    return Err(DecodeError::Invalid("invalid debug subscription count"));
+                }
+                let mut tick_chart = false;
+                for _ in 0..count {
+                    tick_chart |= r.varint()? == 0;
+                }
+                Self::DebugSubscriptions { tick_chart }
             }
             serverbound::MOVE_PLAYER_POS => {
                 let position = Some(position()?);
@@ -218,6 +302,41 @@ impl Serverbound {
             serverbound::CLIENT_INFORMATION => {
                 Self::ClientInformation(ClientInformation::read(&mut r)?)
             }
+            serverbound::SET_COMMAND_BLOCK => Self::SetCommandBlock(SetCommandBlock::read(&mut r)?),
+            serverbound::SET_STRUCTURE_BLOCK => {
+                Self::SetStructureBlock(Box::new(SetStructureBlock::read(&mut r)?))
+            }
+            serverbound::TEST_INSTANCE_BLOCK_ACTION => {
+                Self::TestInstance(Box::new(block::InstanceEdit::read(&mut r)?))
+            }
+            serverbound::SET_TEST_BLOCK => {
+                use glowberry_data::property::TestBlockAction::*;
+                let pos = BlockPos::read(&mut r)?;
+                let mode = match r.varint()? {
+                    0 => Start,
+                    1 => Log,
+                    2 => Fail,
+                    3 => Accept,
+                    _ => return Err(DecodeError::Invalid("unknown test block mode")),
+                };
+                Self::SetTestBlock {
+                    pos,
+                    mode,
+                    message: r.string(32767)?.to_owned(),
+                }
+            }
+            serverbound::BLOCK_ENTITY_TAG_QUERY => Self::TagQuery {
+                transaction: r.varint()?,
+                target: QueryTarget::Block(BlockPos::read(&mut r)?),
+            },
+            serverbound::ENTITY_TAG_QUERY => Self::TagQuery {
+                transaction: r.varint()?,
+                target: QueryTarget::Entity(r.varint()?),
+            },
+            serverbound::SET_JIGSAW_BLOCK => {
+                Self::SetJigsawBlock(Box::new(SetJigsawBlock::read(&mut r)?))
+            }
+            serverbound::JIGSAW_GENERATE => Self::JigsawGenerate(JigsawGenerate::read(&mut r)?),
             serverbound::SET_COMMAND_MINECART => Self::SetCommandMinecart {
                 entity: r.varint()?,
                 command: r.string(32767)?.to_owned(),
@@ -258,21 +377,19 @@ impl Serverbound {
                 Self::PickItemFromEntity(PickItemFromEntity::read(&mut r)?)
             }
             serverbound::PUNCH => Self::Punch,
+            serverbound::SPECTATOR_ACTION => Self::SpectatorAction(match r.varint()? {
+                0 => None,
+                encoded => Some(encoded.wrapping_sub(1)),
+            }),
+            serverbound::TELEPORT_TO_ENTITY => Self::TeleportToEntity(r.uuid()?),
             serverbound::ATTACK => Self::Attack(r.varint()?),
             serverbound::INTERACT => {
                 let entity_id = r.varint()?;
                 let hand = Hand::read(&mut r)?;
-                // The interaction position is only needed for position-specific actions.
-                let prefix = r.u8()?;
-                if prefix != 0 {
-                    r.bytes(5)?;
-                    if prefix & 4 != 0 {
-                        r.varint()?;
-                    }
-                }
                 Self::Interact {
                     entity_id,
                     hand,
+                    location: r.packed_vector()?,
                     secondary: r.bool()?,
                 }
             }
@@ -297,6 +414,21 @@ impl Serverbound {
                     _ => return Err(DecodeError::Invalid("player command action")),
                 };
                 Self::PlayerCommand(action)
+            }
+            serverbound::CHANGE_GAME_MODE => Self::ChangeGameMode(
+                GameMode::from_id(r.varint()?).ok_or(DecodeError::Invalid("unknown game mode"))?,
+            ),
+            serverbound::CHANGE_DIFFICULTY => Self::ChangeDifficulty(r.u8()?),
+            serverbound::LOCK_DIFFICULTY => Self::LockDifficulty(r.bool()?),
+            serverbound::SET_GAME_RULE => {
+                let count = crate::item::read_len(&mut r, 256)?;
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let key = r.string(256)?.to_owned();
+                    let value = r.string(256)?.to_owned();
+                    entries.push((key, value));
+                }
+                Self::SetGameRule(entries)
             }
             serverbound::CLIENT_COMMAND => Self::ClientCommand(match r.varint()? {
                 0 => ClientCommand::Respawn,
@@ -347,6 +479,15 @@ impl Serverbound {
                 },
                 _ => Self::Other(id),
             },
+            serverbound::RESOURCE_PACK => Self::ResourcePack(PackAnswer::read(&mut r)?),
+            serverbound::COOKIE_RESPONSE => {
+                read_cookie(&mut r)?;
+                Self::CookieResponse
+            }
+            serverbound::CUSTOM_CLICK_ACTION => {
+                read_click(&mut r)?;
+                Self::Other(id)
+            }
             // The packet table is contiguous. Unsupported vanilla packets are discarded.
             other if other <= serverbound::CUSTOM_CLICK_ACTION => return Ok(Self::Other(other)),
             _ => return Err(DecodeError::Invalid("unknown play packet")),
@@ -355,7 +496,7 @@ impl Serverbound {
         if let Self::MovePlayer(movement) = &packet
             && (movement
                 .position
-                .is_some_and(|pos| pos.iter().any(|v| !v.is_finite() || v.abs() > 3.0e7))
+                .is_some_and(|pos| pos.iter().any(|v| !v.is_finite()))
                 || movement
                     .rotation
                     .is_some_and(|rot| rot.iter().any(|v| !v.is_finite())))
@@ -528,6 +669,16 @@ impl Clientbound for Respawn<'_> {
     }
 }
 
+/// The tags as they are now, for clients already playing.
+pub struct UpdateTags;
+
+impl Clientbound for UpdateTags {
+    const ID: i32 = clientbound::UPDATE_TAGS;
+    fn write(&self, out: &mut BytesMut) {
+        super::config::UpdateTags.write(out);
+    }
+}
+
 /// The `minecraft:brand` plugin message, play phase edition.
 pub struct ChangeDifficulty {
     pub difficulty: u8,
@@ -592,6 +743,32 @@ impl Clientbound for BlockEntityUpdate<'_> {
     }
 }
 
+#[derive(Debug)]
+pub enum QueryTarget {
+    Block(BlockPos),
+    Entity(i32),
+}
+
+/// The debug screen distinguishes an absent block entity (an end tag)
+/// from a missing entity (no reply).
+pub struct TagQuery {
+    pub transaction: i32,
+    pub data: Option<Tag>,
+}
+
+impl Clientbound for TagQuery {
+    const ID: i32 = clientbound::TAG_QUERY;
+
+    fn write(&self, out: &mut BytesMut) {
+        out.put_varint(self.transaction);
+        if let Some(data) = &self.data {
+            data.write_network(out);
+        } else {
+            out.put_u8(0);
+        }
+    }
+}
+
 pub struct Brand<'a>(pub &'a str);
 
 impl Clientbound for Brand<'_> {
@@ -614,6 +791,7 @@ pub enum GameEventKind {
     RainLevelChange = 7,
     ThunderLevelChange = 8,
     PufferfishSting = 9,
+    ElderGuardian = 10,
     /// Whether the death screen is skipped: 1 skips it.
     ImmediateRespawn = 11,
     LimitedCrafting = 12,
@@ -676,6 +854,47 @@ impl Clientbound for SetTime<'_> {
     }
 }
 
+/// How fast the client should run what it animates, and whether that stands
+/// still.
+pub struct TickingState {
+    /// Ticks per second.
+    pub rate: f32,
+    pub frozen: bool,
+}
+
+impl Clientbound for TickingState {
+    const ID: i32 = clientbound::TICKING_STATE;
+    fn write(&self, out: &mut BytesMut) {
+        out.put_f32(self.rate);
+        out.put_bool(self.frozen);
+    }
+}
+
+/// Total, tick work, tasks between ticks and idle time, in nanoseconds.
+pub struct TickSample(pub [u64; 4]);
+
+impl Clientbound for TickSample {
+    const ID: i32 = clientbound::DEBUG_SAMPLE;
+
+    fn write(&self, out: &mut BytesMut) {
+        out.put_varint(4);
+        for nanos in self.0 {
+            out.put_u64(nanos);
+        }
+        out.put_varint(0);
+    }
+}
+
+/// How many ticks a frozen client should run.
+pub struct TickingStep(pub i32);
+
+impl Clientbound for TickingStep {
+    const ID: i32 = clientbound::TICKING_STEP;
+    fn write(&self, out: &mut BytesMut) {
+        out.put_varint(self.0);
+    }
+}
+
 /// Vanilla's `set_default_spawn_position`: `GlobalPos` + yaw and pitch.
 pub struct SetDefaultSpawnPosition<'a> {
     pub dimension: &'a str,
@@ -705,6 +924,26 @@ impl Clientbound for SetChunkCacheCenter {
     fn write(&self, out: &mut BytesMut) {
         out.put_varint(self.x);
         out.put_varint(self.z);
+    }
+}
+
+/// The view distance, after it changes on a running server.
+pub struct SetChunkCacheRadius(pub i32);
+
+impl Clientbound for SetChunkCacheRadius {
+    const ID: i32 = clientbound::SET_CHUNK_CACHE_RADIUS;
+    fn write(&self, out: &mut BytesMut) {
+        out.put_varint(self.0);
+    }
+}
+
+/// The simulation distance, after it changes on a running server.
+pub struct SetSimulationDistance(pub i32);
+
+impl Clientbound for SetSimulationDistance {
+    const ID: i32 = clientbound::SET_SIMULATION_DISTANCE;
+    fn write(&self, out: &mut BytesMut) {
+        out.put_varint(self.0);
     }
 }
 
@@ -745,6 +984,26 @@ pub trait LightData {
     fn write_light(&self, out: &mut BytesMut);
 }
 
+/// The biomes of whole chunks that clients already have, as `x` and `z` and
+/// every section's container from the bottom up.
+pub struct ChunksBiomes<'a> {
+    pub chunks: &'a [((i32, i32), &'a [u8])],
+}
+
+impl Clientbound for ChunksBiomes<'_> {
+    const ID: i32 = clientbound::CHUNKS_BIOMES;
+
+    fn write(&self, out: &mut BytesMut) {
+        out.put_varint(self.chunks.len() as i32);
+        for ((x, z), biomes) in self.chunks {
+            out.put_i32(*z);
+            out.put_i32(*x);
+            out.put_varint(biomes.len() as i32);
+            out.put_slice(biomes);
+        }
+    }
+}
+
 /// Light for some sections of one chunk, sent where the client can't work
 /// it out itself.
 pub struct LightUpdate<'a, L: LightData> {
@@ -776,6 +1035,8 @@ impl PlayerPosition {
     pub const KEEP_ROTATION: i32 = 0b11 << 3;
     /// All three velocity components relative to the client's current motion.
     pub const KEEP_VELOCITY: i32 = 0b111 << 5;
+    /// The velocity turns with the view.
+    pub const TURN_VELOCITY: i32 = 1 << 8;
 }
 
 impl Clientbound for PlayerPosition {
@@ -818,8 +1079,9 @@ impl Clientbound for EntityEvent {
     }
 }
 
-/// Looks from the player's feet towards a position or entity anchor.
+/// Looks from the player's eyes or feet towards a position or entity anchor.
 pub struct PlayerLookAt {
+    pub from_eyes: bool,
     pub position: [f64; 3],
     /// Entity id and whether to aim at its eyes. The position is the fallback.
     pub entity: Option<(i32, bool)>,
@@ -828,12 +1090,28 @@ pub struct PlayerLookAt {
 impl Clientbound for PlayerLookAt {
     const ID: i32 = clientbound::PLAYER_LOOK_AT;
     fn write(&self, out: &mut BytesMut) {
-        out.put_varint(0); // feet
+        out.put_varint(i32::from(self.from_eyes));
         self.position.iter().for_each(|&v| out.put_f64(v));
         out.put_bool(self.entity.is_some());
         if let Some((id, eyes)) = self.entity {
             out.put_varint(id);
             out.put_varint(i32::from(eyes));
+        }
+    }
+}
+
+/// Turns the player, each angle either to a value or by one.
+pub struct PlayerRotation {
+    pub angles: [f32; 2],
+    pub relative: [bool; 2],
+}
+
+impl Clientbound for PlayerRotation {
+    const ID: i32 = clientbound::PLAYER_ROTATION;
+    fn write(&self, out: &mut BytesMut) {
+        for (angle, relative) in self.angles.into_iter().zip(self.relative) {
+            out.put_f32(angle);
+            out.put_bool(relative);
         }
     }
 }
@@ -1220,7 +1498,8 @@ impl SoundSource {
 pub struct Sound<'a> {
     pub id: &'a str,
     pub fixed_range: Option<f32>,
-    pub source: SoundSource,
+    /// A `SoundSource`.
+    pub source: i32,
     pub position: [f64; 3],
     pub volume: f32,
     pub pitch: f32,
@@ -1237,7 +1516,7 @@ impl Clientbound for Sound<'_> {
         if let Some(range) = self.fixed_range {
             out.put_f32(range);
         }
-        out.put_varint(self.source as i32);
+        out.put_varint(self.source);
         out.put_i32((self.position[0] * 8.0) as i32);
         out.put_i32((self.position[1] * 8.0) as i32);
         out.put_i32((self.position[2] * 8.0) as i32);
@@ -1266,14 +1545,43 @@ impl Clientbound for StopSound<'_> {
     }
 }
 
-/// A trail converges on a point. A block burst carries the state to crumble.
+/// Per-type data between the particle id and its distribution.
 pub enum ParticleEffect {
+    Simple,
+    Item(ItemStack),
+    Colour(u32),
+    Dust {
+        from: u32,
+        to: Option<u32>,
+        scale: f32,
+    },
+    Spell {
+        colour: u32,
+        power: f32,
+    },
+    Geyser {
+        water: i32,
+        impulse: Option<f32>,
+    },
+    Scalar(f32),
+    Delay(i32),
     Trail {
         target: [f64; 3],
         colour: u32,
         duration: i32,
     },
     Block(i32),
+    Vibration {
+        target: VibrationTarget,
+        ticks: i32,
+    },
+}
+
+/// Where a vibration is heading: a block, or a height on a moving entity.
+#[derive(Clone, Copy)]
+pub enum VibrationTarget {
+    Block(BlockPos),
+    Entity { id: i32, height: f32 },
 }
 
 pub struct EffectParticles {
@@ -1289,7 +1597,38 @@ impl Clientbound for EffectParticles {
     const ID: i32 = clientbound::LEVEL_PARTICLES;
     fn write(&self, out: &mut BytesMut) {
         out.put_varint(self.particle_id);
-        match self.effect {
+        self.effect.write(out);
+        out.put_bool(self.override_limiter);
+        out.put_bool(false);
+        particle_distribution(out, self.position, self.delta, [0.; 3], self.count, 0);
+    }
+}
+
+impl ParticleEffect {
+    fn write(&self, out: &mut BytesMut) {
+        match *self {
+            Self::Simple => {}
+            Self::Item(ref stack) => stack.public().write_template(out),
+            Self::Colour(value) => out.put_u32(value),
+            Self::Dust { from, to, scale } => {
+                out.put_u32(from);
+                if let Some(to) = to {
+                    out.put_u32(to);
+                }
+                out.put_f32(scale);
+            }
+            Self::Spell { colour, power } => {
+                out.put_u32(colour);
+                out.put_f32(power);
+            }
+            Self::Geyser { water, impulse } => {
+                out.put_i32(water);
+                if let Some(impulse) = impulse {
+                    out.put_f32(impulse);
+                }
+            }
+            Self::Scalar(value) => out.put_f32(value),
+            Self::Delay(ticks) => out.put_varint(ticks),
             ParticleEffect::Trail {
                 target,
                 colour,
@@ -1302,10 +1641,37 @@ impl Clientbound for EffectParticles {
                 out.put_varint(duration);
             }
             ParticleEffect::Block(state) => out.put_varint(state),
+            ParticleEffect::Vibration { target, ticks } => {
+                match target {
+                    VibrationTarget::Block(pos) => {
+                        out.put_varint(0);
+                        out.put_i64(pos.packed());
+                    }
+                    VibrationTarget::Entity { id, height } => {
+                        out.put_varint(1);
+                        out.put_varint(id);
+                        out.put_f32(height);
+                    }
+                }
+                out.put_varint(ticks);
+            }
         }
-        out.put_bool(self.override_limiter);
-        out.put_bool(false);
-        particle_distribution(out, self.position, self.delta, [0.; 3], self.count, 0);
+    }
+}
+
+/// A command may supply both type-specific data and a distribution.
+pub struct CustomParticles<'a> {
+    pub particles: LevelParticles,
+    pub effect: &'a ParticleEffect,
+}
+
+impl Clientbound for CustomParticles<'_> {
+    const ID: i32 = clientbound::LEVEL_PARTICLES;
+
+    fn write(&self, out: &mut BytesMut) {
+        out.put_varint(self.particles.particle_id);
+        self.effect.write(out);
+        self.particles.write_distribution(out);
     }
 }
 
@@ -1326,6 +1692,12 @@ impl Clientbound for LevelParticles {
     const ID: i32 = clientbound::LEVEL_PARTICLES;
     fn write(&self, out: &mut BytesMut) {
         out.put_varint(self.particle_id);
+        self.write_distribution(out);
+    }
+}
+
+impl LevelParticles {
+    fn write_distribution(&self, out: &mut BytesMut) {
         out.put_bool(self.override_limiter);
         out.put_bool(self.always_show);
         particle_distribution(
@@ -1336,6 +1708,30 @@ impl Clientbound for LevelParticles {
             self.count,
             i32::from(self.uniform),
         );
+    }
+}
+
+/// A burst of chips from a block.
+pub struct BlockParticles {
+    pub state: u32,
+    pub position: [f64; 3],
+    pub delta: [f32; 3],
+    pub speed: f32,
+    pub count: i32,
+}
+
+impl Clientbound for BlockParticles {
+    const ID: i32 = clientbound::LEVEL_PARTICLES;
+    fn write(&self, out: &mut BytesMut) {
+        let id = glowberry_data::StaticRegistry::get("minecraft:particle_type")
+            .and_then(|registry| registry.id_of("minecraft:block"))
+            .expect("vanilla particle");
+        out.put_varint(id as i32);
+        out.put_varint(self.state as i32);
+        out.put_bool(false);
+        out.put_bool(false);
+        let speed = [self.speed; 3];
+        particle_distribution(out, self.position, self.delta, speed, self.count, 0);
     }
 }
 
@@ -1491,8 +1887,10 @@ pub const ENTITY_TICKS_FROZEN: u8 = 7;
 /// Entity data slot for dropped item stacks on `minecraft:item`.
 pub const ITEM_ENTITY_ITEM: u8 = 8;
 pub const EYE_OF_ENDER_ITEM: u8 = 8;
+pub const OMINOUS_SPAWNER_ITEM: u8 = 8;
 pub const FRAME_DIRECTION: u8 = 8;
 pub const PAINTING_VARIANT: u8 = 9;
+pub const CUSHION_COLOUR: u8 = 8;
 pub const FRAME_ITEM: u8 = 9;
 pub const FRAME_ROTATION: u8 = 10;
 pub const CRYSTAL_BEAM: u8 = 8;
@@ -1525,6 +1923,43 @@ pub const TRIDENT_FOIL: u8 = 12;
 pub const LIVING_HAND_STATES: u8 = 8;
 pub const LIVING_HEALTH: u8 = 9;
 pub const MOB_FLAGS: u8 = 15;
+pub const STAND_FLAGS: u8 = 15;
+/// The first of a stand's six parts: head, body, left arm, right arm, left
+/// leg and right leg.
+pub const STAND_POSE: u8 = 16;
+pub const FIGURE_MAIN_HAND: u8 = 15;
+/// The skin layers that show, one bit each.
+pub const FIGURE_LAYERS: u8 = 16;
+pub const MANNEQUIN_PROFILE: u8 = 17;
+pub const MANNEQUIN_IMMOVABLE: u8 = 18;
+pub const MANNEQUIN_DESCRIPTION: u8 = 19;
+/// Setting this has clients start interpolating over again.
+pub const DISPLAY_START: u8 = 8;
+pub const DISPLAY_INTERPOLATION: u8 = 9;
+pub const DISPLAY_TELEPORT: u8 = 10;
+pub const DISPLAY_TRANSLATION: u8 = 11;
+pub const DISPLAY_SCALE: u8 = 12;
+pub const DISPLAY_LEFT_ROTATION: u8 = 13;
+pub const DISPLAY_RIGHT_ROTATION: u8 = 14;
+pub const DISPLAY_BILLBOARD: u8 = 15;
+/// Block light from bit 4 and sky light from bit 20, or -1.
+pub const DISPLAY_BRIGHTNESS: u8 = 16;
+pub const DISPLAY_VIEW_RANGE: u8 = 17;
+pub const DISPLAY_SHADOW_RADIUS: u8 = 18;
+pub const DISPLAY_SHADOW_STRENGTH: u8 = 19;
+pub const DISPLAY_WIDTH: u8 = 20;
+pub const DISPLAY_HEIGHT: u8 = 21;
+pub const DISPLAY_GLOW: u8 = 22;
+/// The block, item or text it shows.
+pub const DISPLAY_CONTENT: u8 = 23;
+pub const ITEM_DISPLAY_CONTEXT: u8 = 24;
+pub const TEXT_DISPLAY_LINE_WIDTH: u8 = 24;
+pub const TEXT_DISPLAY_BACKGROUND: u8 = 25;
+pub const TEXT_DISPLAY_OPACITY: u8 = 26;
+pub const TEXT_DISPLAY_STYLE: u8 = 27;
+pub const INTERACTION_WIDTH: u8 = 8;
+pub const INTERACTION_HEIGHT: u8 = 9;
+pub const INTERACTION_RESPONSE: u8 = 10;
 pub const CREEPER_SWELL: u8 = 16;
 pub const CREEPER_POWERED: u8 = 17;
 pub const CREEPER_IGNITED: u8 = 18;
@@ -1557,32 +1992,49 @@ pub enum EntityData<'a> {
     String(&'a str),
     Text(&'a Text),
     OptionalText(Option<&'a Text>),
+    /// Text as saved.
+    SavedText(Option<&'a Tag>),
     ItemStack(&'a ItemStack),
     Bool(bool),
+    /// Three angles in degrees.
+    Rotations([f32; 3]),
     BlockPos(BlockPos),
     OptionalBlockPos(Option<BlockPos>),
     Direction(glowberry_data::property::Direction),
     /// A block state id, as an enderman carries one.
     OptionalBlockState(Option<u32>),
+    BlockState(u32),
+    Vector([f32; 3]),
+    Quaternion([f32; 4]),
     OptionalUnsignedInt(Option<u32>),
     EffectParticle(u32),
+    /// Dragon's breath, blown at this strength.
+    BreathParticle(f32),
     EffectParticles(&'a [(i32, Option<u32>)]),
     Pose(EntityPose),
     MainHand(MainHand),
+    /// A player profile as saved. One that can't be read goes out empty.
+    Profile(&'a Compound),
+    SnifferState(u8),
+    ArmadilloState(u8),
     CopperGolemState(u8),
     CopperWeather(u8),
     Owner(Option<Uuid>),
     PaintingVariant(u16),
+    /// One of the sixteen dyes.
+    Dye(u8),
     CatVariant(u8),
     CatSound(u8),
     WolfVariant(u8),
     WolfSound(u8),
+    FrogVariant(u8),
     CowVariant(u8),
     CowSound(u8),
     PigVariant(u8),
     PigSound(u8),
     ChickenVariant(u8),
     ChickenSound(u8),
+    ZombieNautilusVariant(u8),
     /// A villager's type, profession and level.
     VillagerData {
         kind: u8,
@@ -1635,13 +2087,27 @@ impl Clientbound for SetEntityData<'_> {
                         text.to_nbt().write_network(out);
                     }
                 }
+                EntityData::SavedText(text) => {
+                    out.put_varint(6);
+                    out.put_bool(text.is_some());
+                    if let Some(text) = text {
+                        Text::from_nbt(text.clone()).to_nbt().write_network(out);
+                    }
+                }
                 EntityData::ItemStack(stack) => {
                     out.put_varint(7);
-                    stack.encode_optional(out, StackCodec::Trusted);
+                    // Everyone who tracks the entity gets this.
+                    stack.public().encode_optional(out, StackCodec::Trusted);
                 }
                 EntityData::Bool(b) => {
                     out.put_varint(8);
                     out.put_bool(b);
+                }
+                EntityData::Rotations(angles) => {
+                    out.put_varint(9);
+                    for angle in angles {
+                        out.put_f32(angle);
+                    }
                 }
                 EntityData::BlockPos(pos) => {
                     out.put_varint(10);
@@ -1658,6 +2124,18 @@ impl Clientbound for SetEntityData<'_> {
                     out.put_varint(12);
                     out.put_varint(i32::from(super::block::direction_id(face)));
                 }
+                EntityData::BlockState(state) => {
+                    out.put_varint(14);
+                    out.put_varint(state as i32);
+                }
+                EntityData::Vector(values) => {
+                    out.put_varint(39);
+                    values.iter().for_each(|&n| out.put_f32(n));
+                }
+                EntityData::Quaternion(values) => {
+                    out.put_varint(40);
+                    values.iter().for_each(|&n| out.put_f32(n));
+                }
                 EntityData::OptionalBlockState(state) => {
                     out.put_varint(15);
                     // Air's id stands for no block.
@@ -1671,6 +2149,11 @@ impl Clientbound for SetEntityData<'_> {
                     out.put_varint(16);
                     out.put_varint(glowberry_data::EFFECT_PARTICLE);
                     out.put_u32(colour);
+                }
+                EntityData::BreathParticle(power) => {
+                    out.put_varint(16);
+                    out.put_varint(glowberry_data::DRAGON_BREATH_PARTICLE);
+                    out.put_f32(power);
                 }
                 EntityData::EffectParticles(particles) => {
                     out.put_varint(17);
@@ -1690,6 +2173,23 @@ impl Clientbound for SetEntityData<'_> {
                     out.put_varint(42);
                     out.put_varint(hand as i32);
                 }
+                EntityData::Profile(saved) => {
+                    out.put_varint(41);
+                    let written = crate::item::profile(saved).is_some_and(|value| {
+                        let mut bytes = BytesMut::new();
+                        let fits = value.write(&mut bytes).is_ok();
+                        if fits {
+                            out.put_slice(&bytes);
+                        }
+                        fits
+                    });
+                    if !written {
+                        // No name, id or properties, and nothing in their place.
+                        out.put_slice(&[0; 8]);
+                    }
+                }
+                EntityData::SnifferState(id) => write_variant(out, 35, id),
+                EntityData::ArmadilloState(id) => write_variant(out, 36, id),
                 EntityData::CopperGolemState(id) => write_variant(out, 37, id),
                 EntityData::CopperWeather(id) => write_variant(out, 38, id),
                 EntityData::Owner(owner) => {
@@ -1703,16 +2203,22 @@ impl Clientbound for SetEntityData<'_> {
                     out.put_varint(34);
                     out.put_varint(i32::from(id) + 1);
                 }
+                EntityData::Dye(id) => {
+                    out.put_varint(43);
+                    out.put_varint(i32::from(id));
+                }
                 EntityData::CatVariant(id) => write_variant(out, 21, id),
                 EntityData::CatSound(id) => write_variant(out, 22, id),
                 EntityData::WolfVariant(id) => write_variant(out, 25, id),
                 EntityData::WolfSound(id) => write_variant(out, 26, id),
                 EntityData::CowVariant(id) => write_variant(out, 23, id),
                 EntityData::CowSound(id) => write_variant(out, 24, id),
+                EntityData::FrogVariant(id) => write_variant(out, 27, id),
                 EntityData::PigVariant(id) => write_variant(out, 28, id),
                 EntityData::PigSound(id) => write_variant(out, 29, id),
                 EntityData::ChickenVariant(id) => write_variant(out, 30, id),
                 EntityData::ChickenSound(id) => write_variant(out, 31, id),
+                EntityData::ZombieNautilusVariant(id) => write_variant(out, 32, id),
                 EntityData::VillagerData {
                     kind,
                     profession,
@@ -1743,12 +2249,44 @@ impl Clientbound for KeepAlive {
     }
 }
 
+/// Opens a registered dialog, by its place in the synced registry.
+pub struct ShowDialog(pub u32);
+
+impl Clientbound for ShowDialog {
+    const ID: i32 = clientbound::SHOW_DIALOG;
+    fn write(&self, out: &mut BytesMut) {
+        // Zero announces a dialog written out in the packet.
+        out.put_varint(self.0 as i32 + 1);
+    }
+}
+
+pub struct ClearDialog;
+
+impl Clientbound for ClearDialog {
+    const ID: i32 = clientbound::CLEAR_DIALOG;
+    fn write(&self, _: &mut BytesMut) {}
+}
+
 pub struct Disconnect<'a>(pub &'a Text);
 
 impl Clientbound for Disconnect<'_> {
     const ID: i32 = clientbound::DISCONNECT;
     fn write(&self, out: &mut BytesMut) {
         self.0.to_nbt().write_network(out);
+    }
+}
+
+/// `game_rule_values`: current rule id/value pairs sent to authorised clients.
+pub struct GameRuleValues<'a, V: AsRef<str> = &'a str>(pub &'a [(&'a str, V)]);
+
+impl<V: AsRef<str>> Clientbound for GameRuleValues<'_, V> {
+    const ID: i32 = clientbound::GAME_RULE_VALUES;
+    fn write(&self, out: &mut BytesMut) {
+        out.put_varint(self.0.len() as i32);
+        for (key, value) in self.0 {
+            out.put_string(key);
+            out.put_string(value.as_ref());
+        }
     }
 }
 
@@ -2031,6 +2569,7 @@ mod tests {
             Serverbound::Interact {
                 entity_id: 300,
                 hand: Hand::Off,
+                location: [0.0, 0.0, 0.0],
                 secondary: true
             }
         ));
@@ -2283,9 +2822,37 @@ mod tests {
         let mut close_sb = BytesMut::new();
         close_sb.put_varint(serverbound::CONTAINER_CLOSE);
         close_sb.extend_from_slice(&hex("03"));
-        assert_eq!(
-            ContainerClose::decode_serverbound(&close_sb).unwrap(),
-            ContainerClose(3)
-        );
+        assert!(matches!(
+            Serverbound::decode(&close_sb),
+            Ok(Serverbound::ContainerClose(3))
+        ));
+    }
+
+    #[test]
+    fn game_rule_packets_match_vanilla() {
+        let entries = [
+            ("minecraft:advance_time", "true"),
+            ("minecraft:random_tick_speed", "3"),
+        ];
+        let encoded = body(&GameRuleValues(&entries));
+        let mut expected = BytesMut::new();
+        expected.put_varint(2);
+        expected.put_string("minecraft:advance_time");
+        expected.put_string("true");
+        expected.put_string("minecraft:random_tick_speed");
+        expected.put_string("3");
+        assert_eq!(encoded, expected.as_ref());
+
+        let mut incoming = BytesMut::new();
+        incoming.put_varint(serverbound::SET_GAME_RULE);
+        incoming.extend_from_slice(&encoded);
+        assert!(matches!(
+            Serverbound::decode(&incoming).unwrap(),
+            Serverbound::SetGameRule(list)
+                if list == vec![
+                    ("minecraft:advance_time".to_owned(), "true".to_owned()),
+                    ("minecraft:random_tick_speed".to_owned(), "3".to_owned()),
+                ]
+        ));
     }
 }

@@ -4,7 +4,7 @@
 use super::*;
 use crate::block::DirectionExt;
 use crate::{
-    block::{BlockWorld, flags, relative},
+    block::{flags, relative},
     block_entity::{BlockEntityData, Hive},
 };
 use glowberry_data::property::{Direction, FACING, HONEY_LEVEL};
@@ -120,13 +120,14 @@ impl Game {
             self.unseat(rider);
         }
         self.release_leads(id);
-        self.entities.mob_mut(slot).death_ticks = 20;
         self.hive_sound(pos, "minecraft:block.beehive.enter");
+        self.mob_event(slot, glowberry_data::game_event::BLOCK_CHANGE, centre(pos));
+        self.entities.mob_mut(slot).death_ticks = 20;
         true
     }
 
     fn hive_sound(&mut self, pos: BlockPos, sound: &str) {
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         level.play_sound(None, pos, sound, 1.0, 1.0);
         let effects = level.effects;
         self.apply_effects(effects);
@@ -194,6 +195,8 @@ impl Game {
         }
         let mut entity = entity.clone();
         entity.remove("UUID");
+        // An item can claim any riders, a command cart among them.
+        entity.remove("Passengers");
         entity.insert("hive_pos", bee::coordinates(pos));
         entity.insert("NoGravity", true);
         if let Some(flower) = flower
@@ -238,7 +241,7 @@ impl Game {
                 } else {
                     1
                 };
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                let mut level = blocks!(self);
                 level.set_block(
                     pos,
                     state.with(HONEY_LEVEL, amount + increment).unwrap(),
@@ -249,7 +252,9 @@ impl Game {
             }
         }
         match exit {
-            Exit::Harvest(Some(index)) => self.anger_bee(slot, *index),
+            Exit::Harvest(Some(index)) => {
+                self.start_neutral_anger(slot, *index);
+            }
             Exit::Smoked => {
                 let mob = self.entities.mob_mut(slot);
                 let mut flight = Flight::of(mob);
@@ -259,6 +264,7 @@ impl Game {
             Exit::Normal | Exit::Harvest(None) => {}
         }
         self.hive_sound(pos, "minecraft:block.beehive.exit");
+        self.mob_event(slot, glowberry_data::game_event::BLOCK_CHANGE, centre(pos));
         true
     }
 
@@ -267,7 +273,9 @@ impl Game {
             return;
         }
         if let Some(index) = index {
-            self.anger_bees(centre(pos), index, 8.0);
+            for slot in self.nearby_bees(None, centre(pos), 8.0) {
+                self.start_neutral_anger(slot, index);
+            }
         } else if !self.can_leave_hive(pos, self.world.block(pos)) {
             return;
         }
@@ -300,10 +308,13 @@ impl Game {
             if creative && !occupied && honey == "0" {
                 return None;
             }
-            let mut components = Compound::new().with(
-                "minecraft:block_state",
-                Compound::new().with("honey_level", honey),
-            );
+            let mut components = Compound::new();
+            if honey != "0" {
+                components.insert(
+                    "minecraft:block_state",
+                    Compound::new().with("honey_level", honey),
+                );
+            }
             if occupied && let Some(bees) = data.remove("bees") {
                 components.insert("minecraft:bees", bees);
             }
@@ -315,11 +326,11 @@ impl Game {
             .ok();
         }
         if let Some(bees) = data.list("bees") {
-            let level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let level = blocks!(self);
             let exit = if crate::block::hive::smoked(&level, pos) {
                 Exit::Smoked
             } else {
-                Exit::Harvest(Some(index))
+                Exit::Harvest(None)
             };
             let flower = data.get("flower_pos").and_then(bee::position);
             for tag in bees {
@@ -328,7 +339,9 @@ impl Game {
         }
         // Breaking a smoked nest still angers nearby bees, including those
         // just evicted. Smoke also delays their return by 400 ticks.
-        self.anger_bees(centre(pos), index, 8.0);
+        for slot in self.nearby_bees(None, centre(pos), 8.0) {
+            self.queue_neutral_target(slot, index);
+        }
         None
     }
 }

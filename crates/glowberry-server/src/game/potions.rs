@@ -14,7 +14,7 @@ use smallvec::SmallVec;
 
 use super::{Game, effects::Living, fireballs::Impact, projectiles::HitSource};
 use crate::{
-    block::{BlockWorld, flags, relative},
+    block::{flags, relative},
     effects::Effect,
     entity::{
         Slot,
@@ -90,7 +90,7 @@ impl Game {
         let dose = potion::effects(&stack);
         let water = potion::is_water(&stack) && dose.is_empty();
         let colour = potion::colour(&stack).unwrap_or(potion::WATER_COLOUR);
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         if water && let Impact::Block(at, face) = impact {
             let origin = relative(at, face);
             for pos in [
@@ -110,7 +110,7 @@ impl Game {
                         || tags::block::CANDLE_CAKES.contains(id)
                         || tags::block::CAMPFIRES.contains(id))
                 {
-                    crate::block::interactions::douse(&mut level, pos, state);
+                    crate::block::interactions::douse(&mut level, pos, state, false);
                 }
             }
         }
@@ -135,6 +135,9 @@ impl Game {
             max: std::array::from_fn(|i| bounds.max[i] + [4.0, 2.0, 4.0][i]),
         };
         let scale = potion::scale(&stack);
+        if water {
+            self.douse_stands(&area, pos);
+        }
         for (target, feet, hitbox) in self.living_targets(area) {
             if water {
                 // Water measures to the entity position, even on a direct hit.
@@ -154,7 +157,12 @@ impl Game {
                             self.magic_damage(target, 1.0, source);
                         }
                     }
+                    Living::Stand(_) => {}
                 }
+                continue;
+            }
+            // Potions and their clouds leave stands alone.
+            if matches!(target, Living::Stand(_)) {
                 continue;
             }
             let power = if matches!(impact, Impact::Direct(hit) if hit == target) {
@@ -175,10 +183,12 @@ impl Game {
         }
     }
 
-    fn spawn_cloud(&mut self, mut cloud: Cloud) {
-        cloud.id = self.next_entity_id;
+    pub(super) fn spawn_cloud(&mut self, mut cloud: Cloud) -> i32 {
+        let id = self.next_entity_id;
+        cloud.id = id;
         self.next_entity_id += 1;
         self.entities.add_cloud(cloud);
+        id
     }
 
     pub(super) fn creeper_cloud(&mut self, slot: Slot) {
@@ -231,17 +241,22 @@ impl Game {
     pub(super) fn sync_cloud(&self, slot: Slot, viewers: bool) {
         let cloud = self.entities.cloud(slot);
         if viewers && !cloud.removed && (!cloud.waiting() || cloud.age == 1) {
-            self.broadcast_entity(
-                cloud.id,
-                encode(&play::SetEntityData {
-                    entity_id: cloud.id,
-                    values: &[
-                        (play::CLOUD_RADIUS, EntityData::Float(cloud.radius)),
-                        (play::CLOUD_WAITING, EntityData::Bool(cloud.waiting())),
-                    ],
-                }),
-            );
+            self.send_cloud_size(slot);
         }
+    }
+
+    pub(super) fn send_cloud_size(&self, slot: Slot) {
+        let cloud = self.entities.cloud(slot);
+        self.broadcast_entity(
+            cloud.id,
+            encode(&play::SetEntityData {
+                entity_id: cloud.id,
+                values: &[
+                    (play::CLOUD_RADIUS, EntityData::Float(cloud.radius)),
+                    (play::CLOUD_WAITING, EntityData::Bool(cloud.waiting())),
+                ],
+            }),
+        );
     }
 }
 
@@ -257,13 +272,18 @@ pub(super) fn pairing(cloud: &Cloud) -> [Bytes; 2] {
         data: 0,
         velocity: [0.0; 3],
     });
-    let colour = potion::colour(&cloud.contents).unwrap_or(potion::WATER_COLOUR) as u32;
+    let particle = if cloud.breath {
+        EntityData::BreathParticle(1.)
+    } else {
+        let colour = potion::colour(&cloud.contents).unwrap_or(potion::WATER_COLOUR);
+        EntityData::EffectParticle(colour as u32)
+    };
     let data = encode(&play::SetEntityData {
         entity_id: cloud.id,
         values: &[
             (play::CLOUD_RADIUS, EntityData::Float(cloud.radius)),
             (play::CLOUD_WAITING, EntityData::Bool(cloud.waiting())),
-            (play::CLOUD_PARTICLE, EntityData::EffectParticle(colour)),
+            (play::CLOUD_PARTICLE, particle),
         ],
     });
     [add, data]

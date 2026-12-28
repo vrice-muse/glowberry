@@ -4,7 +4,10 @@ use glowberry_data::{Aabb, block as blocks, property::Direction};
 
 use glowberry_protocol::packets::block::BlockPos;
 
-use crate::block::{self, Actor};
+use crate::{
+    block::{self, Actor},
+    entity::physics,
+};
 
 const UNIT_BOX: Aabb = Aabb {
     min: [0.0; 3],
@@ -18,6 +21,7 @@ enum Shape {
     Collision,
     Selection,
     Visual,
+    Vibration,
 }
 
 enum Fluids {
@@ -32,6 +36,21 @@ pub(super) struct Ray {
     reach: f64,
 }
 
+/// Wool must cover all six slightly offset rays to silence an event.
+pub(crate) fn vibration_blocked(
+    world: &block::BlockView<'_>,
+    from: [f64; 3],
+    to: [f64; 3],
+) -> bool {
+    (0..6).all(|side| {
+        let mut start = from;
+        start[side / 2] += if side % 2 == 0 { 1e-5 } else { -1e-5 };
+        Ray::between(start, to)
+            .trace(world, Fluids::Ignore, Shape::Vibration)
+            .is_some()
+    })
+}
+
 impl Ray {
     pub(super) fn from_actor(actor: &Actor<'_>) -> Self {
         let (yaw_sin, yaw_cos) = f64::from(actor.yaw).to_radians().sin_cos();
@@ -39,7 +58,7 @@ impl Ray {
         Self {
             origin: actor.eye_position(),
             direction: [-yaw_sin * pitch_cos, -pitch_sin, yaw_cos * pitch_cos],
-            reach: if actor.creative { 5.0 } else { 4.5 },
+            reach: actor.reach,
         }
     }
 
@@ -81,6 +100,12 @@ impl Ray {
 
     pub(super) fn obscured(&self, world: &block::BlockView<'_>) -> bool {
         self.trace(world, Fluids::Ignore, Shape::Visual).is_some()
+    }
+
+    /// Whether nothing but the block at `pos` stands in the way.
+    pub(super) fn sees_block(&self, world: &block::BlockView<'_>, pos: BlockPos) -> bool {
+        self.trace(world, Fluids::Ignore, Shape::Visual)
+            .is_none_or(|(hit, ..)| hit == pos)
     }
 
     pub(super) fn target(
@@ -152,6 +177,16 @@ impl Ray {
         (time > 0.0).then_some(time)
     }
 
+    /// Where this first meets one of a block's boxes.
+    pub(super) fn meets(&self, pos: BlockPos, boxes: &[Aabb]) -> Option<([f64; 3], Direction)> {
+        let corner = [pos.x, pos.y, pos.z].map(f64::from);
+        boxes
+            .iter()
+            .filter_map(|bounds| self.clip(corner, bounds))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(time, face)| (self.point(time), face))
+    }
+
     fn trace(
         &self,
         world: &block::BlockView<'_>,
@@ -176,7 +211,14 @@ impl Ray {
             // The block data currently supplies collision boxes. Powder snow
             // has no ordinary collision but is fully selectable.
             let mut snow = UNIT_BOX;
-            let boxes = if shape == Shape::Visual {
+            let boxes = if shape == Shape::Vibration {
+                if glowberry_data::tags::block::OCCLUDES_VIBRATION_SIGNALS.contains(state.block().0)
+                {
+                    std::slice::from_ref(&UNIT_BOX)
+                } else {
+                    &[][..]
+                }
+            } else if shape == Shape::Visual {
                 let name = state.block().name();
                 if name.ends_with("glass")
                     || name.ends_with("glass_pane")
@@ -220,11 +262,8 @@ impl Ray {
                     .block(block::relative(pos, Direction::Up))
                     .data()
                     .fluid;
-                let covered = fluid.is_same_kind(above);
                 let mut shape = UNIT_BOX;
-                if !covered {
-                    shape.max[1] = f64::from(f32::from(fluid.amount()) / 9.);
-                }
+                shape.max[1] = f64::from(physics::fluid_level(fluid, above));
                 if let Some(liquid) = self.clip(origin, &shape)
                     && best.is_none_or(|solid| liquid.0 < solid.0)
                 {
@@ -274,7 +313,8 @@ impl Ray {
             }
             exit = exit.min(a.max(b));
         }
-        if exit <= 0.0 || entry > exit {
+        // Only just touching something at its very end isn't a hit.
+        if exit <= 0.0 || entry > exit || entry >= self.reach {
             return None;
         }
         if entry < 0.0 {

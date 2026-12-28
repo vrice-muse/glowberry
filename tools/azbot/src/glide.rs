@@ -4,13 +4,18 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 
 use super::buckets::{select, wait_for, wait_for_spawn};
 use azalea::{
-    Vec3, WalkDirection,
+    BlockPos, StartWalkEvent, Vec3, WalkDirection,
+    bot::JumpEvent,
     entity::{EntityDataValue, Physics, Pose, metadata::FallFlying},
+    packet::game::SendGamePacketEvent,
     prelude::*,
     protocol::{
         common::movements::MoveFlags,
         packets::game::{
             ClientboundGamePacket as Packet,
+            c_entity_position_sync::PositionPath,
+            c_move_entity_pos_rot::VecDelta,
+            s_client_tick_end::ServerboundClientTickEnd,
             s_interact::InteractionHand,
             s_move_player_pos::ServerboundMovePlayerPos,
             s_player_command::{Action, ServerboundPlayerCommand},
@@ -58,6 +63,7 @@ pub(super) async fn handle(bot: Client, event: Event, role: Role) -> Result<()> 
                 Packet::AddEntity(e)
                     if e.entity_type == EntityKind::Player && matches!(role, Role::Viewer) =>
                 {
+                    LAST_Z.store((e.position.z * 4096.) as i32, Relaxed);
                     PILOT.store(e.id.0, Relaxed)
                 }
                 Packet::AddEntity(e) if e.entity_type == EntityKind::FireworkRocket => {
@@ -93,12 +99,17 @@ pub(super) async fn handle(bot: Client, event: Event, role: Role) -> Result<()> 
                     }
                 }
                 Packet::EntityPositionSync(p) if p.id.0 == PILOT.load(Relaxed) => {
-                    let z = (p.position.end_position().z * 100.) as i32;
-                    let step = z - LAST_Z.swap(z, Relaxed);
-                    if BOOST.load(Relaxed) && (100..200).contains(&step) {
-                        FAST.store(true, Relaxed);
-                    }
+                    let ticks = match &p.position {
+                        PositionPath::Linear(_) => 1,
+                        PositionPath::Stepped { steps, .. } => {
+                            steps.iter().map(|s| s.tick_offset).sum()
+                        }
+                    };
+                    let z = (p.position.end_position().z * 4096.) as i32;
+                    travelled(z - LAST_Z.swap(z, Relaxed), ticks);
                 }
+                Packet::MoveEntityPos(p) => follow(p.entity_id.0, &p.delta),
+                Packet::MoveEntityPosRot(p) => follow(p.entity_id.0, &p.delta),
                 Packet::RemoveEntities(p)
                     if p.entity_ids.iter().any(|id| id.0 == ROCKET.load(Relaxed)) =>
                 {
@@ -138,6 +149,28 @@ pub(super) async fn handle(bot: Client, event: Event, role: Role) -> Result<()> 
     Ok(())
 }
 
+/// Adds up relative steps, so the next absolute position measures one update.
+fn follow(id: i32, delta: &VecDelta) {
+    if id == 0 || id != PILOT.load(Relaxed) {
+        return;
+    }
+    let (step, ticks) = match delta {
+        VecDelta::Linear(step) => (i32::from(step.za), 1),
+        VecDelta::Stepped { steps, .. } => steps.iter().fold((0, 0), |(z, ticks), step| {
+            (z + i32::from(step.pos.za), ticks + step.ticks)
+        }),
+    };
+    LAST_Z.fetch_add(step, Relaxed);
+    travelled(step, ticks);
+}
+
+/// A rocket carries the pilot one to two blocks a tick. `step` is in 4096ths.
+fn travelled(step: i32, ticks: i32) {
+    if BOOST.load(Relaxed) && ticks > 0 && (4096..8192).contains(&(step / ticks)) {
+        FAST.store(true, Relaxed);
+    }
+}
+
 async fn watch(bot: &Client) -> Result<()> {
     wait_for_spawn(bot).await?;
     println!("Watching for a glider");
@@ -163,8 +196,26 @@ async fn launch(bot: &Client, seq: u32) -> Result<()> {
     })
     .await?;
     bot.set_direction(0., 0.)?;
-    bot.walk(WalkDirection::Forward);
-    bot.jump();
+    // Decoding the initial chunk batches can stall the pilot for a whole jump.
+    let world = bot.world()?;
+    wait_for(bot, "flight path", || {
+        let world = world.read();
+        Ok((0..=5).all(|z| {
+            world
+                .get_block_state(BlockPos::new(8, -61, z * 16))
+                .is_some()
+        }))
+    })
+    .await?;
+    // Start both inputs on the same tick so we cannot walk off before jumping.
+    {
+        let mut ecs = bot.ecs.write();
+        ecs.write_message(StartWalkEvent {
+            entity: bot.entity,
+            direction: WalkDirection::Forward,
+        });
+        ecs.write_message(JumpEvent { entity: bot.entity });
+    }
     wait_for(bot, "jump never cleared the tower", || {
         Ok(bot.position()?.z > 1.3 && !bot.component::<Physics>()?.on_ground())
     })
@@ -176,7 +227,7 @@ async fn launch(bot: &Client, seq: u32) -> Result<()> {
         data: 0,
     });
     wait_for(bot, "gliding flag", || Ok(bot.component::<FallFlying>()?.0)).await?;
-    bot.wait_ticks(8).await;
+    // Fire on the gliding flag, before the pilot can coast into the wall.
     let before = bot.component::<Physics>()?.velocity.z;
     bot.write_packet(ServerboundUseItem {
         hand: InteractionHand::MainHand,
@@ -230,18 +281,34 @@ async fn fly(bot: &Client) -> Result<()> {
     bot.wait_ticks(10).await;
     CORRECTED.store(false, Relaxed);
     let pos = bot.position()?;
-    bot.write_packet(ServerboundMovePlayerPos {
+    let illegal = ServerboundMovePlayerPos {
         pos: pos + Vec3::new(40., 0., 0.),
         flags: MoveFlags {
             on_ground: true,
             horizontal_collision: false,
         },
-    });
+    };
+    // Queue one complete tick so normal movement cannot take its position slot.
+    {
+        let mut ecs = bot.ecs.write();
+        let mut commands = ecs.commands();
+        commands.trigger(SendGamePacketEvent::new(
+            bot.entity,
+            ServerboundClientTickEnd {},
+        ));
+        commands.trigger(SendGamePacketEvent::new(bot.entity, illegal));
+        commands.trigger(SendGamePacketEvent::new(
+            bot.entity,
+            ServerboundClientTickEnd {},
+        ));
+    }
     wait_for(bot, "illegal move was not corrected", || {
         Ok(CORRECTED.load(Relaxed) && (bot.position()?.x - pos.x).abs() < 0.1)
     })
     .await?;
-    bot.write_command_packet("fill 6 -60 20 10 -42 20 stone");
+    // Leave room for the rocket to burn out. Thrust against a nearby wall
+    // can cause a second hit once the damage cooldown ends.
+    bot.write_command_packet("fill 6 -60 48 10 -42 48 stone");
     let health = bot.health()?;
     launch(bot, 2).await?;
     wait_for(bot, "wall impact", || {

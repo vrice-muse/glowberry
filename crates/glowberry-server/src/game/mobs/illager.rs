@@ -66,6 +66,9 @@ impl Game {
         hostile: &Hostile,
     ) -> Option<Target> {
         let attack = self.entities.mob(slot).ty.hooks.attack?;
+        if attack == AttackGoal::Vex {
+            return self.vex_goal(slot, victim);
+        }
         if attack == AttackGoal::Raider(Role::Ravager) && self.ravager_busy(slot) {
             return Some(Target {
                 feet: self.entities.mob(slot).pos,
@@ -73,19 +76,49 @@ impl Game {
                 pursuit: Some(Pursuit::Hold),
             });
         }
+        let raid = victim.is_none().then(|| self.raid_of(slot)).flatten();
+        let raiding = raid.is_some();
+        let won = raid
+            .is_some_and(|i| self.world.raids.list[i].status == crate::world::raids::Status::Loss);
+        // A cast finishes before celebrating. Drinking keeps its own clock
+        // and can overlap the celebration, even without another patient.
+        if attack == AttackGoal::Raider(Role::Evoker)
+            && won
+            && self.entities.mob(slot).state[0] != 0
+        {
+            return self.evoker_goal(slot, None);
+        }
+        let mob = self.entities.mob_mut(slot);
+        if won || illager::celebrating(mob) {
+            if won {
+                mob.set_aggressive(false);
+            }
+            if mob.goal_update() || !won {
+                illager::celebrate(mob, won);
+            }
+            if illager::celebrating(mob) {
+                if attack == AttackGoal::Witch {
+                    self.witch_goal(slot, None);
+                }
+                return Some(self.celebrate_raid(slot, attack));
+            }
+        }
         if attack == AttackGoal::Witch {
-            return self.witch_goal(slot, victim);
+            let goal = self.witch_goal(slot, victim);
+            return goal.or_else(|| raiding.then(|| self.raid_goal(slot))?);
         }
         if attack == AttackGoal::Raider(Role::Evoker) {
-            return self.evoker_goal(slot, victim);
-        }
-        if attack == AttackGoal::Vex {
-            return self.vex_goal(slot, victim);
+            let goal = self.evoker_goal(slot, victim);
+            return goal.or_else(|| raiding.then(|| self.raid_goal(slot))?);
         }
         let mob = self.entities.mob(slot);
         let Some(victim) = victim else {
             self.entities.mob_mut(slot).set_aggressive(false);
-            return self.patrol_goal(slot);
+            return if raiding {
+                self.raid_goal(slot)
+            } else {
+                self.patrol_goal(slot)
+            };
         };
         let (mut target, eyes, _) = self.melee_target(victim);
         if let Some(ranged) = &hostile.ranged
@@ -99,6 +132,34 @@ impl Game {
         }
         let melee = hostile.melee.as_ref()?;
         Some(self.melee_goal(slot, victim, melee, mob.goals.hostile(), None))
+    }
+
+    fn celebrate_raid(&mut self, slot: Slot, attack: AttackGoal) -> Target {
+        let mob = self.entities.mob_mut(slot);
+        let feet = mob.pos;
+        if mob.goal_update() {
+            if mob.on_ground && mob.vehicle == 0 && self.rng.below(20) == 0 {
+                mob.vel[1] = 0.42_f32 as f64;
+            }
+            if !mob.flags.silent() && self.rng.below(50) == 0 {
+                let sound = match attack {
+                    AttackGoal::Raider(Role::Pillager) => "minecraft:entity.pillager.celebrate",
+                    AttackGoal::Raider(Role::Vindicator) => "minecraft:entity.vindicator.celebrate",
+                    AttackGoal::Raider(Role::Evoker) => "minecraft:entity.evoker.celebrate",
+                    AttackGoal::Raider(Role::Ravager) => "minecraft:entity.ravager.celebrate",
+                    AttackGoal::Raider(Role::Illusioner) => "minecraft:entity.illusioner.ambient",
+                    AttackGoal::Witch => "minecraft:entity.witch.celebrate",
+                    _ => unreachable!(),
+                };
+                let pitch = 1. + (self.rng.next_f32() - self.rng.next_f32()) * 0.2;
+                self.entity_sound_from(sound, feet, 1., pitch, play::SoundSource::Hostile as i32);
+            }
+        }
+        Target {
+            feet,
+            eyes: None,
+            pursuit: Some(Pursuit::Hold),
+        }
     }
 
     pub(super) fn tick_vex_life(&mut self, slot: Slot) {
@@ -356,12 +417,14 @@ impl Game {
                 }
                 let height = boxes(y).iter().map(|b| b.max[1]).fold(0., f64::max);
                 self.entities.add_fangs(Fangs {
+                    sync: Default::default(),
                     id: self.next_entity_id,
                     uuid: crate::host::uuid().as_u128(),
                     pos: [x, y as f64 + height, z],
                     yaw: yaw.to_degrees() as f32,
                     owner,
                     warmup,
+                    on_ground: false,
                     saved: Default::default(),
                 });
                 self.next_entity_id += 1;
@@ -456,11 +519,10 @@ impl Game {
         {
             return;
         }
-        let bounds = mob.bbox();
+        let (bounds, on_ground) = (mob.bbox(), mob.on_ground);
         let [x0, y0, z0] = bounds.min.map(|n| (n - 0.2).floor() as i32);
         let [x1, y1, z1] = bounds.max.map(|n| (n + 0.2).floor() as i32);
-        let mut level =
-            crate::block::BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         let mut broken = false;
         for z in z0..=z1 {
             for y in y0..=y1 {
@@ -473,10 +535,10 @@ impl Game {
                 }
             }
         }
-        if !broken && mob.on_ground {
+        let effects = level.effects;
+        if !broken && on_ground {
             self.entities.mob_mut(slot).vel[1] = 0.42;
         }
-        let effects = level.effects;
         self.apply_effects(effects);
     }
 
@@ -584,6 +646,7 @@ impl Game {
                     _ => {}
                 }
             }
+            self.mob_event(slot, glowberry_data::game_event::ENTITY_ACTION, pos);
         }
         if attack > 0 {
             let mob = self.entities.mob_mut(slot);
@@ -601,14 +664,15 @@ fn strong_push(dx: f64, dz: f64) -> [f64; 3] {
 }
 
 pub(in crate::game) fn pair_fangs(f: &Fangs) -> Bytes {
+    let shown = f.sync.shown(f.now());
     encode(&play::AddEntity {
         entity_id: f.id,
         uuid: uuid::Uuid::from_u128(f.uuid),
         kind: i32::from(EntityTypeId::from_name("minecraft:evoker_fangs").unwrap().0),
-        position: f.pos,
-        yaw: f.yaw,
+        position: shown.pos,
+        yaw: shown.yaw,
         pitch: 0.,
-        head_yaw: f.yaw,
+        head_yaw: shown.yaw,
         data: 0,
         velocity: [0.; 3],
     })

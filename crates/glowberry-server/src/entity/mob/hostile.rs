@@ -1,6 +1,10 @@
 //! Settings and runtime state shared by hostile mob types.
 
+use glowberry_protocol::packets::play::AttributeModifier;
+use smallvec::SmallVec;
+
 use super::{GoalMemory, Mob};
+use crate::entity::attributes;
 
 pub struct Hostile {
     pub targeting: PlayerTargeting,
@@ -8,7 +12,6 @@ pub struct Hostile {
     pub melee: Option<Melee>,
     pub ranged: Option<Ranged>,
     pub burns_in_daylight: bool,
-    pub water_breathing: bool,
     pub baby: Option<Baby>,
     pub armour: f32,
     pub experience: i32,
@@ -33,6 +36,8 @@ pub struct PlayerTargeting {
     pub search_interval: u32,
     pub unseen_updates: u8,
     pub disguise: Option<&'static str>,
+    /// Targets closer than this distance (in blocks) are skipped during acquisition.
+    pub min_range: f64,
 }
 
 /// A ranged goal can share targeting and supply its own projectile and ammunition.
@@ -120,7 +125,7 @@ impl Mob {
             0.0
         };
         let base = self.ty.follow_range * (1.0 + bonus);
-        if self.ty.hostile.is_some() {
+        if self.extra.is_some() || self.ty.hooks.ballast.is_some() {
             self.attribute("minecraft:follow_range", base)
                 .clamp(0.0, 2048.0)
         } else {
@@ -160,22 +165,31 @@ impl Mob {
         Some(self.attribute(name, self.default_attribute(name)?))
     }
 
+    /// See [`crate::vitals::Landing::damage`].
+    pub fn fall_care(&self) -> [f64; 2] {
+        let tuned = |name, usual| self.registered_attribute(name).unwrap_or(usual);
+        let boost = f64::from(self.effects.level("minecraft:jump_boost"));
+        [
+            tuned("minecraft:safe_fall_distance", 3.) + boost,
+            tuned("minecraft:fall_damage_multiplier", 1.),
+        ]
+    }
+
     /// Use a contextual base for cases such as a rolled attack or a spawn bonus.
     pub fn attribute(&self, name: &str, fallback: f64) -> f64 {
-        let (mut base, modifiers) = self.saved_attribute(name, fallback);
-        if name == "minecraft:max_health" {
+        let boosted = name == "minecraft:max_health";
+        let loaded = self.ballast().is_some();
+        if self.extra.is_none() && !boosted && !loaded {
+            return self.base_attribute(name, fallback);
+        }
+        let (mut base, _) = self.saved_attribute(name, fallback);
+        if boosted {
             base = self.effects.health_with_boost(base);
         }
-        let (mut relative, mut multiplier) = (0.0, 1.0);
-        for modifier in modifiers {
-            match modifier.operation {
-                0 => base += modifier.amount,
-                1 => relative += modifier.amount,
-                _ => multiplier *= 1.0 + modifier.amount,
-            }
+        if !loaded && attributes::entry(self.extra.as_deref(), name).is_none() {
+            return base;
         }
-        let value = base * (1.0 + relative) * multiplier;
-        if value.is_finite() { value } else { fallback }
+        attributes::value(name, base, || self.saved_attribute(name, fallback).1)
     }
 
     /// Unusual saved attributes stay sparse alongside the rest of the entity NBT.
@@ -183,76 +197,65 @@ impl Mob {
         &self,
         name: &str,
         fallback: f64,
-    ) -> (
-        f64,
-        impl Iterator<Item = glowberry_protocol::packets::play::AttributeModifier<'_>>,
-    ) {
-        use glowberry_protocol::packets::play::AttributeModifier;
-        let fallback = self.base_attribute(name, fallback);
-        let attribute = self
-            .extra
-            .as_ref()
-            .and_then(|nbt| nbt.list("attributes"))
-            .into_iter()
-            .flatten()
-            .filter_map(glowberry_nbt::Tag::as_compound)
-            .find(|entry| entry.str("id") == Some(name));
-        let base = attribute
-            .and_then(|entry| entry.double("base"))
-            .unwrap_or(fallback);
-        let modifiers = attribute
-            .and_then(|entry| entry.list("modifiers"))
-            .into_iter()
-            .flatten()
-            .filter_map(glowberry_nbt::Tag::as_compound)
-            .filter_map(|entry| {
-                Some(AttributeModifier {
-                    id: entry.str("id")?,
-                    amount: entry.double("amount")?,
-                    operation: match entry.str("operation")? {
-                        "add_value" => 0,
-                        "add_multiplied_base" => 1,
-                        "add_multiplied_total" => 2,
-                        _ => return None,
-                    },
-                })
+    ) -> (f64, impl Iterator<Item = AttributeModifier<'_>>) {
+        let entry = attributes::entry(self.extra.as_deref(), name);
+        let base = entry
+            .and_then(attributes::base)
+            .unwrap_or_else(|| self.base_attribute(name, fallback));
+        let loaded = self.ballast().map_or(&[][..], |load| load.modifiers);
+        let loaded = loaded
+            .iter()
+            .filter(move |modifier| modifier.attribute == name)
+            .map(|modifier| AttributeModifier {
+                id: modifier.id,
+                amount: modifier.amount,
+                operation: modifier.operation.into(),
             });
-        (base, modifiers)
+        (base, attributes::modifiers(entry).chain(loaded))
     }
 }
 
 impl Mob {
-    /// Saves a new base for an attribute, keeping its modifiers. A follow
-    /// range bonus held in the mob moves into the same list first, because
-    /// a saved list replaces the one written from the bonus.
+    pub(crate) fn gear_changed(&mut self, slot: usize) {
+        for removed in self.effects.gear_changed(slot) {
+            self.change_attribute(removed.attribute, attributes::Change::Remove(&removed.id));
+        }
+    }
+
+    /// Saves a new base for an attribute, keeping its modifiers.
     pub fn set_attribute(&mut self, name: &str, base: f64) {
-        use glowberry_nbt::{Compound, Tag};
-        let follow = self
-            .follow_bonus
-            .is_finite()
-            .then(|| crate::entity::saved::follow_entry(self.ty.follow_range, self.follow_bonus));
-        if follow.is_some() {
-            self.follow_bonus = f64::NAN;
+        self.change_attribute(name, attributes::Change::Base(base));
+    }
+
+    /// A follow range bonus held in the mob moves into the saved list first,
+    /// because that list replaces the one written from the bonus.
+    pub fn change_attribute(&mut self, name: &str, change: attributes::Change<'_>) {
+        let usual = self.default_attribute(name).unwrap_or_default();
+        let base = self.base_attribute(name, usual);
+        let bonus = std::mem::replace(&mut self.follow_bonus, f64::NAN);
+        let mut extra = self.extra.take().unwrap_or_default();
+        let nbt = std::sync::Arc::make_mut(&mut extra);
+        if bonus.is_finite() {
+            let mut list = nbt
+                .list("attributes")
+                .map(<[_]>::to_vec)
+                .unwrap_or_default();
+            list.push(crate::entity::saved::follow_entry(
+                self.ty.follow_range,
+                bonus,
+            ));
+            nbt.insert("attributes", list);
         }
-        let extra = std::sync::Arc::make_mut(self.extra.get_or_insert_with(Default::default));
-        let mut list: Vec<Tag> = extra
-            .list("attributes")
-            .map(<[Tag]>::to_vec)
-            .unwrap_or_default();
-        list.extend(follow);
-        match list
-            .iter_mut()
-            .filter_map(Tag::as_compound_mut)
-            .find(|entry| entry.str("id") == Some(name))
-        {
-            Some(entry) => {
-                entry.insert("base", base);
-            }
-            None => list.push(Tag::compound(
-                Compound::new().with("id", name).with("base", base),
-            )),
+        if self.saved_scales().iter().any(|&(id, _)| id == name) {
+            attributes::change_implicit(nbt, name, base, change);
+        } else {
+            attributes::change(nbt, name, base, change);
         }
-        extra.insert("attributes", list);
+        self.extra = (!extra.is_empty()).then_some(extra);
+        if name == "minecraft:scale" {
+            self.effects.set_body_scale(self.attribute(name, 1.) as f32);
+        }
+        self.wake();
     }
 }
 
@@ -263,7 +266,13 @@ const EQUIPMENT: [&str; 8] = [
 impl Mob {
     pub fn equip_loot(&mut self, name: &str, stack: &glowberry_protocol::item::ItemStack) {
         self.set_equipment(name, stack, Some(2.0));
-        std::sync::Arc::make_mut(self.extra.as_mut().unwrap()).insert("PersistenceRequired", true);
+        self.persist();
+    }
+
+    /// Keeps it from despawning.
+    pub(crate) fn persist(&mut self) {
+        std::sync::Arc::make_mut(self.extra.get_or_insert_with(Default::default))
+            .insert("PersistenceRequired", true);
     }
 
     pub(crate) fn set_equipment(
@@ -272,25 +281,95 @@ impl Mob {
         stack: &glowberry_protocol::item::ItemStack,
         chance: Option<f32>,
     ) {
+        if self.effects.has_removed_gear()
+            && let Some(slot) = EQUIPMENT.iter().position(|&key| key == name)
+            && !stack.is_empty()
+            && !crate::inventory::same_stack(&self.equipment(name), stack)
+        {
+            self.gear_changed(slot);
+        }
+        // A pack's equipment table can roll an empty stack.
+        let Some(stack) = stack.to_nbt(|_| {}) else {
+            return;
+        };
         if name == "feet" {
             self.sync.flags |= super::MobSync::BOOTS_CHANGED;
         }
         let extra = std::sync::Arc::make_mut(self.extra.get_or_insert_with(Default::default));
-        for name in ["equipment", "drop_chances"] {
-            if extra.compound(name).is_none() {
-                extra.insert(name, glowberry_nbt::Compound::new());
+        let chance = chance.map(|chance| ("drop_chances", glowberry_nbt::Tag::from(chance)));
+        for (map, value) in [("equipment", stack.into())].into_iter().chain(chance) {
+            if extra.compound(map).is_none() {
+                extra.insert(map, glowberry_nbt::Compound::new());
+            }
+            let map = extra.compound_mut(map).unwrap();
+            map.insert(name, value);
+        }
+        self.dressed();
+    }
+
+    /// Puts `stack` in its hand, or empties it. A drop chance stays as it is.
+    pub(crate) fn hold(&mut self, stack: &glowberry_protocol::item::ItemStack) {
+        if self.effects.has_removed_gear()
+            && !crate::inventory::same_stack(&self.equipment("mainhand"), stack)
+        {
+            self.gear_changed(0);
+        }
+        const KEY: &str = "equipment";
+        let extra = std::sync::Arc::make_mut(self.extra.get_or_insert_with(Default::default));
+        let mut worn = match extra.remove(KEY) {
+            Some(glowberry_nbt::Tag::Compound(worn)) => *worn,
+            _ => glowberry_nbt::Compound::new(),
+        };
+        if let Some(stack) = stack.to_nbt(|_| {}) {
+            worn.insert("mainhand", stack);
+        } else {
+            worn.remove("mainhand");
+        }
+        if !worn.is_empty() {
+            extra.insert(KEY, worn);
+        }
+        if extra.is_empty() {
+            self.extra = None;
+        }
+    }
+
+    /// Empties the slots with these network ids. Their drop chances stay.
+    pub(crate) fn strip(&mut self, slots: impl IntoIterator<Item = u8>) {
+        const KEY: &str = "equipment";
+        let Some(extra) = &mut self.extra else {
+            return;
+        };
+        let extra = std::sync::Arc::make_mut(extra);
+        let mut changed = SmallVec::<[usize; 8]>::new();
+        if let Some(worn) = extra.compound_mut(KEY) {
+            for slot in slots {
+                if self.effects.has_removed_gear() {
+                    changed.push(usize::from(slot));
+                }
+                worn.remove(EQUIPMENT[usize::from(slot)]);
+            }
+            if worn.is_empty() {
+                extra.remove(KEY);
             }
         }
-        extra
-            .compound_mut("equipment")
-            .unwrap()
-            .insert(name, stack.to_nbt(|_| {}).unwrap());
-        if let Some(chance) = chance {
-            extra
-                .compound_mut("drop_chances")
-                .unwrap()
-                .insert(name, chance);
+        if extra.is_empty() {
+            self.extra = None;
         }
+        for slot in changed {
+            self.gear_changed(slot);
+        }
+        self.dressed();
+    }
+
+    /// Takes off everything sure to drop, cursed or not.
+    pub(crate) fn shed_kept(&mut self) -> SmallVec<[glowberry_protocol::item::ItemStack; 2]> {
+        let (slots, stacks): (SmallVec<[u8; 8]>, _) = self
+            .equipped()
+            .filter(|&(_, slot, _)| self.equipment_drop_chance(slot) > 1.)
+            .map(|(wire, _, stack)| (wire, stack))
+            .unzip();
+        self.strip(slots);
+        stacks
     }
 
     pub fn equipment(&self, slot: &str) -> glowberry_protocol::item::ItemStack {

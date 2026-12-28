@@ -13,9 +13,12 @@ use glowberry_protocol::{
     },
 };
 
-use super::{Game, projectiles::HitSource, ray::Ray};
+use smallvec::SmallVec;
+
+use super::{Game, fixtures::Force, projectiles::HitSource, ray::Ray};
+use crate::game::tables::{Cast, Stage, Who};
 use crate::{
-    block::{BlockView, BlockWorld, Effect, flags},
+    block::{BlockView, Effect, flags},
     block_entity::{BlockEntityData, StorageKind},
     entity::{
         ITEMS, ORBS, Slot, TNT,
@@ -33,9 +36,13 @@ use crate::{
 pub(super) enum Interaction {
     Keep,
     Wind,
+    /// A breeze's charge, which `mob_griefing` keeps from moving blocks.
+    Gust,
     Charged,
     WindBurst(f32),
-    RespawnBlock { water: bool },
+    RespawnBlock {
+        water: bool,
+    },
     Mob,
     BlueSkull,
     Tnt,
@@ -58,11 +65,16 @@ pub(super) struct Explosion {
     pub source: Option<Source>,
 }
 
+const EXPLOSION_RESISTANCE: &str = "minecraft:explosion_knockback_resistance";
+
 impl Explosion {
     fn is_wind(&self) -> bool {
         matches!(
             self.interaction,
-            Interaction::Wind | Interaction::Charged | Interaction::WindBurst(_)
+            Interaction::Wind
+                | Interaction::Gust
+                | Interaction::Charged
+                | Interaction::WindBurst(_)
         )
     }
 
@@ -127,6 +139,18 @@ impl Game {
         if !blast.power.is_finite() || !blast.centre.iter().all(|v| v.is_finite()) {
             return;
         }
+        let before = self.world.blame(Default::default());
+        if blast.source.is_some() {
+            self.world.blame(before);
+        }
+        self.world.game_event(
+            &self.rules,
+            glowberry_data::game_event::EXPLODE,
+            blast.centre,
+            false,
+            None,
+        );
+        self.world.blame(before);
         #[cfg(test)]
         if let Some(trace) = &mut self.world.trace {
             trace.push(crate::world::Traced::Explosion(blast.centre, blast.power));
@@ -137,6 +161,7 @@ impl Game {
         let decay = match blast.interaction {
             Interaction::Keep
             | Interaction::Wind
+            | Interaction::Gust
             | Interaction::Charged
             | Interaction::WindBurst(_) => None,
             Interaction::RespawnBlock { .. } | Interaction::Crystal => {
@@ -171,8 +196,11 @@ impl Game {
                 scratch.positions.swap(end, other);
             }
         }
+        if matches!(blast.interaction, Interaction::Gust) && !griefing {
+            scratch.positions.clear();
+        }
         if wind {
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             for &pos in &scratch.positions {
                 crate::block::wind_burst(&mut level, pos);
             }
@@ -272,11 +300,18 @@ impl Game {
                     }
                     push(&mut orb.velocity, impact.impulse);
                 }
-                crate::entity::FRAMES | crate::entity::PAINTINGS if !wind => {
-                    self.hit_wall_entity(slot, false, true)
+                _ if !wind && self.entities.is_guided(slot) && !self.entities.removed(slot) => {
+                    self.break_guided(slot, true);
+                }
+                _ if slot.is_fixture() && !wind && affect_items => {
+                    let blow = self.blow_by(cause, Force::Shove);
+                    self.knock(slot, blow);
                 }
                 crate::entity::CRYSTALS if !wind => {
-                    self.entities.crystal_mut(slot).destroy(false);
+                    if self.entities.crystal_mut(slot).destroy(false) {
+                        self.release_root(slot);
+                        self.crystal_lost(slot, cause);
+                    }
                 }
                 crate::entity::BOATS if !self.entities.removed(slot) => {
                     let bounds = self.entities.boat(slot).bounds();
@@ -294,6 +329,35 @@ impl Game {
                     }
                     push(&mut self.entities.cart_mut(slot).velocity, impact.impulse);
                 }
+                crate::entity::STANDS if !self.entities.removed(slot) => {
+                    let stand = self.entities.stand(slot);
+                    let resistance = stand.attribute(EXPLOSION_RESISTANCE, 0.0)
+                        + stand
+                            .gear()
+                            .map(|(slot, stack)| {
+                                crate::enchantments::attribute_value(
+                                    stack,
+                                    1 << slot,
+                                    EXPLOSION_RESISTANCE,
+                                    0.0,
+                                )
+                            })
+                            .sum::<f64>();
+                    let eye = stand.eye()[1] - pos[1];
+                    let impact = blast.impact(&self.world, pos, eye, stand.bounds(), resistance);
+                    if !wind {
+                        self.damage_stand(slot, impact.damage, kind, Default::default());
+                    }
+                    self.entities.stand_mut(slot).push(impact.impulse);
+                }
+                crate::entity::PROPS if !self.entities.removed(slot) => {
+                    let prop = self.entities.prop(slot);
+                    let eye = self.entities.eye_height(slot);
+                    let impact = blast.impact(&self.world, pos, eye, prop.bounds(), 0.0);
+                    let mut velocity = prop.velocity();
+                    push(&mut velocity, impact.impulse);
+                    self.entities.prop_mut(slot).set_velocity(velocity);
+                }
                 TNT => {
                     let entity = self.entities.tnt(slot);
                     if entity.removed {
@@ -308,14 +372,14 @@ impl Game {
                     if mob.death_ticks >= 20 {
                         continue;
                     }
-                    let resistance = mob.attribute("minecraft:explosion_knockback_resistance", 0.0)
+                    let resistance = mob.attribute(EXPLOSION_RESISTANCE, 0.0)
                         + mob
                             .equipped()
                             .map(|(slot, _, stack)| {
                                 crate::enchantments::attribute_value(
                                     &stack,
                                     1 << slot,
-                                    "minecraft:explosion_knockback_resistance",
+                                    EXPLOSION_RESISTANCE,
                                     0.0,
                                 )
                             })
@@ -344,6 +408,16 @@ impl Game {
                             &mut self.world,
                             "minecraft:charged_creeper/root",
                             victim,
+                            Stage::when(|| {
+                                let cast = Cast::around(&self.players, &self.entities);
+                                let by = attacker.and_then(|(id, _)| cast.find(id));
+                                Stage::new(Cast {
+                                    attacker: by,
+                                    direct: by,
+                                    damage: Some(kind),
+                                    ..cast.by(Who::Slot(&self.entities, slot))
+                                })
+                            }),
                         );
                         head = stacks.is_empty();
                         for stack in stacks {
@@ -357,6 +431,9 @@ impl Game {
                 _ => {}
             }
         }
+        if !wind {
+            self.blast_parts(blast, &area, kind, attacker);
+        }
         for index in 0..self.players.len() {
             let player = &self.players[index];
             if player.game_mode == GameMode::Spectator
@@ -368,16 +445,17 @@ impl Game {
             {
                 continue;
             }
-            let resistance = crate::inventory::ARMOUR
-                .map(|slot| {
+            let resistance = player.tuned(EXPLOSION_RESISTANCE, || {
+                let worn = crate::inventory::ARMOUR.map(|slot| {
                     crate::enchantments::attribute_value(
                         player.inventory.slot(slot),
                         crate::enchantments::armour_mask(slot),
-                        "minecraft:explosion_knockback_resistance",
+                        EXPLOSION_RESISTANCE,
                         0.0,
                     )
-                })
-                .sum::<f64>();
+                });
+                worn.into_iter().sum()
+            });
             let eye_height = player.actor().eye_position()[1] - player.position[1];
             let impact = blast.impact(
                 &self.world,
@@ -413,6 +491,35 @@ impl Game {
             if can_be_pushed {
                 self.players[index].add_motion(impact.impulse);
             }
+        }
+    }
+
+    /// A body made of parts is hit once more for each of them, though only
+    /// the whole of it is pushed.
+    fn blast_parts(
+        &mut self,
+        blast: &Explosion,
+        area: &Aabb,
+        kind: DamageKind,
+        attacker: Option<(i32, [f64; 3])>,
+    ) {
+        let source = blast.source.map(|source| source.entity_id);
+        let mut hits = SmallVec::<[_; 8]>::new();
+        self.entities.visit_parts(area, |slot, part, bounds| {
+            let near = blast.distance(super::projectiles::foot(&bounds)) <= 1.;
+            if near && Some(self.entities.mob(slot).id) != source {
+                hits.push((slot, part, bounds));
+            }
+        });
+        for (slot, part, bounds) in hits {
+            let eye = (bounds.max[1] - bounds.min[1]) * 0.85;
+            let foot = super::projectiles::foot(&bounds);
+            let impact = blast.impact(&self.world, foot, eye, bounds, 0.);
+            let source = HitSource {
+                part,
+                ..HitSource::melee(attacker)
+            };
+            self.damage_mob_from(slot, impact.damage, kind.registry_name(), source, 0, false);
         }
     }
 
@@ -452,12 +559,17 @@ impl Game {
             let empty = &ItemStack::EMPTY;
             let shulker = match &entity {
                 Some(BlockEntityData::Storage(storage))
-                    if storage.kind == StorageKind::ShulkerBox =>
+                    if storage.kind == StorageKind::ShulkerBox && !loot::block_replaced(state) =>
                 {
                     Some(storage)
                 }
                 _ => None,
             };
+            let time = self.world.game_time();
+            let saved = entity
+                .as_ref()
+                .filter(|_| glowberry_data::definitions::any())
+                .map(|data| data.save_nbt(pos, time));
             if let Some(id) = state.block().loot_owner() {
                 loot::block_sequence(&mut self.world, id, |world, rng| {
                     let context = Breaking {
@@ -469,8 +581,16 @@ impl Game {
                         luck: 0.0,
                         explosion_radius: radius,
                         block_at: &|at| world.block(at),
+                        stage: Stage::block(world, saved.as_ref()).map(|(world, mut stage)| {
+                            stage.cast = Cast::around(&self.players, &self.entities);
+                            stage.cast.this = source.and_then(|s| stage.cast.find(s.entity_id));
+                            (world, stage)
+                        }),
                     };
                     loot::for_block_drop(&context, rng, |stack| {
+                        if stack.is_empty() {
+                            return;
+                        }
                         let stack = match shulker {
                             Some(storage) => storage.pack_shulker(stack),
                             None => stack,
@@ -479,28 +599,18 @@ impl Game {
                     });
                 });
             }
-            match entity {
-                Some(BlockEntityData::Storage(storage))
-                    if storage.kind != StorageKind::ShulkerBox =>
-                {
-                    self.drop_removed_block_entity(pos, state, BlockEntityData::Storage(storage));
+        }
+        // Loose contents survive even when the block itself drops nothing.
+        // A shulker's slots travel only on the box. Blasts award no furnace XP.
+        match entity {
+            Some(BlockEntityData::Storage(storage)) if storage.kind == StorageKind::ShulkerBox => {}
+            Some(BlockEntityData::Furnace(furnace)) => {
+                for stack in furnace.items {
+                    self.spawn_block_drop(pos, stack);
                 }
-                Some(BlockEntityData::Lectern(desk)) => self.spawn_block_drop(pos, desk.book),
-                Some(data @ BlockEntityData::Display(_)) => {
-                    self.drop_removed_block_entity(pos, state, data)
-                }
-                Some(BlockEntityData::Campfire(fire)) => {
-                    for stack in fire.items {
-                        self.spawn_block_drop(pos, stack);
-                    }
-                }
-                Some(BlockEntityData::Furnace(furnace)) => {
-                    for stack in furnace.items {
-                        self.spawn_block_drop(pos, stack);
-                    }
-                }
-                _ => {}
             }
+            Some(data) => self.drop_removed_block_entity(pos, state, data),
+            None => {}
         }
         self.blast_write(pos, block::AIR, effects);
         self.release_silverfish(pos, state);
@@ -536,7 +646,7 @@ impl Game {
         state: glowberry_data::BlockState,
         effects: &mut Vec<Effect>,
     ) {
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         level.effects = std::mem::take(effects);
         level.set_block(pos, state, flags::DEFAULT);
         *effects = level.effects;
@@ -562,13 +672,15 @@ impl Game {
             block_count,
             particle_id: Some(particle_id),
             sound: blast.source.is_none_or(|source| !source.silent).then(|| {
-                SoundEventId::from_name(if matches!(blast.interaction, Interaction::Charged) {
-                    "minecraft:entity.breeze.wind_burst"
-                } else if wind {
-                    "minecraft:entity.wind_charge.wind_burst"
-                } else {
-                    "minecraft:entity.generic.explode"
-                })
+                SoundEventId::from_name(
+                    if matches!(blast.interaction, Interaction::Gust | Interaction::Charged) {
+                        "minecraft:entity.breeze.wind_burst"
+                    } else if wind {
+                        "minecraft:entity.wind_charge.wind_burst"
+                    } else {
+                        "minecraft:entity.generic.explode"
+                    },
+                )
                 .unwrap()
             }),
             block_particles: if wind {
@@ -651,7 +763,10 @@ fn trace(
                             0.
                         } else if matches!(
                             interaction,
-                            Interaction::Wind | Interaction::Charged | Interaction::WindBurst(_)
+                            Interaction::Wind
+                                | Interaction::Gust
+                                | Interaction::Charged
+                                | Interaction::WindBurst(_)
                         ) {
                             if tags::block::BLOCKS_WIND_CHARGE_EXPLOSIONS.contains(state.block().0)
                             {
@@ -1056,10 +1171,11 @@ mod tests {
                     assert_eq!(dropped, count);
                 } else {
                     let mut dropped = 0;
-                    game.world.set_block_with_drops(pos, block::AIR, |stack| {
-                        assert_eq!(stack.item(), item);
-                        dropped += stack.count();
-                    });
+                    game.world
+                        .set_block_with_drops(pos, block::AIR, false, |stack| {
+                            assert_eq!(stack.item(), item);
+                            dropped += stack.count();
+                        });
                     assert_eq!(dropped, count);
                 }
                 assert!(game.world.block_entity(pos).is_none());
@@ -1208,6 +1324,418 @@ mod tests {
                 );
             }
         }
+        game.world.shutdown();
+    }
+
+    #[test]
+    fn creeper_drops_match_vanilla_probe() {
+        let Ok(path) = std::env::var("GLOWBERRY_CREEPER_DROPS_TRACE") else {
+            return;
+        };
+        use crate::{
+            entity::projectile,
+            game::{
+                entity_chunks::tests::{TestWorld, load, open_game},
+                projectiles::Shot,
+            },
+            world::chunk::ChunkPos,
+        };
+        use glowberry_anvil::{
+            Difficulty,
+            gamerules::{RuleValue, find_rule},
+        };
+        use glowberry_nbt::Compound;
+
+        let trace = std::fs::read_to_string(path).unwrap();
+        let discs = tags::item::CREEPER_DROP_MUSIC_DISCS;
+        let mut checked = 0usize;
+
+        for line in trace.lines() {
+            let parts: Vec<_> = line.split_whitespace().collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let kv = |key: &str| {
+                parts
+                    .iter()
+                    .find_map(|p| p.strip_prefix(key).and_then(|rest| rest.strip_prefix('=')))
+                    .unwrap_or_else(|| panic!("missing {key} in {line}"))
+            };
+            let dir = TestWorld(
+                std::env::temp_dir().join(format!("glowberry-creeper-{}", uuid::Uuid::new_v4())),
+            );
+            let mut game = open_game(&dir.0);
+            game.world.set_difficulty(Difficulty::Normal);
+            game.world.set_day_time(18_000);
+            load(&mut game, ChunkPos { x: 0, z: 0 });
+            for x in 0..=15 {
+                for z in 0..=15 {
+                    game.world
+                        .set_block(BlockPos::new(x, 79, z), block::BEDROCK);
+                }
+            }
+            let mob_drops_rule = find_rule("mob_drops").unwrap();
+            let grief_rule = find_rule("mob_griefing").unwrap();
+
+            match parts[0] {
+                "disc" => {
+                    let mode = parts[1];
+                    game.world.set_game_rule(
+                        mob_drops_rule,
+                        RuleValue::Bool(mode != "skeleton-mob-drops-off"),
+                    );
+                    let mut creeper_nbt =
+                        Compound::new().with("NoAI", true).with("Health", 1.0_f32);
+                    if mode == "charged-skeleton-arrow" {
+                        creeper_nbt.insert("powered", true);
+                    }
+                    let creeper = game
+                        .summon("minecraft:creeper", [8.5, 80.0, 8.5], creeper_nbt)
+                        .unwrap();
+                    let killer_kind = match mode {
+                        "stray-arrow" => "minecraft:stray",
+                        "bogged-arrow" => "minecraft:bogged",
+                        "parched-arrow" => "minecraft:parched",
+                        "wither-melee" => "minecraft:wither_skeleton",
+                        "pillager-arrow" => "minecraft:pillager",
+                        _ => "minecraft:skeleton",
+                    };
+                    let killer = game
+                        .summon(
+                            killer_kind,
+                            [5.5, 80.0, 8.5],
+                            Compound::new().with("NoAI", true),
+                        )
+                        .unwrap();
+                    let (killer_id, killer_uuid, killer_pos) = {
+                        let mob = game.entities.mob(killer);
+                        (mob.id, mob.uuid.as_u128(), mob.pos)
+                    };
+                    if mode.ends_with("-melee") {
+                        game.damage_mob(
+                            creeper,
+                            10.0,
+                            "minecraft:mob_attack",
+                            Some((killer_id, killer_pos)),
+                            0,
+                            false,
+                        );
+                    } else {
+                        game.launch_projectile(
+                            &projectile::ARROW,
+                            Shot {
+                                owner: (killer_id, killer_uuid),
+                                position: [7.5, 80.5, 8.5],
+                                direction: [1.0, 0.0, 0.0],
+                                inherited: [0.0; 3],
+                                speed: 2.0,
+                                spread: 0.0,
+                                base_damage: 5.0,
+                                critical: false,
+                                pickup: crate::entity::arrow::Pickup::Disallowed,
+                                ammunition: crate::entity::arrow::plain_arrow(),
+                                weapon: crate::loot::farm_stack("bow", 1),
+                            },
+                        );
+                        if mode == "skeleton-dead-arrow" {
+                            game.entities.remove_where(|_, s| s == killer);
+                        }
+                        for _ in 0..5 {
+                            game.tick_entities();
+                            if game.entities.mob(creeper).health <= 0.0 {
+                                break;
+                            }
+                        }
+                    }
+                    assert!(game.entities.mob(creeper).health <= 0.0, "{line}");
+                    let dropped: Vec<_> = game
+                        .entities
+                        .all_slots()
+                        .filter(|s| s.pool() == ITEMS && !game.entities.item(*s).removed)
+                        .map(|s| game.entities.item(s).stack.item())
+                        .collect();
+                    let disc_count = dropped.iter().filter(|id| discs.contains(id.0)).count();
+                    let want_disc = line.contains("music_disc_");
+                    assert_eq!(disc_count, usize::from(want_disc), "{line}");
+                    if mode == "skeleton-mob-drops-off" {
+                        assert!(dropped.is_empty(), "{line}");
+                    }
+                    checked += 1;
+                }
+                "head-single" => {
+                    let victim_kind = format!("minecraft:{}", parts[1]);
+                    game.summon(
+                        &victim_kind,
+                        [9.0, 80.0, 8.5],
+                        Compound::new().with("NoAI", true).with("Health", 1.0_f32),
+                    )
+                    .unwrap();
+                    game.summon(
+                        "minecraft:creeper",
+                        [8.5, 80.0, 8.5],
+                        Compound::new()
+                            .with("powered", true)
+                            .with("ignited", true)
+                            .with("Fuse", 1_i16),
+                    )
+                    .unwrap();
+                    for _ in 0..3 {
+                        game.tick_entities();
+                        game.sweep_entities();
+                    }
+                    let dropped: Vec<_> = game
+                        .entities
+                        .all_slots()
+                        .filter(|s| s.pool() == ITEMS && !game.entities.item(*s).removed)
+                        .map(|s| {
+                            game.entities
+                                .item(s)
+                                .stack
+                                .item()
+                                .name()
+                                .strip_prefix("minecraft:")
+                                .unwrap()
+                        })
+                        .collect();
+                    let expected_head = [
+                        "wither_skeleton_skull",
+                        "zombie_head",
+                        "skeleton_skull",
+                        "creeper_head",
+                        "piglin_head",
+                    ]
+                    .into_iter()
+                    .find(|h| line.contains(h));
+                    let actual_heads: Vec<_> = dropped
+                        .iter()
+                        .copied()
+                        .filter(|n| n.contains("head") || n.contains("skull"))
+                        .collect();
+                    assert_eq!(
+                        actual_heads.as_slice(),
+                        expected_head.as_slice(),
+                        "{line}: got {dropped:?}"
+                    );
+                    checked += 1;
+                }
+                "head-case" => {
+                    let case = parts[1];
+                    game.world
+                        .set_game_rule(grief_rule, RuleValue::Bool(case != "griefing-false"));
+                    game.world
+                        .set_game_rule(mob_drops_rule, RuleValue::Bool(case != "mob-drops-false"));
+                    match case {
+                        "three-zombies" => {
+                            for i in 0..3 {
+                                game.summon(
+                                    "minecraft:zombie",
+                                    [9.0 + f64::from(i) * 0.2, 80.0, 8.5],
+                                    Compound::new().with("NoAI", true).with("Health", 1.0_f32),
+                                )
+                                .unwrap();
+                            }
+                        }
+                        "pig-zombie-skeleton" => {
+                            game.summon(
+                                "minecraft:pig",
+                                [9.0, 80.0, 8.5],
+                                Compound::new().with("NoAI", true).with("Health", 1.0_f32),
+                            )
+                            .unwrap();
+                            game.summon(
+                                "minecraft:zombie",
+                                [9.2, 80.0, 8.5],
+                                Compound::new().with("NoAI", true).with("Health", 1.0_f32),
+                            )
+                            .unwrap();
+                            game.summon(
+                                "minecraft:skeleton",
+                                [9.4, 80.0, 8.5],
+                                Compound::new().with("NoAI", true).with("Health", 1.0_f32),
+                            )
+                            .unwrap();
+                        }
+                        "totem-zombie-skeleton" => {
+                            game.summon(
+                                "minecraft:zombie",
+                                [9.0, 80.0, 8.5],
+                                Compound::new()
+                                    .with("NoAI", true)
+                                    .with("Health", 1.0_f32)
+                                    .with(
+                                        "equipment",
+                                        Compound::new().with(
+                                            "offhand",
+                                            Compound::new()
+                                                .with("id", "minecraft:totem_of_undying")
+                                                .with("count", 1_i32),
+                                        ),
+                                    ),
+                            )
+                            .unwrap();
+                            game.summon(
+                                "minecraft:skeleton",
+                                [9.2, 80.0, 8.5],
+                                Compound::new().with("NoAI", true).with("Health", 1.0_f32),
+                            )
+                            .unwrap();
+                        }
+                        _ => {
+                            game.summon(
+                                "minecraft:zombie",
+                                [9.0, 80.0, 8.5],
+                                Compound::new().with("NoAI", true).with("Health", 1.0_f32),
+                            )
+                            .unwrap();
+                        }
+                    }
+                    game.summon(
+                        "minecraft:creeper",
+                        [8.5, 80.0, 8.5],
+                        Compound::new()
+                            .with("powered", case != "uncharged-zombie")
+                            .with("ignited", true)
+                            .with("Fuse", 1_i16),
+                    )
+                    .unwrap();
+                    for _ in 0..3 {
+                        game.tick_entities();
+                        game.sweep_entities();
+                    }
+                    let heads = game
+                        .entities
+                        .all_slots()
+                        .filter(|s| {
+                            s.pool() == ITEMS && !game.entities.item(*s).removed && {
+                                let name = game.entities.item(*s).stack.item().name();
+                                name.contains("head") || name.contains("skull")
+                            }
+                        })
+                        .count();
+                    assert_eq!(heads, kv("heads").parse::<usize>().unwrap(), "{line}");
+                    checked += 1;
+                }
+                _ => {}
+            }
+            game.world.shutdown();
+        }
+        assert_eq!(checked, 31);
+    }
+
+    #[test]
+    fn skeleton_and_stray_arrows_drop_discs_and_charged_creeper_drops_one_head() {
+        use crate::{
+            entity::projectile,
+            game::{
+                entity_chunks::tests::{TestWorld, load, open_game},
+                projectiles::Shot,
+            },
+            world::chunk::ChunkPos,
+        };
+        use glowberry_anvil::Difficulty;
+        use glowberry_nbt::Compound;
+
+        let dir = TestWorld(
+            std::env::temp_dir().join(format!("glowberry-creeper-unit-{}", uuid::Uuid::new_v4())),
+        );
+        let mut game = open_game(&dir.0);
+        game.world.set_difficulty(Difficulty::Normal);
+        game.world.set_day_time(18_000);
+        load(&mut game, ChunkPos { x: 0, z: 0 });
+        for x in 0..=15 {
+            for z in 0..=15 {
+                game.world
+                    .set_block(BlockPos::new(x, 79, z), block::BEDROCK);
+            }
+        }
+        let discs = tags::item::CREEPER_DROP_MUSIC_DISCS;
+        for shooter_kind in ["minecraft:skeleton", "minecraft:stray"] {
+            game.entities.remove_where(|_, _| true);
+            let creeper = game
+                .summon(
+                    "minecraft:creeper",
+                    [8.5, 80.0, 8.5],
+                    Compound::new().with("NoAI", true).with("Health", 1.0_f32),
+                )
+                .unwrap();
+            let shooter = game
+                .summon(
+                    shooter_kind,
+                    [5.5, 80.0, 8.5],
+                    Compound::new().with("NoAI", true),
+                )
+                .unwrap();
+            let owner = {
+                let m = game.entities.mob(shooter);
+                (m.id, m.uuid.as_u128())
+            };
+            game.launch_projectile(
+                &projectile::ARROW,
+                Shot {
+                    owner,
+                    position: [7.5, 80.5, 8.5],
+                    direction: [1.0, 0.0, 0.0],
+                    inherited: [0.0; 3],
+                    speed: 2.0,
+                    spread: 0.0,
+                    base_damage: 5.0,
+                    critical: false,
+                    pickup: crate::entity::arrow::Pickup::Disallowed,
+                    ammunition: crate::entity::arrow::plain_arrow(),
+                    weapon: crate::loot::farm_stack("bow", 1),
+                },
+            );
+            for _ in 0..5 {
+                game.tick_entities();
+                if game.entities.mob(creeper).health <= 0.0 {
+                    break;
+                }
+            }
+            let disc_count = game
+                .entities
+                .all_slots()
+                .filter(|s| {
+                    s.pool() == ITEMS
+                        && !game.entities.item(*s).removed
+                        && discs.contains(game.entities.item(*s).stack.item().0)
+                })
+                .count();
+            assert_eq!(disc_count, 1, "{shooter_kind} should drop one music disc");
+        }
+
+        // Charged creeper killing three zombies drops exactly one zombie head.
+        game.entities.remove_where(|_, _| true);
+        for i in 0..3 {
+            game.summon(
+                "minecraft:zombie",
+                [9.0 + f64::from(i) * 0.2, 80.0, 8.5],
+                Compound::new().with("NoAI", true).with("Health", 1.0_f32),
+            )
+            .unwrap();
+        }
+        game.summon(
+            "minecraft:creeper",
+            [8.5, 80.0, 8.5],
+            Compound::new()
+                .with("powered", true)
+                .with("ignited", true)
+                .with("Fuse", 1_i16),
+        )
+        .unwrap();
+        for _ in 0..3 {
+            game.tick_entities();
+            game.sweep_entities();
+        }
+        let heads = game
+            .entities
+            .all_slots()
+            .filter(|s| {
+                s.pool() == ITEMS
+                    && !game.entities.item(*s).removed
+                    && game.entities.item(*s).stack.item().name() == "minecraft:zombie_head"
+            })
+            .count();
+        assert_eq!(heads, 1);
         game.world.shutdown();
     }
 }

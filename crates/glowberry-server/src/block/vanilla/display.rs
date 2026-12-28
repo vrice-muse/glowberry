@@ -1,8 +1,9 @@
 use super::{Actor, Behaviour, BlockWorld, flags, relative, set};
+use crate::game::tables::Stage;
 use crate::{
     block::{DirectionExt, Effect, HeldItemChange, redstone},
     block_entity::{
-        BlockEntityData,
+        BlockEntityData, Retry,
         display::{self, Contents},
     },
     world::World,
@@ -26,21 +27,41 @@ pub fn read(world: &World, pos: BlockPos) -> Option<&Contents> {
     }
 }
 
-pub fn unpack_pot(world: &mut World, pos: BlockPos) {
-    let Some(BlockEntityData::Display(d)) = world.block_entity(pos).map(|be| &be.data) else {
-        return;
+/// What the pot at `pos` is still to be filled from, as `Display::pending`.
+fn pending(world: &World, pos: BlockPos) -> Option<(&str, i64, &Retry)> {
+    match &world.block_entity(pos)?.data {
+        BlockEntityData::Display(d) => d.pending(),
+        _ => None,
+    }
+}
+
+/// Rolls what a pot is still to hold, and says whether it can be used. A
+/// table that was stopped stays for the next try, which a `machine` has to
+/// wait for as it does at a chest.
+#[must_use]
+pub fn unpack_pot(world: &mut World, pos: BlockPos, machine: bool) -> bool {
+    let now = world.game_time();
+    let Some((table, seed, retry)) = pending(world, pos) else {
+        return true;
     };
-    let Some((table, seed)) = d.pending() else {
-        return;
-    };
+    if machine && retry.holds_back(table, now) {
+        return false;
+    }
     let table = table.to_owned();
-    let item = crate::loot::single_stack(world, &table, seed, 0.);
+    let item = crate::loot::single_stack(world, &table, seed, 0., Stage::beside(pos));
+    let Ok(item) = item else {
+        if machine && let Some((_, _, retry)) = pending(world, pos) {
+            retry.stopped(&table, now);
+        }
+        return false;
+    };
     let BlockEntityData::Display(d) = &mut world.block_entity_mut(pos).unwrap().data else {
         unreachable!()
     };
     d.extra.remove("LootTable");
     d.extra.remove("LootTableSeed");
-    d.contents = Contents::Pot(item);
+    d.contents = Contents::pot(item);
+    true
 }
 
 pub fn write(world: &mut World, pos: BlockPos, slot: usize, stack: ItemStack) -> bool {
@@ -50,11 +71,13 @@ pub fn write(world: &mut World, pos: BlockPos, slot: usize, stack: ItemStack) ->
         return false;
     };
     match &mut d.contents {
-        Contents::Pot(item) => *item = stack,
+        Contents::Pot(item, _) => *item = stack,
         Contents::Shelf(items) => items[slot] = stack,
         Contents::Books { items, last } => {
-            items[slot] = stack;
-            *last = slot as i32;
+            if !items[slot].is_empty() || !stack.is_empty() {
+                items[slot] = stack;
+                *last = slot as i32;
+            }
         }
         Contents::Disc { position, .. } => {
             let position = *position;
@@ -76,14 +99,25 @@ const OCCUPIED: [&str; 6] = [
     "slot_5_occupied",
 ];
 
-pub fn interrupt(level: &mut BlockWorld<'_>, pos: BlockPos, old: BlockState) {
-    if old.get(HAS_RECORD) == Some(true) {
-        level.level_event(None, 1011, pos, 0);
-    }
+/// The music stops, for whoever listens and then for the clients.
+pub fn stop(level: &mut BlockWorld<'_>, pos: BlockPos) {
+    level.emit_machine_event(pos, glowberry_data::game_event::JUKEBOX_STOP_PLAY);
+    level.level_event(None, 1011, pos, 0);
 }
 
 /// Commit the visible state and comparator changes after a player or machine transfer.
 pub fn changed(level: &mut BlockWorld<'_>, pos: BlockPos) {
+    commit(level, pos, true);
+}
+
+/// Commit what a command put in the slots at `pos`. Unless the block's rules
+/// have it `tell` the blocks around it, they only find out later.
+pub fn commit(level: &mut BlockWorld<'_>, pos: BlockPos, tell: bool) {
+    settle(level, pos, tell, false);
+}
+
+/// A book in the player's `hand` is their doing, which the click sends itself.
+fn settle(level: &mut BlockWorld<'_>, pos: BlockPos, tell: bool, hand: bool) {
     let state = level.block(pos);
     match level.world().and_then(|w| read(w, pos)) {
         Some(Contents::Books { items, .. }) => {
@@ -95,9 +129,14 @@ pub fn changed(level: &mut BlockWorld<'_>, pos: BlockPos) {
             }
             if next != state {
                 level.set_block(pos, next, flags::DEFAULT);
+                if hand {
+                    level.emit_game_event(pos, glowberry_data::game_event::BLOCK_CHANGE, next);
+                } else {
+                    level.emit_machine_event(pos, glowberry_data::game_event::BLOCK_CHANGE);
+                }
             }
         }
-        Some(Contents::Shelf(_) | Contents::Pot(_)) => level.sync_block_entity(pos),
+        Some(Contents::Shelf(_) | Contents::Pot(..)) => level.sync_block_entity(pos),
         Some(Contents::Disc {
             item,
             song,
@@ -107,13 +146,15 @@ pub fn changed(level: &mut BlockWorld<'_>, pos: BlockPos) {
             let next = set(state, HAS_RECORD, !item.is_empty());
             let track = *song;
             let stopping = *stop_pending;
-            if next != state {
-                level.set_block(pos, next, flags::SEND);
-                if let Some(track) = track {
-                    level.level_event(None, 1010, pos, track.id);
-                } else if stopping {
-                    level.level_event(None, 1011, pos, 0);
-                }
+            level.set_block(pos, next, flags::SEND);
+            // One disc can take the place of another.
+            level.emit_machine_event(pos, glowberry_data::game_event::BLOCK_CHANGE);
+            if let Some(track) = track {
+                level.level_event(None, 1010, pos, track.id);
+            } else if stopping {
+                stop(level, pos);
+            }
+            if next != state && tell {
                 level.notify_neighbours(pos, state.block());
             }
         }
@@ -123,7 +164,9 @@ pub fn changed(level: &mut BlockWorld<'_>, pos: BlockPos) {
             }
         }
     }
-    redstone::notify_comparators(level, pos);
+    if tell {
+        redstone::notify_comparators(level, pos);
+    }
 }
 
 fn click(
@@ -137,14 +180,15 @@ fn click(
     let pos = hit.pos;
     if state.block() == glowberry_data::block::DECORATED_POT.block()
         && let Some(world) = level.world_mut()
+        && !unpack_pot(world, pos, false)
     {
-        unpack_pot(world, pos);
+        return true;
     }
     let Some(contents) = level.world().and_then(|w| read(w, pos)) else {
         return false;
     };
     let mut slot = 0;
-    if !matches!(contents, Contents::Pot(_))
+    if !matches!(contents, Contents::Pot(..))
         && let Some(face) = state.get(FACING)
     {
         if hit.face != face {
@@ -174,12 +218,15 @@ fn click(
     };
     let mut sound = None;
     let mut drop = None;
+    let plays = matches!(contents, Contents::Disc { .. });
     let (new, change) = match contents {
-        Contents::Pot(_) => {
+        Contents::Pot(..) => {
             use crate::inventory::{max_size, same_kind};
             let accepts = !held.is_empty()
                 && (old.is_empty() || (same_kind(old, held) && old.count() < max_size(old)));
             let count = old.count() + 1;
+            // Heard whether or not anything goes in.
+            level.emit_game_event(pos, glowberry_data::game_event::BLOCK_CHANGE, state);
             if !accepts {
                 level.play_sound(
                     None,
@@ -210,16 +257,18 @@ fn click(
                 });
                 return true;
             }
-            sound = Some(match (held.is_empty(), old.is_empty()) {
+            let empty = (held.is_empty(), old.is_empty());
+            let change =
+                (!actor.creative || !old.is_empty()).then(|| HeldItemChange::Replace(old.clone()));
+            // Heard whether or not anything changes hands, and nobody answers for it.
+            level.emit_machine_event(pos, glowberry_data::game_event::ITEM_INTERACT_FINISH);
+            sound = Some(match empty {
                 (true, true) => return false,
                 (true, false) => "minecraft:block.shelf.take_item",
                 (false, true) => "minecraft:block.shelf.place_item",
                 _ => "minecraft:block.shelf.single_swap",
             });
-            (
-                held.clone(),
-                (!actor.creative || !old.is_empty()).then(|| HeldItemChange::Replace(old.clone())),
-            )
+            (held.clone(), change)
         }
         Contents::Books { .. } => {
             let insert = old.is_empty();
@@ -259,8 +308,13 @@ fn click(
             }
         }
     };
+    let inserted = plays && !new.is_empty();
+    let taken = new.is_empty();
     write(level.world_mut().unwrap(), pos, slot, new);
-    changed(level, pos);
+    settle(level, pos, true, taken);
+    if inserted {
+        level.emit_game_event(pos, glowberry_data::game_event::BLOCK_CHANGE, state);
+    }
     if let Some(sound) = sound {
         level.play_sound(None, pos, sound, 1., 1.);
     }
@@ -284,8 +338,15 @@ fn click(
     true
 }
 
-fn shatter(level: &mut BlockWorld<'_>, pos: BlockPos, state: BlockState) {
-    use crate::loot::{self, Breaking};
+fn shatter(
+    level: &mut BlockWorld<'_>,
+    pos: BlockPos,
+    state: BlockState,
+    hit: crate::block::ProjectileHit,
+) {
+    if !hit.is_impact() || !super::projectile_may_break(level, hit) {
+        return;
+    }
     let cracked = set(state, glowberry_data::property::CRACKED, true);
     level.level_event(
         None,
@@ -293,31 +354,9 @@ fn shatter(level: &mut BlockWorld<'_>, pos: BlockPos, state: BlockState) {
         pos,
         i32::from(cracked.id()),
     );
-    // The table needs the decorations before the replacement spills the contents.
-    if let Some(world) = level.world_mut()
-        && world.game_rules().get_bool("minecraft:block_drops", true)
-        && let Some(owner) = cracked.block().loot_owner()
-    {
-        let drops = loot::block_sequence(world, owner, |world, rng| {
-            loot::block_drops(
-                &Breaking {
-                    state: cracked,
-                    pos,
-                    tool: &ItemStack::EMPTY,
-                    metadata: world.block_entity(pos).and_then(|be| be.metadata()),
-                    breaker: false,
-                    luck: 0.,
-                    explosion_radius: None,
-                    block_at: &|at| world.block(at),
-                },
-                rng,
-            )
-        });
-        for stack in drops {
-            level.effects.push(Effect::DropItem { pos, stack });
-        }
-    }
+    crate::loot::shed(level, pos, cracked);
     level.clear_block(pos);
+    level.emit_game_event(pos, glowberry_data::game_event::BLOCK_DESTROY, cracked);
 }
 
 pub static POT: Behaviour = Behaviour {
@@ -331,7 +370,7 @@ pub static POT: Behaviour = Behaviour {
     },
     interact_item: click,
     block_event: |_, _, _, kind, _| kind == 1,
-    comparator_output: |level, pos, _| {
+    comparator_output: |level, pos, _, _| {
         level
             .world()
             .and_then(|w| read(w, pos))
@@ -349,7 +388,7 @@ pub static BOOKS: Behaviour = Behaviour {
         ))
     },
     interact_item: click,
-    comparator_output: |level, pos, _| match level.world().and_then(|w| read(w, pos)) {
+    comparator_output: |level, pos, _, _| match level.world().and_then(|w| read(w, pos)) {
         Some(Contents::Books { last, .. }) => (*last + 1) as u8,
         _ => 0,
     },
@@ -387,9 +426,10 @@ pub static JUKEBOX: Behaviour = Behaviour {
             w.wake_inventory_at(pos);
         }
     },
-    after_replacement: |level, pos, old, _| interrupt(level, pos, old),
+    // Even an empty one says so.
+    gone: stop,
     interact_item: click,
-    comparator_output: |level, pos, _| match level.world().and_then(|w| read(w, pos)) {
+    comparator_output: |level, pos, _, _| match level.world().and_then(|w| read(w, pos)) {
         Some(Contents::Disc {
             song: Some(song), ..
         }) => song.signal,
@@ -407,13 +447,20 @@ pub static JUKEBOX: Behaviour = Behaviour {
 };
 
 pub static SHELF: Behaviour = Behaviour {
+    comparator_output: |level, pos, state, direction| {
+        if state.get(FACING) != Some(direction) {
+            return 0;
+        }
+        let Some(Contents::Shelf(items)) = level.world().and_then(|w| read(w, pos)) else {
+            return 0;
+        };
+        items.iter().enumerate().fold(0, |mask, (slot, item)| {
+            mask | (u8::from(!item.is_empty()) << slot)
+        })
+    },
     interact_item: click,
     placement: |p, id| {
-        let face = if p.face().is_horizontal() {
-            p.face()
-        } else {
-            p.look_horizontal().opposite()
-        };
+        let face = p.look_horizontal().opposite();
         Some(set(
             set(
                 set(id.default_state(), FACING, face),
@@ -593,6 +640,7 @@ pub fn swap(
         }
         start = relative(start, face.counter_clockwise());
     }
+    level.emit_machine_event(pos, glowberry_data::game_event::ENTITY_INTERACT);
     if changed_any {
         level.play_sound(None, pos, "minecraft:block.shelf.multi_swap", 1., 1.);
     }

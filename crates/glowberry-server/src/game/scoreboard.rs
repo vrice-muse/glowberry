@@ -119,7 +119,12 @@ impl Game {
                 let display = self.world.board().objectives[id]
                     .bool("display_auto_update")
                     .unwrap_or(false)
-                    .then(|| commands::display_name(self.world.board(), player).to_nbt());
+                    .then(|| {
+                        commands::scoreboard::automatic_name(commands::display_name(
+                            self.world.board(),
+                            player,
+                        ))
+                    });
                 let score = self.world.board_mut().score_mut(&player.name, id);
                 score.value = value;
                 if let Some(display) = display {
@@ -178,7 +183,7 @@ const DEFAULT: &str = "minecraft:default";
 #[derive(Default)]
 pub(crate) struct Beacon {
     pub(super) ranges: Option<[f64; 2]>,
-    last: Option<([i32; 3], f64)>,
+    last: Option<([f64; 3], f64)>,
     receive: f64,
     view: i32,
     viewers: std::collections::BTreeMap<ConnId, Point>,
@@ -205,12 +210,19 @@ impl Player {
         } else {
             "minecraft:waypoint_receive_range"
         };
-        range(
-            self.data.as_ref().map(|data| &data.data),
-            key,
-            60_000_000.,
-            self.equipment(),
-        )
+        let usual = || {
+            range(
+                self.attributes.as_deref(),
+                key,
+                60_000_000.,
+                self.equipment(),
+            )
+        };
+        if self.effects.gear_removed(key, None) {
+            self.combat_attribute(key, usual)
+        } else {
+            usual()
+        }
     }
 }
 
@@ -321,10 +333,9 @@ impl Game {
             } else {
                 0.
             };
-            let pos = p.position.map(|v| v.floor() as i32);
             if p.beacon.view != p.view.radius
                 || p.beacon.receive != receive
-                || p.beacon.last.is_none_or(|(old, _)| old != pos)
+                || p.beacon.last.is_none_or(|(old, _)| old != p.position)
             {
                 moved.push(index);
             }
@@ -432,7 +443,7 @@ impl Game {
 }
 impl Beacon {
     fn changed(&self, position: [f64; 3], range: f64, style: &str, colour: Option<i32>) -> bool {
-        self.last != Some((position.map(|v| v.floor() as i32), range))
+        self.last != Some((position, range))
             || self.colour != colour
             || self.style.as_deref().unwrap_or(DEFAULT) != style
     }
@@ -446,7 +457,7 @@ impl Beacon {
         viewers: impl Iterator<Item = &'a Player>,
     ) {
         let pos = position.map(|v| v.floor() as i32);
-        self.last = Some((pos, range));
+        self.last = Some((position, range));
         let old = self;
         let changed = colour != old.colour || style != old.style.as_deref().unwrap_or(DEFAULT);
         let mut bodies: [Option<Bytes>; 4] = Default::default();
@@ -462,24 +473,47 @@ impl Beacon {
             if !visible {
                 continue;
             }
-            // Fresh markers use the viewer's loaded chunks up to the
-            // direction cutoff measured by the scoreboard probe.
-            let point = if distance >= 333. * 333. {
-                Point::Azimuth((-dx).atan2(dz) as f32)
-            } else if viewer.view.contains(ChunkPos {
+            // Adjacent steps keep a marker's precision, even across a
+            // view boundary. A jump starts a fresh marker, even if the
+            // new precision happens to be the same.
+            let chunk = ChunkPos {
                 x: pos[0] >> 4,
                 z: pos[2] >> 4,
-            }) {
-                Point::Block(pos)
-            } else {
-                Point::Chunk(pos[0] >> 4, pos[2] >> 4)
             };
-            let previous = old.viewers.get(&viewer.conn);
-            if previous == Some(&point) {
+            let near = viewer.view.contains(chunk);
+            let distant = distance > 332. * 332.;
+            let previous = old.viewers.get(&viewer.conn).copied();
+            let update = match previous {
+                Some(Point::Block(last)) => {
+                    last.into_iter()
+                        .zip(pos)
+                        .map(|(a, b)| a.abs_diff(b))
+                        .sum::<u32>()
+                        <= 1
+                }
+                Some(Point::Chunk(x, z)) => x.abs_diff(chunk.x).max(z.abs_diff(chunk.z)) <= 1,
+                Some(Point::Azimuth(_)) => distant && !near,
+                None => false,
+            };
+            let point = match (update, previous) {
+                (true, Some(Point::Block(_))) => Point::Block(pos),
+                (true, Some(Point::Chunk(..))) => Point::Chunk(chunk.x, chunk.z),
+                _ if distant => {
+                    let angle = crate::entity::mob::polar_angle(dz, -dx) as f32;
+                    if update
+                        && let Some(Point::Azimuth(last)) = previous
+                        && (last - angle).abs() < 0.5_f32.to_radians()
+                    {
+                        continue;
+                    }
+                    Point::Azimuth(angle)
+                }
+                _ if near => Point::Block(pos),
+                _ => Point::Chunk(chunk.x, chunk.z),
+            };
+            if update && previous == Some(point) {
                 continue;
             }
-            let update = previous
-                .is_some_and(|last| std::mem::discriminant(last) == std::mem::discriminant(&point));
             old.viewers.insert(viewer.conn, point);
             let packet = || {
                 encode(&Waypoint {

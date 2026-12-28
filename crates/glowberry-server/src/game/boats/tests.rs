@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    block::{BlockWorld, EntityView, flags},
+    block::{EntityView, flags},
     game::{
         entity_chunks::tests::{TestWorld, join_probe, load, open_game},
         redstone::{Present, tests::state},
@@ -301,7 +301,7 @@ fn boat_seats_match_vanilla() {
         let slot = summon(&mut game, row[1], pos);
         for passenger in row[2].split('_') {
             if passenger == "player" {
-                game.interact_boat(0, slot);
+                game.interact_boat(0, slot, Hand::Main);
                 game.close_open_container(0, false);
             } else {
                 summon(&mut game, passenger, pos);
@@ -350,11 +350,7 @@ fn chest_boat_hopper_matches_vanilla() {
     {
         let mut lines = case.lines();
         let name = lines.next().unwrap();
-        BlockWorld::new(&mut game.world, &game.rules, &mut game.changes).set_block(
-            at,
-            block::HOPPER,
-            flags::DEFAULT,
-        );
+        blocks!(game).set_block(at, block::HOPPER, flags::DEFAULT);
         let slot = summon(&mut game, name, [5.5, 141., 8.5]);
         let hex = lines.next().unwrap().strip_prefix("menu\t").unwrap();
         let wire = (0..hex.len())
@@ -375,7 +371,7 @@ fn chest_boat_hopper_matches_vanilla() {
         let insertion = expected.2.as_compound().unwrap().str("insertion").unwrap();
         game.entities.boat_mut(slot).uuid = Uuid::parse_str(insertion).unwrap().as_u128();
         game.players[0].sneaking = true;
-        game.interact_boat(0, slot);
+        game.interact_boat(0, slot, Hand::Main);
         use glowberry_protocol::{Clientbound, packets::inventory::OpenScreen};
         let actual = std::iter::from_fn(|| packets.try_recv().ok()).find_map(|packet| {
             let mut r = glowberry_protocol::Reader::new(&packet);
@@ -428,11 +424,7 @@ fn chest_boat_hopper_matches_vanilla() {
             ticks += 1;
         }
         game.entities.remove_where(|_, _| true);
-        BlockWorld::new(&mut game.world, &game.rules, &mut game.changes).set_block(
-            at,
-            block::AIR,
-            flags::DEFAULT,
-        );
+        blocks!(game).set_block(at, block::AIR, flags::DEFAULT);
     }
     assert_eq!(ticks, 36);
     game.world.shutdown();
@@ -620,7 +612,7 @@ fn boarding_and_submerged_menus_match_vanilla() {
             game.tick_boat(boat);
         }
         game.players[0].position = [5.5, 100., 6.5];
-        game.interact_boat(0, boat);
+        game.interact_boat(0, boat, Hand::Main);
         assert_eq!(
             game.players[0].controls.vehicle == game.entities.boat(boat).id,
             row[3] == "true",
@@ -641,7 +633,7 @@ fn boarding_and_submerged_menus_match_vanilla() {
     let cart = summon(&mut game, "minecart", [5.5, 100., 6.5]);
     let boat = summon(&mut game, "oak_boat", [5.5, 100., 8.5]);
     game.board_player(0, game.entities.cart(cart).id);
-    game.interact_boat(0, boat);
+    game.interact_boat(0, boat, Hand::Main);
     assert!(trace.lines().any(|s| s == "switch false true"));
     assert!(
         game.entities
@@ -765,7 +757,7 @@ fn chest_raft_keeps_passenger_and_unopened_loot_across_restart() {
         game.entities.identity(game.entities.by_id(pig).unwrap()).1,
         uuid
     );
-    game.unpack_vehicle(slot, 0.);
+    assert!(game.unpack_vehicle(slot, None));
     let cargo = game.entities.cargo(slot);
     assert!(cargo.items.as_ref().unwrap().iter().any(|s| !s.is_empty()));
     assert!(!cargo.data().is_some_and(|data| data.contains("LootTable")));
@@ -782,7 +774,7 @@ fn only_the_front_player_can_paddle_or_report_travel() {
     let slot = summon(&mut game, "poplar_boat", start);
     for i in 0..2 {
         game.players[i].awaiting_teleport = None;
-        game.interact_boat(i, slot);
+        game.interact_boat(i, slot, Hand::Main);
         assert_eq!(
             game.players[i].controls.vehicle,
             game.entities.boat(slot).id

@@ -8,6 +8,7 @@ const POS: BlockPos = BlockPos::new(0, 140, 0);
 
 fn fixture() -> (TestWorld, Game, OutboundReceiver) {
     let (dir, mut game, packets) = joined_game();
+    crate::game::commands::console(&mut game, "gamerule spawn_mobs false");
     for z in -1..=1 {
         for x in -1..=1 {
             entity_chunks::tests::load(&mut game, ChunkPos { x, z });
@@ -288,11 +289,15 @@ fn pot_breaks_match_vanilla() {
             .set_block_entity(POS, BlockEntityData::from_nbt(Box::new(saved)));
         if tool == "arrow" {
             game.hit_target_block(
-                POS,
+                (POS, glowberry_data::property::Direction::North),
                 [0.5, 140.5, 1.],
                 20,
                 false,
-                (crate::entity::arrow::NAME, 0),
+                (
+                    crate::block::ProjectileKind::Arrow,
+                    crate::entity::arrow::NAME,
+                    0,
+                ),
             );
         } else {
             let stack = if tool == "silk" {
@@ -350,7 +355,9 @@ fn archaeology_seeds_match_vanilla() {
             &format!("minecraft:archaeology/{table}"),
             seed.parse().unwrap(),
             0.,
-        );
+            None,
+        )
+        .unwrap();
         assert!(
             crate::inventory::same_stack(&got, &wanted),
             "{table} {seed}: {got:?} != {wanted:?}"
@@ -436,8 +443,7 @@ fn brush_interruptions_match_vanilla() {
                     .unwrap();
                 }
                 ("fall", "1") => {
-                    let mut level =
-                        BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+                    let mut level = blocks!(game);
                     level.set_block(
                         BlockPos::new(0, 139, 0),
                         blocks::AIR,
@@ -495,6 +501,106 @@ fn brush_interruptions_match_vanilla() {
 }
 
 #[test]
+fn a_saved_empty_sherd_list_is_omitted_on_load() {
+    let pot = BlockEntityData::from_nbt(Box::new(probe_tag(
+        "{id:'minecraft:decorated_pot',sherds:{}}",
+    )));
+    assert!(!pot.save_nbt(POS, 0).contains("sherds"));
+}
+
+#[test]
+fn intact_pots_keep_their_sides_and_spill_their_contents() {
+    use crate::game::commands::console;
+    let (_dir, mut game, _packets) = fixture();
+    for sides in ["{}", "{front:{id:'minecraft:archer_pottery_sherd'}}"] {
+        let expected = ItemStack::from_nbt(&probe_tag(&format!(
+            "{{id:decorated_pot,components:{{'minecraft:pot_decorations':{sides}}}}}"
+        )))
+        .unwrap();
+        for cause in ["hand", "silk", "tnt", "piston"] {
+            console(
+                &mut game,
+                &format!(
+                    "setblock 0 140 0 decorated_pot{{sherds:{sides},item:{{id:diamond,count:3}}}}"
+                ),
+            );
+            game.players[0].position = [0.5, 140., 3.5];
+            match cause {
+                "piston" => {
+                    console(&mut game, "setblock -1 140 0 piston[facing=east]");
+                    console(&mut game, "setblock -2 140 0 redstone_block");
+                    game.run_block_events();
+                }
+                "tnt" => {
+                    game.players[0].position = [0.5, 140., 15.];
+                    game.explode(explosion::Explosion {
+                        centre: [0.5, 140., 1.5],
+                        power: 4.,
+                        fire: false,
+                        interaction: explosion::Interaction::Tnt,
+                        source: None,
+                    });
+                }
+                _ => {
+                    let tool = if cause == "silk" {
+                        bows::tests::enchanted("iron_pickaxe", "silk_touch", 1)
+                    } else {
+                        ItemStack::EMPTY
+                    };
+                    game.players[0].inventory.set_slot(36, tool);
+                    assert!(game.destroy_block(0, POS));
+                }
+            }
+            let drops: Vec<_> = game
+                .entities
+                .slots()
+                .filter(|slot| slot.pool() == crate::entity::ITEMS)
+                .map(|slot| &game.entities.item(slot).stack)
+                .collect();
+            for wanted in [&expected, &item("diamond", 3)] {
+                let found = drops
+                    .iter()
+                    .filter(|s| crate::inventory::same_stack(s, wanted));
+                assert_eq!(found.count(), 1, "{cause} {sides}: {drops:?}");
+            }
+            game.discard_entities_for_trace();
+            console(&mut game, "fill -2 140 0 0 140 0 air strict");
+        }
+    }
+    game.shutdown();
+}
+
+#[test]
+fn only_the_skull_blast_breaks_a_pot_with_projectile_breaking_off() {
+    let (_dir, mut game, _packets) = fixture();
+    game.players[0].position = [8., 140., 8.];
+    crate::game::commands::console(&mut game, "gamerule projectiles_can_break_blocks false");
+    for (shot, expected) in [
+        ("minecraft:wither_skull", blocks::AIR),
+        ("minecraft:dragon_fireball", blocks::DECORATED_POT),
+        ("minecraft:breeze_wind_charge", blocks::DECORATED_POT),
+    ] {
+        game.world.set_block(POS, blocks::DECORATED_POT);
+        game.summon(shot, [0.5, 140.5, 2.5], probe_tag("{Motion:[0d,0d,-1.5d]}"))
+            .unwrap();
+        advance_shot(&mut game);
+        assert_eq!(game.world.block(POS), expected, "{shot}");
+        game.discard_entities_for_trace();
+    }
+    game.shutdown();
+}
+
+fn advance_shot(game: &mut Game) {
+    for _ in 0..6 {
+        game.ticks += 1;
+        game.world.tick();
+        game.run_scheduled_ticks();
+        game.tick_entities();
+        game.sweep_entities();
+    }
+}
+
+#[test]
 fn pot_projectiles_match_vanilla() {
     use glowberry_anvil::{RuleValue, gamerules::find_rule};
     let Some(path) = std::env::var_os("GLOWBERRY_POT_TRACE") else {
@@ -544,13 +650,7 @@ fn pot_projectiles_match_vanilla() {
                 .unwrap();
             game.entities.fireball_mut(slot).owner = game.entities.mob(owner).uuid.as_u128();
         }
-        for _ in 0..6 {
-            game.ticks += 1;
-            game.world.tick();
-            game.run_scheduled_ticks();
-            game.tick_entities();
-            game.sweep_entities();
-        }
+        advance_shot(&mut game);
         assert_eq!(
             game.world.block(POS).block(),
             if row.ends_with("Block{minecraft:air}") {
@@ -635,7 +735,7 @@ fn pot_components_and_blast_match_vanilla() {
     let at = BlockPos::new(1, 140, 0);
     game.world
         .set_block(BlockPos::new(1, 139, 0), blocks::STONE);
-    let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+    let mut level = blocks!(game);
     level.set_block(
         at,
         blocks::COMPARATOR.with_str("facing", "west").unwrap(),
@@ -652,5 +752,319 @@ fn pot_components_and_blast_match_vanilla() {
         Some(comparator.contains("powered=true"))
     );
     assert_eq!(saved(&game), data);
+    game.shutdown();
+}
+
+#[test]
+fn pot_projectile_drops_match_vanilla() {
+    use glowberry_anvil::{RuleValue, gamerules::find_rule};
+
+    let Some(path) = std::env::var_os("GLOWBERRY_POT_DROPS_TRACE") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(path).unwrap();
+    let (_dir, mut game, mut packets) = fixture();
+    game.players[0].position = [6.5, 140., 0.5];
+    game.players[0].chunks.sent.insert(ChunkPos::of_block(POS));
+
+    let filled_nbt = probe_tag(
+        "{id:\"minecraft:decorated_pot\",sherds:{front:{id:\"minecraft:archer_pottery_sherd\"},back:{id:\"minecraft:angler_pottery_sherd\"}},item:{id:\"minecraft:diamond\",count:3}}",
+    );
+    let bricks_nbt = probe_tag(
+        "{id:\"minecraft:decorated_pot\",sherds:{back:{id:\"minecraft:brick\"},left:{id:\"minecraft:brick\"},right:{id:\"minecraft:brick\"},front:{id:\"minecraft:brick\"}},item:{id:\"minecraft:diamond\",count:3}}",
+    );
+    let mixed_nbt = probe_tag(
+        "{id:\"minecraft:decorated_pot\",sherds:{back:{id:\"minecraft:angler_pottery_sherd\"},left:{id:\"minecraft:brick\"},right:{id:\"minecraft:brick\"},front:{id:\"minecraft:archer_pottery_sherd\"}},item:{id:\"minecraft:diamond\",count:3}}",
+    );
+
+    let place_plain_pot = |game: &mut Game| {
+        let saved_pos = game.players[0].position;
+        let saved_mode = game.players[0].game_mode;
+        game.players[0].position = [0.5, 140., 3.5];
+        game.players[0].game_mode = GameMode::Survival;
+        game.players[0]
+            .inventory
+            .set_slot(36, item("decorated_pot", 1));
+        game.use_item_on(
+            0,
+            UseItemOn {
+                hand: Hand::Main,
+                sequence: 1,
+                hit: BlockHit {
+                    pos: BlockPos::new(0, 139, 0),
+                    face: Direction::Up,
+                    cursor: [0.5, 1., 0.5],
+                    inside: false,
+                    world_border: false,
+                },
+            },
+        );
+        game.players[0].position = saved_pos;
+        game.players[0].game_mode = saved_mode;
+        assert_eq!(game.world.block(POS).block(), blocks::DECORATED_POT.block());
+    };
+
+    let collect_drops = |game: &Game| {
+        let mut actual: Vec<(i32, ItemStack)> = Vec::new();
+        for s in game.entities.slots() {
+            if s.pool() == crate::entity::ITEMS {
+                let stack = &game.entities.item(s).stack;
+                if let Some((total, _)) = actual
+                    .iter_mut()
+                    .find(|(_, kind)| crate::inventory::same_kind(kind, stack))
+                {
+                    *total += stack.count();
+                } else {
+                    actual.push((stack.count(), stack.clone()));
+                }
+            }
+        }
+        actual
+    };
+
+    let assert_drops = |label: &str, game: &Game, expected: &[(i32, ItemStack)]| {
+        let actual = collect_drops(game);
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "drop kinds mismatch for {label}: actual={actual:?} expected={expected:?}"
+        );
+        for (wanted_count, wanted_stack) in expected {
+            let found = actual
+                .iter()
+                .find(|(_, kind)| crate::inventory::same_kind(kind, wanted_stack));
+            assert!(
+                found.is_some_and(|(count, _)| *count == *wanted_count),
+                "drop mismatch for {label}: wanted {wanted_count}x {wanted_stack:?}, actual={actual:?}"
+            );
+        }
+    };
+
+    let mut lines = trace.lines().peekable();
+    let mut checked = 0;
+    let mut saw_setblock_nbt = false;
+    let mut saw_setblock_pickaxe = false;
+    let mut saw_setblock_hand = false;
+    let mut saw_placed_nbt = false;
+    while let Some(header) = lines.next() {
+        let Some(label) = header.strip_prefix("shot ") else {
+            if let Some(expected_nbt) = header.strip_prefix("setblock_plain_nbt ") {
+                game.world.set_block(POS, blocks::AIR);
+                game.discard_entities_for_trace();
+                game.world.set_block(POS, blocks::DECORATED_POT);
+                let BlockEntityData::Display(d) = &game.world.block_entity(POS).unwrap().data
+                else {
+                    panic!("missing decorated pot block entity");
+                };
+                assert_eq!(
+                    d.save(glowberry_nbt::Compound::new(), 0),
+                    probe_tag(expected_nbt),
+                    "setblock_plain_nbt"
+                );
+                saw_setblock_nbt = true;
+            } else if header == "setblock_plain_pickaxe" || header == "setblock_plain_hand" {
+                let mut expected_drops: Vec<(i32, ItemStack)> = Vec::new();
+                while let Some(&next) = lines.peek() {
+                    let Some(rest) = next.strip_prefix("drop\t") else {
+                        break;
+                    };
+                    lines.next();
+                    let mut parts = rest.split('\t');
+                    let count: i32 = parts.next().unwrap().parse().unwrap();
+                    let hex = parts.next().unwrap();
+                    let stack = crate::loot::recording::decode(&format!("drop:{hex}"));
+                    expected_drops.push((count, stack));
+                }
+                game.world.set_block(POS, blocks::AIR);
+                game.discard_entities_for_trace();
+                game.world.set_block(POS, blocks::DECORATED_POT);
+                let saved_pos = game.players[0].position;
+                let saved_mode = game.players[0].game_mode;
+                game.players[0].position = [0.5, 140., 3.5];
+                game.players[0].game_mode = GameMode::Survival;
+                let held = if header == "setblock_plain_pickaxe" {
+                    item("iron_pickaxe", 1)
+                } else {
+                    ItemStack::EMPTY
+                };
+                game.players[0].inventory.set_slot(36, held);
+                assert!(game.destroy_block(0, POS), "{header}");
+                game.players[0].position = saved_pos;
+                game.players[0].game_mode = saved_mode;
+                assert_eq!(game.world.block(POS), blocks::AIR, "{header}");
+                assert_drops(header, &game, &expected_drops);
+                if header == "setblock_plain_pickaxe" {
+                    saw_setblock_pickaxe = true;
+                } else {
+                    saw_setblock_hand = true;
+                }
+                game.discard_entities_for_trace();
+            } else if let Some(expected_nbt) = header.strip_prefix("placed_plain_nbt ") {
+                game.world.set_block(POS, blocks::AIR);
+                game.discard_entities_for_trace();
+                place_plain_pot(&mut game);
+                let BlockEntityData::Display(d) = &game.world.block_entity(POS).unwrap().data
+                else {
+                    panic!("missing decorated pot block entity");
+                };
+                assert_eq!(
+                    d.save(glowberry_nbt::Compound::new(), 0),
+                    probe_tag(expected_nbt),
+                    "placed_plain_nbt"
+                );
+                saw_placed_nbt = true;
+            }
+            continue;
+        };
+
+        let mut expected_events: Vec<(i32, i32)> = Vec::new();
+        let mut expected_state = None;
+        let mut expected_drops: Vec<(i32, ItemStack)> = Vec::new();
+        while let Some(&next) = lines.peek() {
+            if next.starts_with("shot ")
+                || next.starts_with("setblock_plain_")
+                || next.starts_with("placed_plain_")
+            {
+                break;
+            }
+            let row = lines.next().unwrap();
+            if let Some(rest) = row.strip_prefix("witness ") {
+                let mut parts = rest.split_whitespace();
+                let kind: i32 = parts.next().unwrap().parse().unwrap();
+                let data: i32 = parts.next().unwrap().parse().unwrap();
+                if kind == glowberry_protocol::packets::block::LevelEvent::DESTROY_BLOCK {
+                    expected_events.push((kind, data));
+                }
+            } else if let Some(rest) = row.strip_prefix("state ") {
+                expected_state = Some(rest);
+            } else if let Some(rest) = row.strip_prefix("drop\t") {
+                let mut parts = rest.split('\t');
+                let count: i32 = parts.next().unwrap().parse().unwrap();
+                let hex = parts.next().unwrap();
+                let stack = crate::loot::recording::decode(&format!("drop:{hex}"));
+                expected_drops.push((count, stack));
+            }
+        }
+        let expected_state = expected_state.unwrap_or_else(|| panic!("missing state for {label}"));
+
+        let fields: Vec<_> = label.split_whitespace().collect();
+        let kind = *fields.last().unwrap();
+
+        let (proj_rule, mob_rule) = match fields[0] {
+            "filled" | "plain" | "bricks" | "mixed" => (fields[1] != "rule=false", true),
+            "mob" => (true, fields[1] == "grief=true"),
+            "owner" => (true, false),
+            "placed_plain" => (true, true),
+            other => panic!("unexpected shot kind {other} in {label}"),
+        };
+        game.world.set_game_rule(
+            find_rule("projectiles_can_break_blocks").unwrap(),
+            RuleValue::Bool(proj_rule),
+        );
+        game.world.set_game_rule(
+            find_rule("mob_griefing").unwrap(),
+            RuleValue::Bool(mob_rule),
+        );
+
+        game.world.set_block(POS, blocks::AIR);
+        game.discard_entities_for_trace();
+        match fields[0] {
+            "filled" | "mob" | "owner" => {
+                game.world.set_block(POS, blocks::DECORATED_POT);
+                game.world
+                    .set_block_entity(POS, BlockEntityData::from_nbt(Box::new(filled_nbt.clone())));
+            }
+            "plain" => {
+                game.world.set_block(POS, blocks::DECORATED_POT);
+            }
+            "bricks" => {
+                game.world.set_block(POS, blocks::DECORATED_POT);
+                game.world
+                    .set_block_entity(POS, BlockEntityData::from_nbt(Box::new(bricks_nbt.clone())));
+            }
+            "mixed" => {
+                game.world.set_block(POS, blocks::DECORATED_POT);
+                game.world
+                    .set_block_entity(POS, BlockEntityData::from_nbt(Box::new(mixed_nbt.clone())));
+            }
+            "placed_plain" => {
+                place_plain_pot(&mut game);
+            }
+            _ => unreachable!(),
+        }
+        while packets.try_recv().is_ok() {}
+
+        let nbt = probe_tag("{Motion:[0d,0d,-1.5d],ExplosionPower:0b}");
+        let slot = game
+            .summon(&format!("minecraft:{kind}"), [0.5, 140.5, 2.5], nbt)
+            .unwrap_or_else(|_| panic!("summon failed for {label}"));
+        let owner_uuid = if fields[0] == "owner" {
+            game.players[0].game_mode = if fields[1] == "adventure" {
+                GameMode::Adventure
+            } else {
+                GameMode::Survival
+            };
+            Some(game.players[0].uuid.as_u128())
+        } else if fields[0] == "mob" {
+            let mob = game
+                .summon(
+                    &format!("minecraft:{}", fields[2]),
+                    [0.5, 140., 8.5],
+                    probe_tag("{NoAI:1b}"),
+                )
+                .unwrap();
+            Some(game.entities.mob(mob).uuid.as_u128())
+        } else {
+            None
+        };
+        if let Some(uuid) = owner_uuid {
+            if matches!(kind, "arrow" | "spectral_arrow" | "trident") {
+                game.entities.arrow_mut(slot).owner = uuid;
+            } else {
+                game.entities.fireball_mut(slot).owner = uuid;
+            }
+        }
+
+        advance_shot(&mut game);
+
+        let actual_state = game.world.block(POS).block();
+        let wanted_state = if expected_state == "Block{minecraft:air}" {
+            blocks::AIR
+        } else {
+            blocks::DECORATED_POT
+        }
+        .block();
+        assert_eq!(
+            actual_state, wanted_state,
+            "block state mismatch for {label}"
+        );
+
+        let mut actual_events = Vec::new();
+        while let Ok(body) = packets.try_recv() {
+            let mut reader = glowberry_protocol::Reader::new(&body);
+            if reader.varint().unwrap() == glowberry_data::packets::play::clientbound::LEVEL_EVENT {
+                let kind = i32::from_be_bytes(reader.bytes(4).unwrap().try_into().unwrap());
+                let _pos = reader.i64().unwrap();
+                let data = i32::from_be_bytes(reader.bytes(4).unwrap().try_into().unwrap());
+                if kind == glowberry_protocol::packets::block::LevelEvent::DESTROY_BLOCK {
+                    actual_events.push((kind, data));
+                }
+            }
+        }
+        assert_eq!(
+            actual_events, expected_events,
+            "level events mismatch for {label}"
+        );
+
+        assert_drops(label, &game, &expected_drops);
+
+        game.discard_entities_for_trace();
+        checked += 1;
+    }
+    assert!(saw_setblock_nbt, "missing setblock_plain_nbt");
+    assert!(saw_setblock_pickaxe, "missing setblock_plain_pickaxe");
+    assert!(saw_setblock_hand, "missing setblock_plain_hand");
+    assert!(saw_placed_nbt, "missing placed_plain_nbt");
+    assert!(checked >= 40, "expected >=40 shots, checked {checked}");
     game.shutdown();
 }

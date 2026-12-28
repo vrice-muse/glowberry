@@ -1,6 +1,7 @@
 //! Making chunks the world doesn't have on disk yet.
 //!
-//! Flat chunks without villages stay on the chunk IO thread. Vanilla's
+//! Flat chunks without structures or features and the debug world's stay on
+//! the chunk IO thread. Vanilla's
 //! terrain takes milliseconds a chunk, so it runs on a small pool of worker
 //! threads in three kinds of job, as vanilla's own stages do:
 //!
@@ -27,9 +28,9 @@
 use glowberry_block_updates::scheduled::TickStorage;
 use std::{
     cmp::{Ordering, Reverse},
-    collections::BinaryHeap,
+    collections::{BinaryHeap, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{self, AtomicBool},
         mpsc::Sender,
     },
@@ -49,7 +50,7 @@ use glowberry_data::{
     property::{Direction, THICKNESS, Thickness, VERTICAL_DIRECTION, VerticalDirection},
 };
 use glowberry_features::{
-    block::{supports_on, supports_seagrass},
+    block::{Direction as Face, supports_on, supports_seagrass},
     block_entity::{default_data, with_metadata},
     carving::{Carvable, Carvers},
     decoration::{FeatureWorld, Features, Heightmap},
@@ -59,8 +60,8 @@ use glowberry_features::{
 use glowberry_light::Height;
 use glowberry_nbt::{Compound, Tag};
 use glowberry_protocol::packets::block::BlockPos;
-use glowberry_structures::{Bounds, LevelRandoms, Start, Structures};
-use glowberry_terrain::{Carving, Estimate, Generator, Scratch};
+use glowberry_structures::{Bounds, LevelRandoms, Piece, Start, Structures, command::Plan};
+use glowberry_terrain::{Carving, Estimate, Generator, Preset, Scratch};
 
 use crate::{
     block::{BlockWorld, Changes, Effect, NEIGHBOUR_ORDER, NeighbourChange, relative},
@@ -70,12 +71,74 @@ use crate::{
 use super::{
     Dimension, World,
     chunk::{Chunk, ChunkPos},
-    flat::FlatGenerator,
+    debug::DebugGenerator,
+    flat::{self, FlatGenerator},
     io::Request,
     maps,
     scheduled::{ChunkTicks, Kind},
     storage, timing,
 };
+
+fn has_faces(state: BlockState) -> bool {
+    state.block() == block::GLOW_LICHEN.block() || state.block() == block::SCULK_VEIN.block()
+}
+
+impl Chunk {
+    /// The decoration loan ends before the game checks shapes. Ask only about
+    /// marked growth facing out of the chunk. A later pass can supply neighbours
+    /// that had already left the pipeline when this chunk was handed off.
+    pub(super) fn remember_support<'a>(
+        &mut self,
+        at: ChunkPos,
+        mut neighbour: impl FnMut(ChunkPos) -> Option<&'a Chunk>,
+    ) {
+        let mut found = smallvec::SmallVec::<[_; 4]>::new();
+        self.unresolved_faces(at, |other, face| {
+            if let Some(chunk) = neighbour(ChunkPos::of_block(other)) {
+                let answer = (other, chunk.supports_face(other, face));
+                if !found.contains(&answer) {
+                    found.push(answer);
+                }
+            }
+        });
+        if !found.is_empty() {
+            self.generation.as_mut().unwrap().edge_support.extend(found);
+        }
+    }
+
+    pub(super) fn unresolved_faces(&self, at: ChunkPos, mut visit: impl FnMut(BlockPos, Face)) {
+        let Some(proto) = &self.generation else {
+            return;
+        };
+        for &local in &proto.post_processing {
+            if !matches!(local.x(), 0 | 15) && !matches!(local.z(), 0 | 15) {
+                continue;
+            }
+            let state = self.block(local.x(), local.y(), local.z());
+            if !has_faces(state) {
+                continue;
+            }
+            let pos = local.world_pos(at);
+            for face in Face::HORIZONTAL {
+                let [dx, _, dz] = face.offset();
+                let other = BlockPos::new(pos.x + dx, pos.y, pos.z + dz);
+                if ChunkPos::of_block(other) != at
+                    && state.get_str(face.name()) == Some("true")
+                    && !proto.edge_support.iter().any(|&(pos, _)| pos == other)
+                {
+                    visit(other, face.opposite());
+                }
+            }
+        }
+    }
+
+    fn supports_face(&self, pos: BlockPos, face: Face) -> bool {
+        supports_on(
+            self.block((pos.x & 15) as usize, pos.y, (pos.z & 15) as usize),
+            face,
+        )
+    }
+}
 
 impl World {
     /// Refreshes shapes and immediately updates each marked fluid before the
@@ -84,7 +147,6 @@ impl World {
         let rules = Arc::clone(&self.block_rules);
         let flows = self.flows();
         let updates = self.chunks.get_mut(&at).unwrap().take_generation_updates();
-        let bases: smallvec::SmallVec<[_; 8]> = self.chunks[&at].bubble_bases(&rules).collect();
         let mut changes = Changes::default();
         for local in updates {
             let pos = local.world_pos(at);
@@ -93,6 +155,24 @@ impl World {
             if !fluid.is_empty() {
                 let mut level = BlockWorld::for_generation(self, &rules, &mut changes);
                 super::fluid::tick(&mut level, pos, fluid.kind().0, flows);
+                // An aquifer and a magma block can mark the same source.
+                // The first visit builds the column. The next sees bubbles
+                // and asks for a check of the block beneath them.
+                if state == block::WATER {
+                    let below = level.block(relative(pos, Direction::Down));
+                    if rules.bubble_base(below).is_some() {
+                        (crate::block::Behaviour::COLUMN_WATER.scheduled_tick)(
+                            &mut level, pos, state,
+                        );
+                    }
+                } else if state.block() == block::BUBBLE_COLUMN.block() {
+                    level.reshaped(NeighbourChange {
+                        pos,
+                        state,
+                        direction: Direction::Down,
+                        neighbour: level.block(relative(pos, Direction::Down)),
+                    });
+                }
                 let effects = level.effects;
                 self.schedule_generation_effects(effects);
                 let kind = state.block();
@@ -110,11 +190,15 @@ impl World {
             {
                 continue;
             }
-            if before.block() == block::GLOW_LICHEN.block()
-                || before.block() == block::SCULK_VEIN.block()
-            {
+            // Unlike feature edge updates, these run on a finished chunk
+            // and keep the normal gravity delay.
+            if glowberry_features::block::falling(before.block()) {
+                self.schedule_block_tick(pos, before.block(), 2);
+                continue;
+            }
+            if has_faces(before) {
                 // Faces resting on blocks placed after them are dropped together.
-                let refreshed = self.generated_faces(pos, before);
+                let refreshed = self.generated_faces(at, pos, before);
                 if refreshed != before {
                     let chunk = self.chunks.get_mut(&at).unwrap();
                     chunk.set_block(local.x(), local.y(), local.z(), refreshed);
@@ -124,11 +208,17 @@ impl World {
                 }
                 continue;
             }
-            if glowberry_structures::pieces::built::refresh_after_decoration(before)
-                || glowberry_structures::wall_under_foliage(before, || {
-                    self.block(BlockPos::new(pos.x, pos.y + 1, pos.z))
-                })
+            // Template edges already joined in placement order. Rechecking a
+            // stack now would raise the lower arms to match the finished wall
+            // above. Only leaves grown over the wall need a fresh shape.
+            let wall = glowberry_structures::dry_wall(before);
+            if wall
+                && !glowberry_data::tags::block::LEAVES
+                    .contains(self.block(relative(pos, Direction::Up)).block().0)
             {
+                continue;
+            }
+            if wall || glowberry_structures::pieces::built::refresh_after_decoration(before) {
                 let refreshed = self.refresh_structure_shape(pos, before, &rules, &mut changes);
                 if refreshed != before {
                     let chunk = self.chunks.get_mut(&at).unwrap();
@@ -196,16 +286,6 @@ impl World {
                 }
             }
         }
-        for (x, y, z) in bases {
-            let pos = BlockPos::new(at.x * 16 + x as i32, y + 1, at.z * 16 + z as i32);
-            if self.block(pos) != block::WATER {
-                continue;
-            }
-            let mut level = BlockWorld::for_generation(self, &rules, &mut changes);
-            (crate::block::Behaviour::COLUMN_WATER.scheduled_tick)(&mut level, pos, block::WATER);
-            let effects = level.effects;
-            self.schedule_generation_effects(effects);
-        }
     }
 
     fn refresh_structure_shape(
@@ -240,16 +320,27 @@ impl World {
     }
 
     /// Decoration in another chunk can remove the wall a growth attached to.
-    fn generated_faces(&self, pos: BlockPos, state: BlockState) -> BlockState {
+    fn generated_faces(&self, at: ChunkPos, pos: BlockPos, state: BlockState) -> BlockState {
         let mut refreshed = state;
         let mut supported = false;
-        for face in glowberry_features::block::Direction::ALL {
+        for face in Face::ALL {
             if state.get_str(face.name()) != Some("true") {
                 continue;
             }
             let [dx, dy, dz] = face.offset();
-            let neighbour = self.block(BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz));
-            if supports_on(neighbour, face.opposite()) {
+            let other = BlockPos::new(pos.x + dx, pos.y + dy, pos.z + dz);
+            let neighbour = ChunkPos::of_block(other);
+            let attached = if neighbour != at && !self.chunks.contains_key(&neighbour) {
+                // A live wall can unload after IO returns this chunk. Keep
+                // the generated face unless a neighbour ruled it out.
+                self.chunks[&at]
+                    .generation
+                    .as_ref()
+                    .is_none_or(|g| !g.edge_support.contains(&(other, false)))
+            } else {
+                supports_on(self.block(other), face.opposite())
+            };
+            if attached {
                 supported = true;
             } else {
                 refreshed = refreshed
@@ -285,8 +376,10 @@ impl World {
 /// features.
 pub struct Overworld {
     pub generator: Generator,
-    carvers: Carvers,
-    features: Features,
+    /// What a worker elsewhere is told to build.
+    #[cfg(any(test, feature = "embedded"))]
+    preset: Preset,
+    stages: OnceLock<OverworldFeatures>,
     /// `None` in a world made without structures.
     structures: Option<Structures>,
     level_randoms: LevelRandoms,
@@ -294,6 +387,11 @@ pub struct Overworld {
     /// Whether the world is on peaceful difficulty, which the game thread
     /// keeps up to date: a structure's hostile mobs stay away then.
     peaceful: AtomicBool,
+}
+
+struct OverworldFeatures {
+    carvers: Carvers,
+    features: Features,
 }
 
 /// The ground as structure starts ask about it, before it is generated.
@@ -344,6 +442,10 @@ impl glowberry_structures::Terrain for Estimated<'_> {
 
     fn biome(&self, cell: [i32; 3]) -> u16 {
         self.with_buf(|scratch| self.generator.biome_at_quart_with(scratch, cell, &mut None))
+    }
+
+    fn single_biome(&self) -> Option<u16> {
+        self.generator.single_biome()
     }
 
     fn biome_with_previous(&self, cell: [i32; 3], last: &mut Option<u16>) -> u16 {
@@ -437,6 +539,15 @@ fn begin_structures(
     }
 }
 
+fn nearest_stronghold(
+    structures: Option<&Structures>,
+    terrain: &impl glowberry_structures::Terrain,
+    from: BlockPos,
+) -> Option<BlockPos> {
+    let [x, z] = structures?.nearest_stronghold(terrain, [from.x, from.z])?;
+    Some(BlockPos::new(x, 0, z))
+}
+
 /// Decorates the middle chunk of `level`: each step places the part of
 /// every structure that reaches the chunk, then the step's features.
 fn decorate(
@@ -469,28 +580,47 @@ fn decorate(
 }
 
 impl Overworld {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(seed: i64, generate_structures: bool) -> Self {
+        Self::with_preset(seed, generate_structures, Preset::default())
+    }
+
+    pub fn with_preset(seed: i64, generate_structures: bool, preset: Preset) -> Self {
         Self {
-            generator: Generator::new(seed),
-            carvers: Carvers::overworld(),
-            features: Features::overworld(seed),
-            structures: generate_structures.then(|| Structures::overworld(seed)),
+            generator: Generator::with_preset(seed, preset),
+            #[cfg(any(test, feature = "embedded"))]
+            preset,
+            stages: OnceLock::new(),
+            structures: generate_structures.then(|| match preset.biome {
+                Some(biome) => Structures::single_biome(seed, biome),
+                None => Structures::overworld(seed),
+            }),
             level_randoms: LevelRandoms::new(seed),
             seed,
             peaceful: AtomicBool::new(false),
         }
     }
 
-    pub fn set_peaceful(&self, peaceful: bool) {
-        self.peaceful.store(peaceful, atomic::Ordering::Relaxed);
+    // A saved world may never need either stage. The first job can be
+    // decoration of saved terrain, so both stages share the same parse.
+    fn stages(&self) -> &OverworldFeatures {
+        self.stages.get_or_init(|| {
+            let data = glowberry_features::Worldgen::load();
+            match self.generator.single_biome() {
+                Some(biome) => OverworldFeatures {
+                    carvers: data.single_biome_carvers(biome),
+                    features: data.single_biome_features(self.seed, biome),
+                },
+                None => OverworldFeatures {
+                    carvers: data.overworld_carvers(),
+                    features: data.overworld_features(self.seed),
+                },
+            }
+        })
     }
 
-    pub fn nearest_stronghold(&self, from: BlockPos) -> Option<BlockPos> {
-        let [x, z] = self
-            .structures
-            .as_ref()?
-            .nearest_stronghold(&Estimated::new(&self.generator), [from.x, from.z])?;
-        Some(BlockPos::new(x, 0, z))
+    pub fn set_peaceful(&self, peaceful: bool) {
+        self.peaceful.store(peaceful, atomic::Ordering::Relaxed);
     }
 
     /// Gives a chunk with new terrain the structures that begin in it,
@@ -507,6 +637,8 @@ impl Overworld {
 
     /// The chunk at `pos` with its terrain carved, ready to decorate.
     pub fn terrain(&self, scratch: &mut Scratch, pos: ChunkPos) -> Chunk {
+        // Finish parsing before workers fill their terrain scratch.
+        let carvers = &self.stages().carvers;
         let density = timing::STARTS.measure(|| {
             self.structures.as_ref().and_then(|structures| {
                 let terrain = Estimated::with_scratch(&self.generator, scratch);
@@ -521,10 +653,8 @@ impl Overworld {
                 density.as_ref(),
                 |chunk, carving| {
                     let terrain = &mut CarvedTerrain { chunk, carving };
-                    timing::CARVING.measure(|| {
-                        self.carvers
-                            .carve(self.seed, (pos.x, pos.z), OVERWORLD, terrain)
-                    });
+                    timing::CARVING
+                        .measure(|| carvers.carve(self.seed, (pos.x, pos.z), OVERWORLD, terrain));
                 },
             );
             let mut chunk = convert(&generated, Height::OVERWORLD);
@@ -540,7 +670,7 @@ impl Overworld {
     }
 
     /// Decorates the middle chunk of `region`, laid out as [`Region`] is.
-    /// Returns which chunks it wrote to and which starts placed a chest or spawner.
+    /// Returns which chunks it wrote to and which starts need a progress update.
     pub fn decorate(
         &self,
         centre: ChunkPos,
@@ -573,19 +703,38 @@ impl Overworld {
             peaceful: self.peaceful.load(atomic::Ordering::Relaxed),
         };
         let terrain = Estimated::with_scratch(&self.generator, scratch);
-        decorate(&self.features, self.structures.as_ref(), &terrain, level)
+        decorate(
+            &self.stages().features,
+            self.structures.as_ref(),
+            &terrain,
+            level,
+        )
     }
 }
 
 /// A dimension's generator as the worldgen pool runs it, in vanilla's
 /// stages.
 pub trait Staged: Send + Sync {
-    // The classic flat generator has no coastlines.
+    // A flat world has no coastlines.
     fn outline(&self, _: &mut maps::MapFile) {}
+
+    /// The block column of the stronghold nearest to a position, for eyes of
+    /// ender.
+    fn nearest_stronghold(&self, _from: BlockPos) -> Option<BlockPos> {
+        None
+    }
 
     fn locate(&self, _: maps::Query) -> Option<maps::Candidate> {
         None
     }
+
+    /// The pieces of a structure on this dimension's ground.
+    fn lay_out(&self, plan: &Plan, seed: i64) -> Option<Vec<Piece>>;
+
+    /// Every biome the generator can place, by registry id.
+    fn biomes(&self) -> &[u16];
+
+    fn sampler(&self) -> super::locate::Sampler<'_>;
 
     /// The chunk at `pos` with its terrain carved, ready to decorate.
     fn terrain(&self, scratch: &mut Scratch, pos: ChunkPos) -> Chunk;
@@ -624,8 +773,32 @@ impl Staged for Overworld {
         map.outline(&self.generator);
     }
 
+    fn nearest_stronghold(&self, from: BlockPos) -> Option<BlockPos> {
+        nearest_stronghold(
+            self.structures.as_ref(),
+            &Estimated::new(&self.generator),
+            from,
+        )
+    }
+
     fn locate(&self, query: maps::Query) -> Option<maps::Candidate> {
         query.locate(self.structures.as_ref()?, &Estimated::new(&self.generator))
+    }
+
+    fn lay_out(&self, plan: &Plan, seed: i64) -> Option<Vec<Piece>> {
+        plan.lay_out(&Estimated::new(&self.generator), seed)
+    }
+
+    fn biomes(&self) -> &[u16] {
+        self.generator.possible_biomes()
+    }
+
+    fn sampler(&self) -> super::locate::Sampler<'_> {
+        let mut scratch = Scratch::default();
+        Box::new(move |cell| {
+            self.generator
+                .biome_at_quart_with(&mut scratch, cell, &mut None)
+        })
     }
 
     fn terrain(&self, scratch: &mut Scratch, pos: ChunkPos) -> Chunk {
@@ -696,6 +869,22 @@ impl Nether {
 }
 
 impl Staged for Nether {
+    fn locate(&self, query: maps::Query) -> Option<maps::Candidate> {
+        query.locate(self.structures.as_ref()?, &EstimatedNether(&self.generator))
+    }
+
+    fn lay_out(&self, plan: &Plan, seed: i64) -> Option<Vec<Piece>> {
+        plan.lay_out(&EstimatedNether(&self.generator), seed)
+    }
+
+    fn biomes(&self) -> &[u16] {
+        self.generator.possible_biomes()
+    }
+
+    fn sampler(&self) -> super::locate::Sampler<'_> {
+        Box::new(|[x, _, z]| self.generator.biome_at_quart(x, z))
+    }
+
     fn terrain(&self, _: &mut Scratch, pos: ChunkPos) -> Chunk {
         let density = timing::STARTS.measure(|| {
             self.structures.as_ref().and_then(|structures| {
@@ -753,32 +942,47 @@ impl Staged for Nether {
     }
 }
 
-/// Classic flat uses the village grid and the same templates as a normal
-/// world, without noise terrain, terrain adaptation or biome decoration.
-pub struct Villages {
+/// A flat world with structures, features or plants on its layers.
+pub struct Superflat {
     pub(super) flat: FlatGenerator,
-    seed: i64,
-    structures: Structures,
-    randoms: LevelRandoms,
+    pub(super) seed: i64,
+    features: Features,
+    /// `None` in a world made without structures.
+    structures: Option<Structures>,
+    peaceful: AtomicBool,
 }
 
 impl glowberry_structures::Terrain for FlatGenerator {
-    fn height(&self, _: Heightmap, _: i32, _: i32) -> i32 {
-        self.surface_y()
+    fn height(&self, heightmap: Heightmap, _: i32, _: i32) -> i32 {
+        self.base_height(heightmap.kept() == Heightmap::WorldSurface)
     }
 
     fn biome(&self, _: [i32; 3]) -> u16 {
         self.biome
     }
 
+    fn single_biome(&self) -> Option<u16> {
+        Some(self.biome)
+    }
+
     fn sea_level(&self) -> i32 {
-        -63
+        flat::SEA_LEVEL
+    }
+
+    fn min_y(&self) -> i32 {
+        flat_generation(self.height).min_y
+    }
+
+    fn top_y(&self) -> i32 {
+        flat_generation(self.height).max_y
+    }
+
+    fn column_bottom(&self) -> i32 {
+        self.height.min_y
     }
 
     fn column(&self, _: i32, _: i32) -> Box<[Estimate]> {
-        let mut column = vec![Estimate::Air; super::chunk::HEIGHT as usize];
-        column[..(self.surface_y() - OVERWORLD.min_y) as usize].fill(Estimate::Solid);
-        column.into_boxed_slice()
+        FlatGenerator::column(self)
     }
 
     fn is_cold(&self, biome: u16, pos: [i32; 3]) -> bool {
@@ -788,17 +992,43 @@ impl glowberry_structures::Terrain for FlatGenerator {
 
 impl Ground for FlatGenerator {
     fn is_cold(&self, biome: u16, pos: [i32; 3]) -> bool {
-        super::flat_is_cold(biome, pos)
+        super::is_cold(biome, pos, flat::SEA_LEVEL)
     }
 
     fn sea_level(&self) -> i32 {
-        -63
+        flat::SEA_LEVEL
     }
 }
 
-impl Staged for Villages {
+/// The heights features and structures place themselves in. Vanilla measures
+/// them from y 0 in every flat world, however deep the dimension goes.
+fn flat_generation(height: Height) -> Heights {
+    let bounds = bounds(height);
+    Heights {
+        min_y: bounds.min_y.max(0),
+        max_y: bounds.min_y.max(0) + (bounds.max_y - bounds.min_y).min(383),
+    }
+}
+
+impl Staged for Superflat {
+    fn nearest_stronghold(&self, from: BlockPos) -> Option<BlockPos> {
+        nearest_stronghold(self.structures.as_ref(), &self.flat, from)
+    }
+
     fn locate(&self, query: maps::Query) -> Option<maps::Candidate> {
-        query.locate(&self.structures, &self.flat)
+        query.locate(self.structures.as_ref()?, &self.flat)
+    }
+
+    fn lay_out(&self, plan: &Plan, seed: i64) -> Option<Vec<Piece>> {
+        plan.lay_out(&self.flat, seed)
+    }
+
+    fn biomes(&self) -> &[u16] {
+        std::slice::from_ref(&self.flat.biome)
+    }
+
+    fn sampler(&self) -> super::locate::Sampler<'_> {
+        Box::new(|_| self.flat.biome)
     }
 
     fn terrain(&self, _: &mut Scratch, _: ChunkPos) -> Chunk {
@@ -808,7 +1038,7 @@ impl Staged for Villages {
     }
 
     fn begin_structures(&self, pos: ChunkPos, chunk: &mut Chunk) {
-        begin_structures(Some(&self.structures), &self.flat, pos, chunk);
+        begin_structures(self.structures.as_ref(), &self.flat, pos, chunk);
     }
 
     fn decorate(
@@ -817,8 +1047,7 @@ impl Staged for Villages {
         chunks: &mut [Option<Box<Chunk>>; 9],
         read_spawner: &dyn Fn(Vec<[i32; 3]>, Option<[i32; 3]>) -> bool,
     ) -> Decoration {
-        let at = (centre.x, centre.z);
-        let mut level = Region {
+        let level = Region {
             centre,
             chunks,
             written: [false; 9],
@@ -826,45 +1055,66 @@ impl Staged for Villages {
             cave_spawners: Vec::new(),
             read_spawner,
             ground: &self.flat,
-            bounds: OVERWORLD,
-            generation: OVERWORLD,
-            sky: true,
+            bounds: bounds(self.flat.height),
+            generation: flat_generation(self.flat.height),
+            sky: self.flat.height.sky,
             seed: self.seed,
-            random: self.randoms.of_chunk(at),
-            peaceful: false,
+            random: LevelRandoms::new(self.seed).of_chunk((centre.x, centre.z)),
+            peaceful: self.peaceful.load(atomic::Ordering::Relaxed),
         };
-        let touching = self.structures.touching(&self.flat, at);
-        level.reference(&touching);
-        let clip = Bounds::of_chunk(at);
-        let mut random = FeatureRandom::default();
-        let decoration = random.decoration_seed(self.seed, centre.x * 16, centre.z * 16);
-        for start in touching {
-            random.feature_seed(decoration, start.order(), start.step());
-            level.place(&start, &mut random, &clip);
-        }
-        Decoration {
-            written: level.written,
-            room_starts: level.room_starts,
-            cave_spawners: level.cave_spawners,
+        decorate(&self.features, self.structures.as_ref(), &self.flat, level)
+    }
+
+    fn set_peaceful(&self, peaceful: bool) {
+        self.peaceful.store(peaceful, atomic::Ordering::Relaxed);
+    }
+}
+
+/// A world whose chunks are quicker to make than to hand to a worker.
+#[derive(Clone)]
+pub enum Quick {
+    Flat(FlatGenerator),
+    Debug(DebugGenerator),
+}
+
+impl Quick {
+    pub(super) fn generate(&self, pos: ChunkPos, saved: &[u128]) -> Chunk {
+        match self {
+            Self::Flat(flat) => flat.generate(),
+            Self::Debug(debug) => debug.generate(pos, saved),
         }
     }
 
-    fn set_peaceful(&self, _: bool) {}
+    /// The pieces of a structure a command asks for. The debug world has no
+    /// ground to lay any out on.
+    pub(super) fn lay_out(&self, plan: &Plan, seed: i64) -> Option<Vec<Piece>> {
+        match self {
+            Self::Flat(flat) => plan.lay_out(flat, seed),
+            Self::Debug(_) => None,
+        }
+    }
+
+    pub(super) fn biome(&self) -> u16 {
+        match self {
+            Self::Flat(flat) => flat.biome,
+            Self::Debug(debug) => debug.biome,
+        }
+    }
 }
 
-/// The End has neither carvers nor supported structure starts. In particular,
-/// never save an End city start until its pieces can actually be placed.
 pub struct End {
     generator: glowberry_terrain::End,
     features: Features,
     seed: i64,
+    structures: Option<Structures>,
 }
 
 impl End {
-    pub fn new(seed: i64) -> Self {
+    pub fn new(seed: i64, generate_structures: bool) -> Self {
         Self {
             generator: glowberry_terrain::End::new(seed),
             features: Features::end(seed),
+            structures: generate_structures.then(|| Structures::end(seed)),
             seed,
         }
     }
@@ -880,6 +1130,22 @@ impl Ground for End {
 }
 
 impl Staged for End {
+    fn locate(&self, query: maps::Query) -> Option<maps::Candidate> {
+        query.locate(self.structures.as_ref()?, &self.generator)
+    }
+
+    fn lay_out(&self, plan: &Plan, seed: i64) -> Option<Vec<Piece>> {
+        plan.lay_out(&self.generator, seed)
+    }
+
+    fn biomes(&self) -> &[u16] {
+        self.generator.possible_biomes()
+    }
+
+    fn sampler(&self) -> super::locate::Sampler<'_> {
+        Box::new(|[x, _, z]| self.generator.biome_at_quart(x, z))
+    }
+
     fn terrain(&self, _: &mut Scratch, pos: ChunkPos) -> Chunk {
         timing::TERRAIN.measure(|| {
             convert(
@@ -889,7 +1155,9 @@ impl Staged for End {
         })
     }
 
-    fn begin_structures(&self, _: ChunkPos, _: &mut Chunk) {}
+    fn begin_structures(&self, pos: ChunkPos, chunk: &mut Chunk) {
+        begin_structures(self.structures.as_ref(), &self.generator, pos, chunk);
+    }
 
     fn decorate(
         &self,
@@ -898,7 +1166,7 @@ impl Staged for End {
         read_spawner: &dyn Fn(Vec<[i32; 3]>, Option<[i32; 3]>) -> bool,
     ) -> Decoration {
         let at = (centre.x, centre.z);
-        let mut level = Region {
+        let level = Region {
             centre,
             chunks: region,
             written: [false; 9],
@@ -916,14 +1184,15 @@ impl Staged for End {
             random: LevelRandoms::new(self.seed).of_chunk(at),
             peaceful: false,
         };
-        timing::DECORATION.measure(|| self.features.decorate(at, &mut level));
-        Decoration {
-            written: level.written,
-            room_starts: level.room_starts,
-            cave_spawners: level.cave_spawners,
-        }
+        decorate(
+            &self.features,
+            self.structures.as_ref(),
+            &self.generator,
+            level,
+        )
     }
 
+    // City sentries are placed even on Peaceful.
     fn set_peaceful(&self, _: bool) {}
 }
 
@@ -965,35 +1234,80 @@ impl Ground for glowberry_terrain::Nether {
 /// How a dimension makes new chunks.
 #[derive(Clone)]
 pub enum Terrain {
-    Flat(FlatGenerator),
-    Villages(Arc<Villages>),
+    Quick(Quick),
+    Superflat(Arc<Superflat>),
     Normal(Arc<Overworld>),
     Nether(Arc<Nether>),
     End(Arc<End>),
 }
 
 impl Terrain {
-    pub(super) fn flat(flat: FlatGenerator, seed: i64, enabled: bool) -> Self {
-        if !enabled || !flat.villages {
-            return Self::Flat(flat);
+    /// The overworld's noise terrain, if that is what this is.
+    pub(super) fn overworld(&self) -> Option<Arc<Overworld>> {
+        match self {
+            Self::Normal(overworld) => Some(overworld.clone()),
+            _ => None,
         }
-        let structures = Structures::flat_villages(seed, flat.biome);
-        Self::Villages(Arc::new(Villages {
+    }
+
+    /// A flat world, generated in place if there is nothing to decorate it
+    /// with.
+    pub(super) fn flat(flat: FlatGenerator, seed: i64, enabled: bool) -> Self {
+        let structures = enabled
+            .then(|| Structures::flat(seed, flat.biome, flat.sets.as_deref()))
+            .filter(|structures| !structures.is_empty());
+        let plain = !flat.features && !flat.lakes && flat.plants().next().is_none();
+        if plain && structures.is_none() {
+            return Self::Quick(Quick::Flat(flat));
+        }
+        let features = if plain {
+            Features::none(seed)
+        } else {
+            glowberry_features::Worldgen::load().flat_features(
+                seed,
+                flat.biome,
+                flat.features,
+                flat.lakes,
+                flat.plants(),
+            )
+        };
+        Self::Superflat(Arc::new(Superflat {
             flat,
             seed,
+            features,
             structures,
-            randoms: LevelRandoms::new(seed),
+            peaceful: AtomicBool::new(false),
         }))
     }
 
-    #[cfg(feature = "embedded")]
-    pub(super) fn worker_settings(&self) -> (i64, bool, Option<&FlatGenerator>) {
+    /// The sea level clients and mobs are told, which rain also goes by.
+    pub(super) fn sea_level(&self) -> i32 {
         match self {
-            Self::Normal(g) => (g.seed, g.structures.is_some(), None),
+            Self::Superflat(_) | Self::Quick(Quick::Flat(_)) => flat::SEA_LEVEL,
+            Self::Normal(overworld) => overworld.generator.sea_level(),
+            Self::Nether(nether) => nether.generator.sea_level(),
+            Self::End(end) => Ground::sea_level(&**end),
+            Self::Quick(Quick::Debug(debug)) => debug.sea_level,
+        }
+    }
+
+    /// What a worker elsewhere needs to build the same generator: the seed,
+    /// whether it has structures and how it is saved if it isn't the
+    /// dimension's own.
+    #[cfg(any(test, feature = "embedded"))]
+    pub(super) fn worker_settings(&self) -> (i64, bool, Option<Compound>) {
+        use super::preset::Source;
+        match self {
+            Self::Normal(g) => {
+                let source = Source::Noise(g.preset);
+                let own = source == Source::OWN;
+                let saved = (!own).then(|| source.save());
+                (g.seed, g.structures.is_some(), saved)
+            }
             Self::Nether(g) => (g.seed, g.structures.is_some(), None),
-            Self::End(g) => (g.seed, false, None),
-            Self::Villages(g) => (g.seed, true, Some(&g.flat)),
-            Self::Flat(_) => unreachable!("plain flat worlds have no worker jobs"),
+            Self::End(g) => (g.seed, g.structures.is_some(), None),
+            Self::Superflat(g) => (g.seed, g.structures.is_some(), Some(g.flat.settings())),
+            Self::Quick(_) => unreachable!("chunks made in place have no worker jobs"),
         }
     }
 
@@ -1001,8 +1315,8 @@ impl Terrain {
     /// IO thread.
     pub fn staged(&self) -> Option<Arc<dyn Staged>> {
         match self {
-            Self::Flat(_) => None,
-            Self::Villages(generator) => Some(generator.clone()),
+            Self::Quick(_) => None,
+            Self::Superflat(generator) => Some(generator.clone()),
             Self::Normal(overworld) => Some(overworld.clone()),
             Self::Nether(nether) => Some(nether.clone()),
             Self::End(end) => Some(end.clone()),
@@ -1040,8 +1354,15 @@ pub enum Job {
     /// Serialise and compress a chunk for the IO thread to write.
     #[cfg(not(target_arch = "wasm32"))]
     EncodeSave(SaveJob),
-    /// Pre-light a finished chunk's interior before handing it to the game thread.
-    Prelight(ChunkPos, Box<Chunk>),
+    /// Pre-light a finished chunk together with its available decorated
+    /// neighbours (and outer-face snapshots for already finished neighbours)
+    /// before handing it to the game thread.
+    Prelight(
+        ChunkPos,
+        u64,
+        Box<[Option<Box<Chunk>>; 9]>,
+        Box<[Option<Arc<glowberry_light::BorderFaces>>; 9]>,
+    ),
 }
 
 pub struct Decoration {
@@ -1205,7 +1526,7 @@ impl Job {
             Self::Decorate(pos, _) => (*pos, 1),
             #[cfg(not(target_arch = "wasm32"))]
             Self::EncodeSave(save) => (save.pos, 0),
-            Self::Prelight(pos, _) => (*pos, 0),
+            Self::Prelight(pos, ..) => (*pos, 0),
         }
     }
 
@@ -1228,7 +1549,7 @@ impl Queued {
             Job::Prelight(..) => 0,
             Job::Decorate(..) => 1,
             Job::Terrain(..) => 2,
-            Job::MapWork(_) => 3,
+            Job::MapWork(_) => unreachable!("searches have their own queue"),
         };
         let distance = if stage == 0 { 0 } else { self.distance };
         Reverse((distance, stage, self.serial))
@@ -1255,14 +1576,23 @@ impl Ord for Queued {
     }
 }
 
+/// Bound the wait even when lighting and saves keep arriving.
+const CHUNKS_PER_SEARCH: u8 = 8;
+
 #[derive(Default)]
 struct PendingJobs {
     heap: BinaryHeap<Queued>,
+    searches: VecDeque<maps::Work>,
+    chunks_ahead: u8,
     serial: u64,
 }
 
 impl PendingJobs {
     fn push(&mut self, job: Job, distance: u32) {
+        if let Job::MapWork(search) = job {
+            self.searches.push_back(search);
+            return;
+        }
         self.heap.push(Queued {
             distance,
             serial: self.serial,
@@ -1272,13 +1602,23 @@ impl PendingJobs {
     }
 
     fn pop(&mut self) -> Option<Job> {
-        let queued = self.heap.pop()?;
-        Some(queued.job)
+        if !self.searches.is_empty() {
+            if self.heap.is_empty() || self.chunks_ahead == CHUNKS_PER_SEARCH {
+                self.chunks_ahead = 0;
+                let search = self.searches.pop_front();
+                if self.searches.is_empty() {
+                    self.searches = VecDeque::new();
+                }
+                return search.map(Job::MapWork);
+            }
+            self.chunks_ahead += 1;
+        }
+        self.heap.pop().map(|queued| queued.job)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     fn is_empty(&self) -> bool {
-        self.heap.is_empty()
+        self.heap.is_empty() && self.searches.is_empty()
     }
 
     fn reprioritise(&mut self, mut priority: impl FnMut(&Job) -> Option<u32>) -> Vec<Job> {
@@ -1421,7 +1761,7 @@ impl Pool {
     }
 
     /// A threadless host takes the same next job a worker would claim.
-    #[cfg(feature = "embedded")]
+    #[cfg(any(test, feature = "embedded"))]
     pub(super) fn take(&self) -> Option<Job> {
         #[cfg(not(target_arch = "wasm32"))]
         debug_assert!(self.max_threads == 0);
@@ -1449,7 +1789,7 @@ impl Pool {
             pending.push(job, distance);
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let demand = pending.heap.len();
+                let demand = pending.heap.len() + pending.searches.len();
                 if state.workers.idle_workers > 0 {
                     self.jobs.ready.notify_one();
                 }
@@ -1480,7 +1820,7 @@ impl Pool {
         self.submit(Job::EncodeSave(job), 0);
     }
 
-    #[cfg(feature = "embedded")]
+    #[cfg(any(test, feature = "embedded"))]
     pub(super) fn visit_pending(&self, mut visit: impl FnMut(&Job)) {
         self.jobs.dispatch(|state| {
             if let Some(jobs) = &state.jobs {
@@ -1491,8 +1831,14 @@ impl Pool {
         });
     }
 
-    pub fn submit_prelight(&self, pos: ChunkPos, chunk: Box<Chunk>) {
-        self.submit(Job::Prelight(pos, chunk), 0);
+    pub fn submit_prelight(
+        &self,
+        pos: ChunkPos,
+        seq: u64,
+        region: Box<[Option<Box<Chunk>>; 9]>,
+        borders: Box<[Option<Arc<glowberry_light::BorderFaces>>; 9]>,
+    ) {
+        self.submit(Job::Prelight(pos, seq, region, borders), 0);
     }
 
     /// Updates pending jobs under the same lock workers use to claim them.
@@ -1577,9 +1923,17 @@ fn work(generator: &dyn Staged, mut worker: WorkerGuard, done: &Sender<Request>)
                 }
                 continue;
             }
-            Job::Prelight(pos, mut chunk) => {
-                prelight(&mut chunk, &mut relighter);
-                if done.send(Request::Prelit(pos, chunk)).is_err() {
+            Job::Prelight(pos, seq, mut region, borders) => {
+                let centre_borders = prelight_region(&mut region, &borders, &mut relighter);
+                if done
+                    .send(Request::Prelit(
+                        pos,
+                        seq,
+                        region,
+                        Some(Arc::new(centre_borders)),
+                    ))
+                    .is_err()
+                {
                     return;
                 }
                 continue;
@@ -1630,13 +1984,97 @@ fn work(generator: &dyn Staged, mut worker: WorkerGuard, done: &Sender<Request>)
     crate::memory::trim();
 }
 
-pub(super) fn prelight(chunk: &mut Chunk, relighter: &mut Option<glowberry_light::Relighter>) {
-    let height = chunk.light.height();
+pub(super) fn prelight_region(
+    region: &mut [Option<Box<Chunk>>; 9],
+    borders: &[Option<Arc<glowberry_light::BorderFaces>>; 9],
+    relighter: &mut Option<glowberry_light::Relighter>,
+) -> glowberry_light::BorderFaces {
+    use super::population::PopulationLight;
+
+    let height = region[4]
+        .as_deref()
+        .expect("prelight centre chunk")
+        .light
+        .height();
     let engine = match relighter {
         Some(engine) if engine.height() == height => engine,
         slot => slot.insert(glowberry_light::Relighter::new(height)),
     };
-    timing::LIGHT.measure(|| engine.prelight(chunk));
+    // Keep the same loans and promotion order, but only light neighbours that
+    // can turn a dark spawn check into a bright one. A path through a second
+    // neighbour must be within reach of both faces.
+    let (centre_borders, pop_light) = timing::LIGHT.measure(|| {
+        let centre = region[4].as_deref_mut().unwrap();
+        if !centre.light.has_levels() {
+            engine.prelight(centre);
+        }
+        let centre = region[4].as_deref().unwrap();
+        let needed: [bool; 9] = std::array::from_fn(|i| {
+            i != 4
+                && (region[i].is_some() || borders[i].is_some())
+                && PopulationLight::needs_border(centre, i as i32 % 3 - 1, i as i32 / 3 - 1)
+        });
+        if !needed.contains(&true) {
+            return (glowberry_light::BorderFaces::extract(centre, height), None);
+        }
+        let isolated = PopulationLight::sample(centre);
+        let y_range = PopulationLight::surface_y_range(centre);
+        let mut refs = region.each_mut().map(|slot| slot.as_deref_mut());
+        let mut faces = borders.each_ref().map(|slot| slot.as_deref());
+        for i in 0..9 {
+            if i != 4 && !needed[i] {
+                refs[i] = None;
+                faces[i] = None;
+            }
+        }
+        let (border, settled) = engine.prelight_region(
+            &mut refs,
+            &faces,
+            crate::game::ANIMAL_MIN_LIGHT,
+            Some(y_range),
+            PopulationLight::sample,
+        );
+        (border, settled.without(isolated))
+    });
+    region[4]
+        .as_deref_mut()
+        .expect("prelight centre chunk")
+        .set_population_light(pop_light);
+    centre_borders
+}
+
+#[cfg(any(test, feature = "embedded"))]
+pub(super) fn prelight_region_chunks(
+    region: &mut [Option<Chunk>; 9],
+    borders: &[Option<glowberry_light::BorderFaces>; 9],
+    relighter: &mut Option<glowberry_light::Relighter>,
+) -> (
+    glowberry_light::BorderFaces,
+    Option<super::population::PopulationLight>,
+) {
+    let centre = region[4].as_ref().expect("prelight centre chunk");
+    let height = centre.light.height();
+    let y_range = Some(super::population::PopulationLight::surface_y_range(centre));
+    let engine = match relighter {
+        Some(engine) if engine.height() == height => engine,
+        slot => slot.insert(glowberry_light::Relighter::new(height)),
+    };
+    let mut refs: [Option<&mut Chunk>; 9] = region.each_mut().map(Option::as_mut);
+    let border_refs: [Option<&glowberry_light::BorderFaces>; 9] =
+        borders.each_ref().map(Option::as_ref);
+    let (centre_borders, settled) = timing::LIGHT.measure(|| {
+        engine.prelight_region(
+            &mut refs,
+            &border_refs,
+            crate::game::ANIMAL_MIN_LIGHT,
+            y_range,
+            super::population::PopulationLight::sample,
+        )
+    });
+    let isolated = super::population::PopulationLight::sample(
+        region[4].as_ref().expect("prelight centre chunk"),
+    );
+    (centre_borders, settled.without(isolated))
 }
 
 impl Job {
@@ -1819,13 +2257,20 @@ impl Region<'_> {
         let mut placed = before.clone();
         placed.place(self, random, clip);
         if placed != before {
-            if matches!(
-                placed.id(),
+            // An outlying ruin can stand beyond the nine borrowed chunks.
+            // Its height travels back to the start like a distant room flag.
+            let progress = match placed.id() {
                 "minecraft:stronghold"
-                    | "minecraft:fortress"
-                    | "minecraft:mineshaft"
-                    | "minecraft:mineshaft_mesa"
-            ) {
+                | "minecraft:fortress"
+                | "minecraft:mineshaft"
+                | "minecraft:mineshaft_mesa" => true,
+                "minecraft:ocean_ruin_cold" | "minecraft:ocean_ruin_warm" if slot.is_none() => self
+                    .chunks[4]
+                    .as_mut()
+                    .is_some_and(|chunk| storage::record_ruin_heights(chunk, &placed, clip)),
+                _ => false,
+            };
+            if progress {
                 self.room_starts.push(ChunkPos {
                     x: start.chunk.0,
                     z: start.chunk.1,
@@ -1912,6 +2357,13 @@ impl glowberry_structures::World for Region<'_> {
 }
 
 impl FeatureWorld for Region<'_> {
+    fn with_level_random<T>(
+        &mut self,
+        draw: impl FnOnce(&mut dyn glowberry_terrain::random::Rng) -> T,
+    ) -> T {
+        draw(&mut self.random)
+    }
+
     fn spawn_crystal(&mut self, at: [f64; 3], yaw: f32) {
         // add_entity assigns the UUID. Include zero motion so even a saved
         // partial chunk can enter the usual live entity loader on promotion.
@@ -1955,6 +2407,15 @@ impl FeatureWorld for Region<'_> {
                 } else if !chunk.block_entities.is_empty() {
                     let pos = LocalPos::from_block(BlockPos::new(x, y, z)).unwrap();
                     chunk.remove_block_entity(pos);
+                }
+                // A vent can sit under gravel as well as water or seagrass.
+                if matches!(state, block::MAGMA_BLOCK | block::SOUL_SAND) {
+                    let above = self.block(x, y + 1, z);
+                    if above.data().fluid.is_water()
+                        || glowberry_features::block::falling(above.block())
+                    {
+                        self.mark_post_processing(x, y + 1, z);
+                    }
                 }
             }
         }
@@ -2195,11 +2656,23 @@ impl FeatureWorld for Region<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::wait::HANG;
+
+    #[test]
+    fn placed_portal_sinks_to_the_surface_of_a_tall_flat_world() {
+        let flat = FlatGenerator::from_json(
+            r#"{"layers":[{"block":"minecraft:stone","height":84}],"biome":"minecraft:plains"}"#,
+        )
+        .unwrap();
+        let plan = Plan::structure("minecraft:ruined_portal_nether", (1, 1)).unwrap();
+        let pieces = Quick::Flat(flat).lay_out(&plan, 42).unwrap();
+        assert_eq!(pieces[0].bounds.min[1], 19);
+    }
 
     #[test]
     fn submission_during_retirement_replaces_the_last_worker() {
         let (done, results) = channel();
-        let pool = Pool::start(Arc::new(End::new(42)), 1, done);
+        let pool = Pool::start(Arc::new(End::new(42, false)), 1, done);
         let mut worker = WorkerGuard::reserve(&pool.jobs, &mut pool.jobs.pending.lock().unwrap());
         let mut scratch = Some(Scratch::default());
         let mut save_scratch = None;
@@ -2218,7 +2691,7 @@ mod tests {
         let pos = ChunkPos { x: 1, z: 2 };
         pool.submit(Job::Terrain(pos, None), 0);
         // The retiring thread has not yet dropped its guard.
-        assert!(matches!(results.recv_timeout(Duration::from_secs(5)),
+        assert!(matches!(results.recv_timeout(HANG),
             Ok(Request::Generated(Done::Terrain(at, _))) if at == pos));
         drop(worker);
     }
@@ -2226,7 +2699,7 @@ mod tests {
     #[test]
     fn one_waiter_cannot_cover_a_whole_burst() {
         let (done, results) = channel();
-        let pool = Pool::start(Arc::new(End::new(42)), 2, done);
+        let pool = Pool::start(Arc::new(End::new(42, false)), 2, done);
         // Hold one worker in the state between notification and waking.
         let mut state = pool.jobs.pending.lock().unwrap();
         let waiter = WorkerGuard::reserve(&pool.jobs, &mut state);
@@ -2236,7 +2709,7 @@ mod tests {
         for x in 0..2 {
             pool.submit(Job::Terrain(ChunkPos { x, z: 0 }, None), 0);
         }
-        let result = results.recv_timeout(Duration::from_secs(5));
+        let result = results.recv_timeout(HANG);
         pool.jobs.pending.lock().unwrap().workers.idle_workers -= 1;
         drop(waiter);
         assert!(matches!(result, Ok(Request::Generated(Done::Terrain(..)))));

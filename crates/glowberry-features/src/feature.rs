@@ -1,14 +1,17 @@
 //! Configured features: what a placed feature does at each position its
 //! placement yields.
 
-use glowberry_data::block::{SMALL_DRIPLEAF, TALL_SEAGRASS, WATER};
+use glowberry_data::{
+    BlockState,
+    block::{PALE_MOSS_CARPET, SMALL_DRIPLEAF, TALL_SEAGRASS, WATER},
+};
 use serde_json::Value;
 
 use crate::{
     Worldgen,
     cave::Cave,
     crevasse::Crevasse,
-    decoration::FeatureWorld,
+    decoration::{FeatureWorld, Stir},
     fossil::Fossil,
     iceberg::Iceberg,
     mushroom::HugeMushroom,
@@ -18,11 +21,12 @@ use crate::{
     placement::{self, Modifier},
     provider::StateProvider,
     random::FeatureRandom,
+    sculk::SculkPatch,
     spike::Spike,
     surface::Surface,
     template::TemplateFeature,
     tree::{Fallen, Tree},
-    underground::{Geode, MonsterRoom, SculkPatch, SculkVein},
+    underground::{Geode, MonsterRoom, SculkVein},
 };
 
 /// Whether a position's biome lists the top placed feature being run.
@@ -100,6 +104,11 @@ impl Worldgen {
         Feature::parse(&Value::String(id.to_owned()), &self.registries())
     }
 
+    /// Every configured feature's id, sorted. Needs nothing parsed.
+    pub fn feature_ids() -> impl Iterator<Item = &'static str> {
+        crate::bake::feature_ids()
+    }
+
     /// Loads named placed features used by structure pools.
     pub fn structure_features<'a>(
         &self,
@@ -118,6 +127,14 @@ impl Worldgen {
 }
 
 impl Placed {
+    /// A feature that runs once, at the chunk's lowest corner.
+    pub(crate) fn unfiltered(feature: Feature) -> Self {
+        Self {
+            chain: Box::new([]),
+            feature,
+        }
+    }
+
     /// Loads named placed features used by structure pools.
     /// To share definitions, use [`Worldgen::structure_features`].
     pub fn for_structures<'a>(ids: impl IntoIterator<Item = &'a str>) -> Vec<(&'a str, Self)> {
@@ -173,6 +190,8 @@ pub enum Feature {
     NoOp,
     EndIsland,
     EndPlatform,
+    /// What a player starts on in an empty world.
+    VoidPlatform,
     EndSpike,
     EndGateway {
         exit: Option<[i32; 3]>,
@@ -221,6 +240,12 @@ pub enum Feature {
     Columns(Box<Columns>),
     Pillar(Box<Pillar>),
     PatchySquare(Box<PatchySquare>),
+    /// Fills the air of one layer of the chunk, `height` above the bottom
+    /// of the world.
+    Layer {
+        height: i32,
+        state: BlockState,
+    },
     /// Kinds not done yet. They place nothing.
     Unsupported(Box<str>),
 }
@@ -325,6 +350,7 @@ impl Feature {
             "minecraft:monster_room" => Self::MonsterRoom,
             "minecraft:end_island" => Self::EndIsland,
             "minecraft:end_platform" => Self::EndPlatform,
+            "minecraft:void_start_platform" => Self::VoidPlatform,
             "minecraft:end_spike" => Self::EndSpike,
             "minecraft:end_gateway" => Self::EndGateway {
                 exit: json
@@ -367,14 +393,53 @@ impl Feature {
         pos: [i32; 3],
         in_biome: InBiome<'_, L>,
     ) -> bool {
+        if let Some(stir) = self.stir() {
+            level.stir(stir);
+        }
         match self {
             Self::NoOp => true,
+            Self::Layer { height, state } => {
+                let y = level.bounds().min_y + height;
+                for x in pos[0]..pos[0] + 16 {
+                    for z in pos[2]..pos[2] + 16 {
+                        if level.block(x, y, z).data().is_air() {
+                            level.set_block(x, y, z, *state);
+                        }
+                    }
+                }
+                true
+            }
             Self::EndIsland => crate::end::island(level, random, pos),
             Self::EndPlatform => crate::end::platform(level, pos),
+            Self::VoidPlatform => {
+                // Each chunk places its own part of the square around (8, 8),
+                // wherever in the chunk a command asks for it.
+                let [x, z] = [pos[0] & !15, pos[2] & !15];
+                let y = pos[1] + 3;
+                for x in x.max(-8)..=(x + 15).min(24) {
+                    for z in z.max(-8)..=(z + 15).min(24) {
+                        let state = if [x, z] == [8, 8] {
+                            glowberry_data::block::COBBLESTONE
+                        } else {
+                            glowberry_data::block::STONE
+                        };
+                        level.set_block(x, y, z, state);
+                    }
+                }
+                true
+            }
             Self::EndSpike => crate::end::spikes(level, random, pos),
             Self::EndGateway { exit, exact } => crate::end::gateway(level, pos, *exit, *exact),
             Self::EndPodium { active } => {
+                use glowberry_data::block::{AIR, END_PORTAL, END_STONE};
                 crate::end::podium(pos, *active, |[x, y, z], state| {
+                    if *active {
+                        // The fountain a dragon opens clears its site.
+                        level.stir(match state {
+                            AIR | END_PORTAL | END_STONE => Stir::Breaks,
+                            _ => Stir::Shapes,
+                        });
+                    }
                     level.set_block(x, y, z, state);
                     if state == glowberry_data::block::END_PORTAL {
                         level.set_block_entity(
@@ -458,6 +523,53 @@ impl Feature {
     }
 }
 
+impl Feature {
+    /// Whether this crate knows how to place it, whichever part comes up.
+    pub fn is_built(&self) -> bool {
+        let all = |parts: &[Placed]| parts.iter().all(|part| part.feature.is_built());
+        match self {
+            Self::Unsupported(_) => false,
+            Self::RandomSelector(parts, last) => {
+                last.feature.is_built() && parts.iter().all(|(_, part)| part.feature.is_built())
+            }
+            Self::WeightedSelector(parts, _) => {
+                parts.iter().all(|(part, _)| part.feature.is_built())
+            }
+            Self::BooleanSelector(parts) => all(&parts[..]),
+            Self::SimpleRandomSelector(parts) | Self::Sequence(parts) | Self::Overlay(parts) => {
+                all(parts)
+            }
+            _ => true,
+        }
+    }
+
+    /// Who hears of the blocks it sets, or `None` if it only picks others.
+    fn stir(&self) -> Option<Stir> {
+        Some(match self {
+            Self::RandomSelector(..)
+            | Self::SimpleRandomSelector(_)
+            | Self::WeightedSelector(..)
+            | Self::BooleanSelector(_)
+            | Self::Sequence(_)
+            | Self::Overlay(_) => return None,
+            Self::Ore(_) => Stir::Nothing,
+            Self::Tree(_) => Stir::Tree,
+            Self::Surface(surface) if matches!(**surface, Surface::Rock { .. }) => Stir::Neighbours,
+            Self::Fallen(_)
+            | Self::Mushroom(_)
+            | Self::HugeFungus(_)
+            | Self::EndGateway { .. }
+            | Self::SculkVein(_)
+            | Self::Cave(Cave::Multiface(_))
+            | Self::Template(_)
+            | Self::Spike(_)
+            | Self::ReplaceBlob(_)
+            | Self::Columns(_) => Stir::Neighbours,
+            _ => Stir::Shapes,
+        })
+    }
+}
+
 /// One block from `provider`, if it would survive there. Two-block plants
 /// get their top half too, when there is room for it.
 fn simple_block(
@@ -471,6 +583,9 @@ fn simple_block(
     };
     if !crate::predicate::survives(state, level, [x, y, z]) {
         return false;
+    }
+    if state.block() == PALE_MOSS_CARPET.block() {
+        return pale_carpet(level, [x, y, z]);
     }
     let is_lower = state.get(glowberry_data::property::DOUBLE_BLOCK_HALF)
         == Some(glowberry_data::property::TallHalf::Lower);
@@ -503,5 +618,38 @@ fn simple_block(
             level.mark_post_processing(x, y, z);
         }
     }
+    true
+}
+
+/// Each side that can climb a second block gets a separate coin toss.
+/// The same carpet grows in a surface patch and beneath a pale oak.
+fn pale_carpet(level: &mut impl FeatureWorld, [x, y, z]: [i32; 3]) -> bool {
+    use crate::block::{Direction, supports_climber};
+
+    if level.block(x, y - 1, z).data().is_air() {
+        return false;
+    }
+    let mut base = PALE_MOSS_CARPET;
+    let room = level.block(x, y + 1, z).data().is_air();
+    let available = Direction::HORIZONTAL.map(|side| {
+        let [dx, _, dz] = side.offset();
+        if !supports_climber(level.block(x + dx, y, z + dz), side.opposite()) {
+            return false;
+        }
+        base = base.with_str(side.name(), "low").unwrap();
+        room && supports_climber(level.block(x + dx, y + 1, z + dz), side.opposite())
+    });
+    let tall = level.with_level_random(|rng| available.map(|side| side && rng.next_bool()));
+    if tall.contains(&true) {
+        let mut top = PALE_MOSS_CARPET.with_str("bottom", "false").unwrap();
+        for (side, climbs) in Direction::HORIZONTAL.into_iter().zip(tall) {
+            if climbs {
+                base = base.with_str(side.name(), "tall").unwrap();
+                top = top.with_str(side.name(), "low").unwrap();
+            }
+        }
+        level.set_block(x, y + 1, z, top);
+    }
+    level.set_block(x, y, z, base);
     true
 }

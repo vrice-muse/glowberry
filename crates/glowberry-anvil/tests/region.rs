@@ -3,7 +3,7 @@
 use std::{fs, path::PathBuf};
 
 use glowberry_anvil::{
-    Compression, RegionFile, RegionStorage,
+    Compression, RegionFile, RegionOptions, RegionStorage,
     region::{MemoryRegion, SECTOR},
 };
 
@@ -36,6 +36,35 @@ fn bytes(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| (i as u8).wrapping_mul(31) ^ seed)
         .collect()
+}
+
+#[test]
+fn a_region_can_hold_every_compression_and_go_without_syncing() {
+    let dir = TempDir::new("mixed");
+    let kinds = [
+        Compression::Deflate,
+        Compression::Lz4,
+        Compression::Uncompressed,
+    ];
+    let data = |x: usize| bytes(SECTOR + x, x as u8);
+    for (x, compression) in kinds.into_iter().enumerate() {
+        for sync in [true, false] {
+            let options = RegionOptions { compression, sync };
+            let mut store = RegionStorage::new(&dir.0, options, 1);
+            // Rewrites the chunk the first pass wrote with another scheme.
+            store.write(0, 0, &data(0)).unwrap();
+            store
+                .write(x as i32, usize::from(sync) as i32, &data(x))
+                .unwrap();
+            store.sync().unwrap();
+        }
+    }
+    let mut store = RegionStorage::new(&dir.0, Compression::Deflate, 1);
+    assert_eq!(store.read(0, 0).unwrap(), Some(data(0)));
+    for x in 0..kinds.len() {
+        assert_eq!(store.read(x as i32, 0).unwrap(), Some(data(x)));
+        assert_eq!(store.read(x as i32, 1).unwrap(), Some(data(x)));
+    }
 }
 
 #[test]
@@ -128,8 +157,9 @@ fn layout_matches_vanilla() {
     assert_ne!(file[SECTOR + (1 + 2 * 32) * 4..][..4], [0; 4]);
 
     let region = RegionFile::open(&path, false).unwrap().unwrap();
-    assert!(region.has_chunk(-31, 2));
-    assert!(!region.has_chunk(-32, 2));
+    // The bytes aren't really deflated, so a listed chunk reads as an error.
+    assert!(region.read(-31, 2).is_err());
+    assert!(region.read(-32, 2).unwrap().is_none());
 }
 
 #[test]

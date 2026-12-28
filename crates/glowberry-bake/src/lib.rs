@@ -27,10 +27,12 @@ pub mod zip;
 pub use bytemuck::{Pod, Zeroable};
 pub use image::{Image, RawSpan, Section, SectionData, Span, Str, View};
 pub use source::{
-    DirSource, JarSource, LayeredSource, MemorySource, Resource, Source, merge_tags, resource_path,
+    Capture, DirSource, JarSource, LayeredSource, MemorySource, Resource, Source, merge_tags,
+    resource_path,
 };
 pub use store::{
-    Bake, Content, Spec, build_key, check, check_pinned, fingerprint, fold, open_memory,
+    Bake, Content, Loose, Spec, bake_loose, build_key, check, check_pinned, fingerprint, fold,
+    open_memory,
 };
 pub use writer::Writer;
 

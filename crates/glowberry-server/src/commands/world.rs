@@ -1,83 +1,20 @@
-//! World editing and environment commands: `setblock`, `fill`, `clone`,
-//! `setworldspawn`, `spawnpoint`, `time`, `weather` and `gamerule`.
+//! Environment commands: `setworldspawn`, `spawnpoint`, `time`, `weather`
+//! and `gamerule`.
 
 use glowberry_anvil::{RespawnPoint, RuleKind, RuleValue, VANILLA_RULES, gamerules, level::Spawn};
-use glowberry_data::BlockState;
 use glowberry_protocol::packets::block::BlockPos;
 
 use super::*;
-use crate::{
-    block::{self, BlockWorld},
-    block_entity::BlockEntityData,
-    player_data::OVERWORLD,
-    world::chunk::ChunkPos,
-};
+use crate::{block_entity::BlockEntityData, player_data::OVERWORLD, world::chunk::ChunkPos};
 
 const PLAYERS: CommandArgument = CommandArgument::Entity {
     single: false,
     players_only: true,
 };
 
-pub(super) fn register(commands: &mut Dispatcher) {
+pub(super) fn register(commands: &mut Dispatcher, has_feature: &dyn Fn(&str) -> bool) {
     let literal = Builder::literal;
     let argument = Builder::argument;
-
-    commands.register(
-        literal("setblock").requires(2).then(
-            argument("pos", CommandArgument::BlockPos).then(
-                argument("block", CommandArgument::BlockState)
-                    .executes_world(setblock)
-                    .then(literal("replace").executes_world(setblock))
-                    .then(literal("destroy").executes_world(setblock))
-                    .then(literal("keep").executes_world(setblock)),
-            ),
-        ),
-    );
-
-    commands.register(
-        literal("fill").requires(2).then(
-            argument("from", CommandArgument::BlockPos).then(
-                argument("to", CommandArgument::BlockPos).then(
-                    argument("block", CommandArgument::BlockState)
-                        .executes_world(fill)
-                        .then(
-                            literal("replace").executes_world(fill).then(
-                                argument("filter", CommandArgument::BlockPredicate)
-                                    .executes_world(fill),
-                            ),
-                        )
-                        .then(literal("keep").executes_world(fill))
-                        .then(literal("hollow").executes_world(fill))
-                        .then(literal("outline").executes_world(fill))
-                        .then(literal("destroy").executes_world(fill)),
-                ),
-            ),
-        ),
-    );
-
-    let clone_modes = |branch: Builder| {
-        branch
-            .executes_world(clone_blocks)
-            .then(literal("normal").executes_world(clone_blocks))
-            .then(literal("force").executes_world(clone_blocks))
-            .then(literal("move").executes_world(clone_blocks))
-    };
-    commands.register(
-        literal("clone").requires(2).then(
-            argument("begin", CommandArgument::BlockPos).then(
-                argument("end", CommandArgument::BlockPos).then(
-                    argument("destination", CommandArgument::BlockPos)
-                        .executes_world(clone_blocks)
-                        .then(clone_modes(literal("replace")))
-                        .then(clone_modes(literal("masked")))
-                        .then(literal("filtered").then(clone_modes(argument(
-                            "filter",
-                            CommandArgument::BlockPredicate,
-                        )))),
-                ),
-            ),
-        ),
-    );
 
     commands.register(
         literal("setworldspawn")
@@ -103,35 +40,12 @@ pub(super) fn register(commands: &mut Dispatcher) {
         ),
     );
 
-    commands.register(
-        literal("time")
-            .requires(2)
-            .then(
-                literal("set")
-                    .then(literal("day").executes_world(time_set))
-                    .then(literal("noon").executes_world(time_set))
-                    .then(literal("night").executes_world(time_set))
-                    .then(literal("midnight").executes_world(time_set))
-                    .then(
-                        argument("time", CommandArgument::Time { min: 0 }).executes_world(time_set),
-                    ),
-            )
-            .then(literal("add").then(
-                argument("time", CommandArgument::Time { min: i32::MIN }).executes_world(time_add),
-            ))
-            .then(
-                literal("query")
-                    .then(literal("daytime").executes(time_query))
-                    .then(literal("gametime").executes(time_query))
-                    .then(literal("day").executes(time_query))
-                    .then(literal("time").executes(time_query)),
-            ),
-    );
+    register_time(commands);
 
     let weather_branch = |name: &'static str| {
         literal(name)
-            .executes_world(weather)
-            .then(argument("duration", CommandArgument::Time { min: 1 }).executes_world(weather))
+            .executes(weather)
+            .then(argument("duration", CommandArgument::Time { min: 1 }).executes(weather))
     };
     commands.register(
         literal("weather")
@@ -143,6 +57,9 @@ pub(super) fn register(commands: &mut Dispatcher) {
 
     let mut gamerule_root = literal("gamerule").requires(2);
     for rule in VANILLA_RULES {
+        if !rule.enabled(has_feature) {
+            continue;
+        }
         let value_arg = match rule.kind {
             RuleKind::Bool(_) => CommandArgument::Bool,
             RuleKind::Int { min, max, .. } => CommandArgument::Integer {
@@ -150,16 +67,69 @@ pub(super) fn register(commands: &mut Dispatcher) {
                 max,
             },
         };
-        gamerule_root = gamerule_root.then(
-            literal(rule.name)
-                .executes(gamerule_query)
-                .then(argument("value", value_arg).executes_world(gamerule_set)),
-        );
+        for name in [rule.name, rule.id] {
+            gamerule_root = gamerule_root.then(
+                literal(name)
+                    .executes(gamerule_query)
+                    .then(argument("value", value_arg).executes(gamerule_set)),
+            );
+        }
     }
     commands.register(gamerule_root);
 }
 
-fn sender_block_pos(game: &Game, source: Sender) -> BlockPos {
+fn register_time(commands: &mut Dispatcher) {
+    let literal = Builder::literal;
+    let argument = Builder::argument;
+    let time_subcommands = |with_gametime: bool| {
+        let mut query = literal("query")
+            .then(literal("time").executes(time_query))
+            .then(
+                argument("timeline", CommandArgument::Resource("minecraft:timeline"))
+                    .suggests(suggest_timelines)
+                    .executes(time_query)
+                    .then(literal("repetition").executes(time_query)),
+            );
+        if with_gametime {
+            query = query.then(literal("gametime").executes(time_query));
+        }
+        [
+            literal("set")
+                .then(argument("time", CommandArgument::Time { min: 0 }).executes(time_set))
+                .then(
+                    argument("timemarker", CommandArgument::ResourceId)
+                        .suggests(suggest_time_markers)
+                        .executes(time_set),
+                ),
+            literal("add")
+                .then(argument("time", CommandArgument::Time { min: i32::MIN }).executes(time_add)),
+            literal("pause").executes(time_pause),
+            literal("resume").executes(time_resume),
+            literal("rate").then(
+                argument(
+                    "rate",
+                    CommandArgument::Float {
+                        min: Some(1e-5),
+                        max: Some(1000.0),
+                    },
+                )
+                .executes(time_rate),
+            ),
+            query,
+        ]
+    };
+    let mut time_root = literal("time").requires(2);
+    for branch in time_subcommands(true) {
+        time_root = time_root.then(branch);
+    }
+    let mut of_clock = argument("clock", CommandArgument::Resource("minecraft:world_clock"));
+    for branch in time_subcommands(false) {
+        of_clock = of_clock.then(branch);
+    }
+    commands.register(time_root.then(literal("of").then(of_clock)));
+}
+
+pub(super) fn sender_block_pos(game: &Game, source: Sender) -> BlockPos {
     let p = source.origin(game).position();
     BlockPos::new(
         p[0].floor() as i32,
@@ -178,7 +148,7 @@ pub(super) fn resolve_block_pos(
         return None;
     };
     let source = source.into();
-    let (pos, yaw, pitch) = source.location(game, context);
+    let (pos, yaw, pitch) = source.location(game);
     let pos = match source {
         Sender::Branch(s) if coords.local => s.anchor(game),
         _ => pos,
@@ -187,11 +157,11 @@ pub(super) fn resolve_block_pos(
 }
 
 pub(super) fn check_pos_loaded(game: &Game, pos: BlockPos) -> Result<(), CommandError> {
-    if !(game.world.min_y()..=game.world.max_y()).contains(&pos.y) {
-        return Err(CommandError::new("argument.pos.outofworld"));
-    }
     if game.world.loaded(ChunkPos::of_block(pos)).is_none() {
         return Err(CommandError::new("argument.pos.unloaded"));
+    }
+    if !(game.world.min_y()..=game.world.max_y()).contains(&pos.y) {
+        return Err(CommandError::new("argument.pos.outofworld"));
     }
     Ok(())
 }
@@ -232,251 +202,39 @@ pub(super) fn box_volume(min: BlockPos, max: BlockPos) -> i64 {
     dx.saturating_mul(dy).saturating_mul(dz)
 }
 
-fn setblock(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), CommandError> {
-    let pos = resolve_block_pos(game, source, context, "pos").expect("pos argument");
-    let Some(&Argument::BlockState(state, ref nbt)) = context.get("block") else {
-        unreachable!()
-    };
-    check_pos_loaded(game, pos)?;
-    if context.has_literal("keep") && !game.world.block(pos).data().is_air() {
-        return Err(CommandError::new("commands.setblock.failed"));
-    }
-    // `destroy` behaves as `replace` until item drops exist.
-    let changed = {
-        let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
-        let changed = level.set_block(pos, state, block::flags::DEFAULT);
-        let effects = level.effects;
-        game.apply_effects(effects);
-        changed
-    };
-    // Block entity data only lands on a block that has one.
-    let kind = state.block().data().block_entity_type();
-    let stored = match (nbt, kind) {
-        (Some(data), Some(kind)) => {
-            let mut data = data.clone();
-            data.insert("id", kind.name());
-            data.insert("x", pos.x);
-            data.insert("y", pos.y);
-            data.insert("z", pos.z);
-            let mut entity = BlockEntityData::from_nbt(data);
-            writing::resolve_block(game, pos, &mut entity);
-            game.world.set_block_entity(pos, entity);
-            if !changed {
-                game.send_block_entity(pos);
-            }
-            true
-        }
-        _ => false,
-    };
-    if !changed && !stored {
-        return Err(CommandError::new("commands.setblock.failed"));
-    }
-    feedback(
-        game,
-        source,
-        Text::translate(
-            "commands.setblock.success",
-            [pos.x.into(), pos.y.into(), pos.z.into()],
-        ),
-    );
-    Ok(())
-}
-
-fn fill(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), CommandError> {
-    let from = resolve_block_pos(game, source, context, "from").expect("from argument");
-    let to = resolve_block_pos(game, source, context, "to").expect("to argument");
-    let Some(&Argument::BlockState(block_state, _)) = context.get("block") else {
-        unreachable!()
-    };
-    let (min, max) = bounding_box(from, to);
-    let volume = box_volume(min, max);
-    let limit = game.world.game_rules().max_block_modifications();
-    if volume > i64::from(limit) {
-        return Err(CommandError::with_args(
-            "commands.fill.toobig",
-            [
-                limit.into(),
-                (volume.min(i64::from(i32::MAX)) as i32).into(),
-            ],
-            None,
-        ));
-    }
-    check_region_loaded(game, min, max)?;
-
-    let filter = match context.get("filter") {
-        Some(Argument::BlockPredicate(predicate)) => Some(predicate),
-        _ => None,
-    };
-    let keep = context.has_literal("keep");
-    let hollow = context.has_literal("hollow");
-    let outline = context.has_literal("outline");
-
-    let mut changed = 0i32;
-    {
-        let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
-        for y in min.y..=max.y {
-            let on_y_edge = y == min.y || y == max.y;
-            for z in min.z..=max.z {
-                let on_z_edge = z == min.z || z == max.z;
-                for x in min.x..=max.x {
-                    let pos = BlockPos::new(x, y, z);
-                    let on_shell = on_y_edge || on_z_edge || x == min.x || x == max.x;
-                    let target = if hollow {
-                        if on_shell {
-                            block_state
-                        } else {
-                            BlockState::AIR
-                        }
-                    } else if outline {
-                        if !on_shell {
-                            continue;
-                        }
-                        block_state
-                    } else if keep {
-                        if !level.block(pos).data().is_air() {
-                            continue;
-                        }
-                        block_state
-                    } else if let Some(filter) = filter {
-                        if !filter.matches(level.block(pos)) {
-                            continue;
-                        }
-                        block_state
-                    } else {
-                        block_state
-                    };
-                    if level.set_block(
-                        pos,
-                        target,
-                        block::flags::DEFAULT | block::flags::NO_RESHAPE,
-                    ) {
-                        changed += 1;
-                    }
-                }
-            }
-        }
-        let effects = level.effects;
-        game.apply_effects(effects);
-    }
-    if changed == 0 {
-        return Err(CommandError::new("commands.fill.failed"));
-    }
-    context.result.set(Some(changed));
-    feedback(
-        game,
-        source,
-        Text::translate("commands.fill.success", [changed.into()]),
-    );
-    Ok(())
-}
-
-fn clone_blocks(
+/// Gives the block at `pos` the data a command says it holds, which was
+/// `before`. Returns whether that changed what it would save.
+pub(super) fn store_data(
     game: &mut Game,
-    source: Sender,
-    context: &Context<'_>,
-) -> Result<(), CommandError> {
-    let begin = resolve_block_pos(game, source, context, "begin").expect("begin argument");
-    let end = resolve_block_pos(game, source, context, "end").expect("end argument");
-    let dest =
-        resolve_block_pos(game, source, context, "destination").expect("destination argument");
-
-    let (src_min, src_max) = bounding_box(begin, end);
-    let size = BlockPos::new(
-        src_max.x - src_min.x,
-        src_max.y - src_min.y,
-        src_max.z - src_min.z,
-    );
-    let dst_min = dest;
-    let dst_max = BlockPos::new(dest.x + size.x, dest.y + size.y, dest.z + size.z);
-
-    let force = context.has_literal("force");
-    let move_mode = context.has_literal("move");
-    let overlaps = src_min.x <= dst_max.x
-        && src_max.x >= dst_min.x
-        && src_min.y <= dst_max.y
-        && src_max.y >= dst_min.y
-        && src_min.z <= dst_max.z
-        && src_max.z >= dst_min.z;
-    if overlaps && !force && !move_mode {
-        return Err(CommandError::new("commands.clone.overlap"));
-    }
-
-    let volume = box_volume(src_min, src_max);
-    let limit = game.world.game_rules().max_block_modifications();
-    if volume > i64::from(limit) {
-        return Err(CommandError::with_args(
-            "commands.clone.toobig",
-            [
-                limit.into(),
-                (volume.min(i64::from(i32::MAX)) as i32).into(),
-            ],
-            None,
-        ));
-    }
-    check_region_loaded(game, src_min, src_max)?;
-    check_region_loaded(game, dst_min, dst_max)?;
-
-    let masked = context.has_literal("masked");
-    let filter = match context.get("filter") {
-        Some(Argument::BlockPredicate(predicate)) => Some(predicate),
-        _ => None,
+    pos: BlockPos,
+    mut data: Box<glowberry_nbt::Compound>,
+    before: &glowberry_nbt::Compound,
+) -> bool {
+    let Some(kind) = game.world.block(pos).block().data().block_entity_type() else {
+        return false;
     };
-
-    let mut copies = Vec::new();
-    let offset = [
-        dst_min.x - src_min.x,
-        dst_min.y - src_min.y,
-        dst_min.z - src_min.z,
-    ];
-    for y in src_min.y..=src_max.y {
-        for z in src_min.z..=src_max.z {
-            for x in src_min.x..=src_max.x {
-                let from = BlockPos::new(x, y, z);
-                let state = game.world.block(from);
-                if masked && state.data().is_air() {
-                    continue;
-                }
-                if let Some(filter) = filter
-                    && !filter.matches(state)
-                {
-                    continue;
-                }
-                let to = BlockPos::new(x + offset[0], y + offset[1], z + offset[2]);
-                copies.push((from, to, state));
-            }
-        }
-    }
-
-    let mut changed = 0i32;
+    if let Some(name) = data.get("CustomName")
+        && before.get("CustomName") != Some(name)
+        && resolve_words(game, Origin::Block(pos), name.clone()).is_none()
     {
-        let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
-        if move_mode {
-            for &(from, _, _) in &copies {
-                level.set_block(
-                    from,
-                    BlockState::AIR,
-                    block::flags::DEFAULT | block::flags::NO_RESHAPE,
-                );
-            }
-        }
-        for &(_, to, state) in &copies {
-            if level.set_block(to, state, block::flags::DEFAULT | block::flags::NO_RESHAPE) {
-                changed += 1;
-            }
-        }
-        let effects = level.effects;
-        game.apply_effects(effects);
+        data.remove("CustomName");
     }
-    if changed == 0 {
-        return Err(CommandError::new("commands.clone.failed"));
+    data.insert("id", kind.name());
+    crate::block_entity::tidy(&mut data, before);
+    data.insert("x", pos.x);
+    data.insert("y", pos.y);
+    data.insert("z", pos.z);
+    let mut entity = BlockEntityData::from_nbt(data);
+    writing::resolve_block(game, pos, &mut entity);
+    let after = entity.save_nbt(pos, game.world.game_time());
+    if edit::contents(&game.world, pos) == Some(after) {
+        return false;
     }
-    context.result.set(Some(changed));
-    feedback(
-        game,
-        source,
-        Text::translate("commands.clone.success", [changed.into()]),
-    );
-    Ok(())
+    let was_auto = game.is_always_active(pos);
+    game.world.rewrite_block_entity(pos, entity);
+    game.command_block_rewritten(pos, was_auto);
+    structures::follow_mode(game, pos);
+    true
 }
 
 fn setworldspawn(
@@ -491,7 +249,7 @@ fn setworldspawn(
     }
     let [yaw, pitch] = match context.get("rotation") {
         Some(Argument::Rotation(rot)) => {
-            let (_, yaw, pitch) = source.location(game, context);
+            let (_, yaw, pitch) = source.location(game);
             rot.rotation([yaw, pitch])
         }
         _ => [0.0, 0.0],
@@ -549,7 +307,7 @@ fn spawnpoint(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<
     }
     let [yaw, pitch] = match context.get("rotation") {
         Some(Argument::Rotation(rot)) => {
-            let (_, yaw, pitch) = source.location(game, context);
+            let (_, yaw, pitch) = source.location(game);
             rot.rotation([yaw, pitch])
         }
         _ => [0.0, 0.0],
@@ -599,71 +357,270 @@ fn spawnpoint(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<
     Ok(())
 }
 
+fn suggest_time_markers(game: &Game, _source: usize, prefix: &str) -> Vec<Suggestion> {
+    let Some(clock_id) = game.dimension().default_clock_id() else {
+        return Vec::new();
+    };
+    let prefix = prefix.to_ascii_lowercase();
+    glowberry_data::command_time_markers(clock_id)
+        .filter(|key| {
+            key.starts_with(&prefix)
+                || key
+                    .strip_prefix("minecraft:")
+                    .is_some_and(|p| p.starts_with(&prefix))
+        })
+        .map(suggestion)
+        .collect()
+}
+
+fn suggest_timelines(game: &Game, _source: usize, prefix: &str) -> Vec<Suggestion> {
+    let Some(clock_id) = game.dimension().default_clock_id() else {
+        return Vec::new();
+    };
+    let prefix = prefix.to_ascii_lowercase();
+    glowberry_data::clock_timelines(clock_id)
+        .filter(|key| {
+            key.starts_with(&prefix)
+                || key
+                    .strip_prefix("minecraft:")
+                    .is_some_and(|p| p.starts_with(&prefix))
+        })
+        .map(suggestion)
+        .collect()
+}
+
+fn resolve_clock(game: &Game, context: &Context<'_>) -> Result<(u32, &'static str), CommandError> {
+    let clocks = glowberry_data::world_clocks();
+    if let Some(Argument::String(clock_id)) = context.get("clock") {
+        let id = glowberry_data::world_clock_id(clock_id).expect("validated world clock");
+        return Ok((id, clocks[id as usize]));
+    }
+    let Some(id) = game.dimension().default_clock_id() else {
+        return Err(CommandError::with_args(
+            "commands.time.no_default_clock",
+            [game.dimension().id().into()],
+            None,
+        ));
+    };
+    Ok((id, clocks[id as usize]))
+}
+
 fn time_set(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), CommandError> {
-    let ticks = if let Some(&Argument::Int(ticks)) = context.get("time") {
-        i64::from(ticks)
-    } else if context.has_literal("day") {
-        1_000
-    } else if context.has_literal("noon") {
-        6_000
-    } else if context.has_literal("night") {
-        13_000
-    } else if context.has_literal("midnight") {
-        18_000
-    } else {
+    let (clock_id, clock_name) = resolve_clock(game, context)?;
+    if let Some(&Argument::Int(ticks)) = context.get("time") {
+        let target = i64::from(ticks);
+        if game.world.clock(clock_id).total_ticks == target {
+            return Err(CommandError::with_args(
+                "commands.time.set.already_at_time",
+                [clock_name.into(), ticks.into()],
+                None,
+            ));
+        }
+        game.world.set_clock_ticks(clock_id, target);
+        game.broadcast_clock(clock_id);
+        context.result.set(Some(ticks));
+        feedback(
+            game,
+            source,
+            Text::translate(
+                "commands.time.set.absolute",
+                [clock_name.into(), ticks.into()],
+            ),
+        );
+        return Ok(());
+    }
+    let Some(Argument::String(raw_marker)) = context.get("timemarker") else {
         unreachable!()
     };
-    game.world.set_day_time(ticks);
-    game.broadcast_time();
+    let marker_id = arguments::normalise_id(raw_marker);
+    let Some(marker) = glowberry_data::find_time_marker(clock_id, &marker_id) else {
+        // Vanilla resends the unchanged clock whenever a marker set fails.
+        game.broadcast_clock(clock_id);
+        return Err(CommandError::with_args(
+            "commands.time.no_time_marker_found",
+            [marker_id.into_owned().into(), clock_name.into()],
+            None,
+        ));
+    };
+    let current = game.world.clock(clock_id).total_ticks;
+    let next = if let Some(period) = marker.period_ticks {
+        let period = i64::from(period);
+        let offset = i64::from(marker.ticks);
+        let rem = current.rem_euclid(period);
+        if rem == offset {
+            game.broadcast_clock(clock_id);
+            return Err(CommandError::with_args(
+                "commands.time.set.already_at_time_marker",
+                [clock_name.into(), marker.id.into()],
+                None,
+            ));
+        }
+        let advance = (offset - rem).rem_euclid(period);
+        current.saturating_add(advance)
+    } else {
+        let target = i64::from(marker.ticks);
+        if current == target {
+            game.broadcast_clock(clock_id);
+            return Err(CommandError::with_args(
+                "commands.time.set.already_at_time_marker",
+                [clock_name.into(), marker.id.into()],
+                None,
+            ));
+        }
+        target
+    };
+    game.world.set_clock_ticks(clock_id, next);
+    game.broadcast_clock(clock_id);
+    context
+        .result
+        .set(Some((next % i64::from(i32::MAX)) as i32));
     feedback(
         game,
         source,
-        Text::translate("commands.time.set", [(ticks as i32).into()]),
+        Text::translate(
+            "commands.time.set.time_marker",
+            [clock_name.into(), marker.id.into()],
+        ),
     );
     Ok(())
 }
 
 fn time_add(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), CommandError> {
+    let (clock_id, clock_name) = resolve_clock(game, context)?;
     let Some(&Argument::Int(delta)) = context.get("time") else {
         unreachable!()
     };
-    game.world.add_day_time(i64::from(delta));
-    game.broadcast_time();
-    let current = (game.world.day_time() % 24_000) as i32;
+    let current = game.world.add_clock_ticks(clock_id, i64::from(delta));
+    game.broadcast_clock(clock_id);
+    context
+        .result
+        .set(Some((current % i64::from(i32::MAX)) as i32));
     feedback(
         game,
         source,
-        Text::translate("commands.time.set", [current.into()]),
+        Text::translate(
+            "commands.time.set.absolute",
+            [clock_name.into(), current.into()],
+        ),
+    );
+    Ok(())
+}
+
+fn time_pause(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), CommandError> {
+    let (clock_id, clock_name) = resolve_clock(game, context)?;
+    if !game.world.set_clock_paused(clock_id, true) {
+        return Err(CommandError::with_args(
+            "commands.time.pause.already_paused",
+            [clock_name.into()],
+            None,
+        ));
+    }
+    game.broadcast_clock(clock_id);
+    context.result.set(Some(1));
+    feedback(
+        game,
+        source,
+        Text::translate("commands.time.pause", [clock_name.into()]),
+    );
+    Ok(())
+}
+
+fn time_resume(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), CommandError> {
+    let (clock_id, clock_name) = resolve_clock(game, context)?;
+    if !game.world.set_clock_paused(clock_id, false) {
+        return Err(CommandError::with_args(
+            "commands.time.pause.already_running",
+            [clock_name.into()],
+            None,
+        ));
+    }
+    game.broadcast_clock(clock_id);
+    context.result.set(Some(1));
+    feedback(
+        game,
+        source,
+        Text::translate("commands.time.resume", [clock_name.into()]),
+    );
+    Ok(())
+}
+
+fn time_rate(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), CommandError> {
+    let (clock_id, clock_name) = resolve_clock(game, context)?;
+    let Some(&Argument::Float(rate)) = context.get("rate") else {
+        unreachable!()
+    };
+    if !game.world.set_clock_rate(clock_id, rate) {
+        return Err(CommandError::with_args(
+            "commands.time.rate.already_same",
+            [clock_name.into(), rate.into()],
+            None,
+        ));
+    }
+    game.broadcast_clock(clock_id);
+    context.result.set(Some(1));
+    feedback(
+        game,
+        source,
+        Text::translate("commands.time.rate", [clock_name.into(), rate.into()]),
     );
     Ok(())
 }
 
 fn time_query(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), CommandError> {
-    let (key, value) = if context.has_literal("gametime") {
-        (
-            "commands.time.query.gametime",
-            (game.world.game_time() % i64::from(i32::MAX)) as i32,
-        )
-    } else if context.has_literal("day") {
-        (
-            "commands.time.query",
-            ((game.world.day_time() / 24_000) % i64::from(i32::MAX)) as i32,
-        )
-    } else if context.has_literal("daytime") {
-        (
-            "commands.time.query",
-            (game.world.day_time() % 24_000) as i32,
-        )
+    if context.has_literal("gametime") {
+        let raw = game.world.game_time();
+        context.result.set(Some((raw % i64::from(i32::MAX)) as i32));
+        source.reply(
+            game,
+            Text::translate("commands.time.query.gametime", [raw.into()]),
+        );
+        return Ok(());
+    }
+    let (clock_id, clock_name) = resolve_clock(game, context)?;
+    let total = game.world.clock(clock_id).total_ticks;
+    let (response, result) = if let Some(Argument::String(timeline_id)) = context.get("timeline") {
+        let timeline = glowberry_data::timeline(timeline_id).expect("validated timeline");
+        if timeline.clock_id != clock_id {
+            return Err(CommandError::with_args(
+                "commands.time.wrong_timeline_for_clock",
+                [timeline.id.into(), clock_name.into()],
+                None,
+            ));
+        }
+        if context.has_literal("repetition") {
+            let reps = timeline
+                .period_ticks
+                .map_or(0, |p| total.div_euclid(i64::from(p)));
+            (
+                Text::translate(
+                    "commands.time.query.timeline.repetitions",
+                    [timeline.id.into(), reps.into()],
+                ),
+                (reps % i64::from(i32::MAX)) as i32,
+            )
+        } else {
+            let val = timeline
+                .period_ticks
+                .map_or(total, |p| total.rem_euclid(i64::from(p)));
+            (
+                Text::translate(
+                    "commands.time.query.timeline",
+                    [timeline.id.into(), val.into()],
+                ),
+                (val % i64::from(i32::MAX)) as i32,
+            )
+        }
     } else {
-        // `time query time`. The root literal is also `time`, so this is
-        // the branch left over rather than one matched by name.
         (
-            "commands.time.query",
-            (game.world.day_time() % i64::from(i32::MAX)) as i32,
+            Text::translate(
+                "commands.time.query.absolute",
+                [clock_name.into(), total.into()],
+            ),
+            (total % i64::from(i32::MAX)) as i32,
         )
     };
-    context.result.set(Some(value));
-    source.reply(game, Text::translate(key, [value.into()]));
+    context.result.set(Some(result));
+    source.reply(game, response);
     Ok(())
 }
 
@@ -708,11 +665,12 @@ fn gamerule_query(
 ) -> Result<(), CommandError> {
     let rule = matched_rule(context);
     let value = game.world.game_rules().get(rule);
+    context.result.set(Some(value.as_result()));
     source.reply(
         game,
         Text::translate(
             "commands.gamerule.query",
-            [rule.id.to_owned().into(), value.to_string().into()],
+            [rule.name.to_owned().into(), value.to_string().into()],
         ),
     );
     Ok(())
@@ -729,41 +687,21 @@ fn gamerule_set(
         Some(&Argument::Int(v)) => RuleValue::Int(v),
         _ => unreachable!(),
     };
-    game.world.set_game_rule(rule, value);
-    match (rule.name, value) {
-        ("advance_time", _) => game.broadcast_time(),
-        ("reduced_debug_info", RuleValue::Bool(reduced)) => {
-            let event = if reduced { 22 } else { 23 };
-            for player in &game.players {
-                player.send(&play::EntityEvent {
-                    entity_id: player.entity_id,
-                    event,
-                });
-            }
-        }
-        ("immediate_respawn", RuleValue::Bool(immediate)) => {
-            game.broadcast(&play::GameEvent {
-                kind: play::GameEventKind::ImmediateRespawn,
-                param: if immediate { 1.0 } else { 0.0 },
-            });
-        }
-        ("limited_crafting", RuleValue::Bool(limited)) => {
-            for player in &mut game.players {
-                player.inventory.recipe_book_mut().limited = limited;
-            }
-            game.broadcast(&play::GameEvent {
-                kind: play::GameEventKind::LimitedCrafting,
-                param: if limited { 1.0 } else { 0.0 },
-            });
-        }
-        _ => {}
+    if game.world.game_rules().get(rule) == value {
+        return Err(CommandError::with_args(
+            "commands.gamerule.not_set",
+            [rule.name.to_owned().into(), value.to_string().into()],
+            None,
+        ));
     }
+    game.apply_game_rule(rule, value);
+    context.result.set(Some(value.as_result()));
     feedback(
         game,
         source,
         Text::translate(
             "commands.gamerule.set",
-            [rule.id.to_owned().into(), value.to_string().into()],
+            [rule.name.to_owned().into(), value.to_string().into()],
         ),
     );
     Ok(())
@@ -810,7 +748,10 @@ mod tests {
             Ok(None),
         );
         game.world.set_day_time(25_000);
-        for (form, expected) in [("daytime", 1_000), ("time", 25_000), ("day", 1)] {
+        for (form, expected_key, expected_val) in [
+            ("day", "commands.time.query.timeline", 1_000i64),
+            ("time", "commands.time.query.absolute", 25_000i64),
+        ] {
             while packets.try_recv().is_ok() {}
             execute(&mut game, 0, &format!("time query {form}"));
             let mut answers = Vec::new();
@@ -820,12 +761,694 @@ mod tests {
                     let mut payload = reader.bytes(reader.remaining()).unwrap();
                     let message = read_network_slice(&mut payload, Limits::network()).unwrap();
                     let message = message.as_compound().unwrap();
-                    assert_eq!(message.str("translate"), Some("commands.time.query"));
-                    answers.push(message.list("with").unwrap()[0].as_int());
+                    assert_eq!(message.str("translate"), Some(expected_key));
+                    let arg = &message.list("with").unwrap()[1];
+                    let val = arg
+                        .as_compound()
+                        .and_then(|c| c.get(""))
+                        .unwrap_or(arg)
+                        .as_long();
+                    answers.push(val);
                 }
             }
-            assert_eq!(answers, [Some(expected)], "time query {form}");
+            assert_eq!(answers, [Some(expected_val)], "time query {form}");
         }
+        game.world.set_day_time(0);
+        // Repeating the current tick fails with already_at_time.
+        while packets.try_recv().is_ok() {}
+        execute(&mut game, 0, "time set 0");
+        let err = packets
+            .try_recv()
+            .ok()
+            .and_then(|p| {
+                let mut r = Reader::new(&p);
+                (r.varint().ok()? == clientbound::SYSTEM_CHAT).then(|| {
+                    let mut body = r.bytes(r.remaining()).unwrap();
+                    read_network_slice(&mut body, Limits::network()).unwrap()
+                })
+            })
+            .unwrap();
+        let inner = err.as_compound().unwrap().list("extra").unwrap()[0]
+            .as_compound()
+            .unwrap();
+        assert_eq!(
+            inner.str("translate"),
+            Some("commands.time.set.already_at_time")
+        );
+
+        // `time set day` from 18000 advances to the next day (25000).
+        game.world.set_day_time(18_000);
+        execute(&mut game, 0, "time set day");
+        assert_eq!(game.world.day_time(), 25_000);
+        // Repeating `time set day` at 25000 (25000 % 24000 == 1000) fails.
+        while packets.try_recv().is_ok() {}
+        execute(&mut game, 0, "time set day");
+        // The failed marker set resends the unchanged clock before the error.
+        let err = std::iter::from_fn(|| packets.try_recv().ok())
+            .find_map(|p| {
+                let mut r = Reader::new(&p);
+                (r.varint().ok()? == clientbound::SYSTEM_CHAT).then(|| {
+                    let mut body = r.bytes(r.remaining()).unwrap();
+                    read_network_slice(&mut body, Limits::network()).unwrap()
+                })
+            })
+            .unwrap();
+        let inner = err.as_compound().unwrap().list("extra").unwrap()[0]
+            .as_compound()
+            .unwrap();
+        assert_eq!(
+            inner.str("translate"),
+            Some("commands.time.set.already_at_time_marker")
+        );
+        game.world.shutdown();
+    }
+
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    fn read_varlong(r: &mut Reader<'_>) -> i64 {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let byte = r.u8().unwrap();
+            value |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                return value as i64;
+            }
+            shift += 7;
+        }
+    }
+
+    type ClockUpdate = (i32, i64, f32, f32);
+    type SetTimePacket = (i64, Vec<ClockUpdate>);
+
+    fn decode_set_time(body: &[u8]) -> SetTimePacket {
+        let mut r = Reader::new(body);
+        let game_time = r.i64().unwrap();
+        let count = r.varint().unwrap() as usize;
+        let mut clocks = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = r.varint().unwrap();
+            let ticks = read_varlong(&mut r);
+            let partial = r.f32().unwrap();
+            let rate = r.f32().unwrap();
+            clocks.push((id, ticks, partial, rate));
+        }
+        assert_eq!(r.remaining(), 0);
+        (game_time, clocks)
+    }
+
+    fn drain_packets(
+        rx: &mut crate::net::OutboundReceiver,
+    ) -> (Vec<glowberry_nbt::Tag>, Vec<SetTimePacket>) {
+        let mut chat = Vec::new();
+        let mut times = Vec::new();
+        while let Ok(packet) = rx.try_recv() {
+            let mut r = Reader::new(&packet);
+            match r.varint().unwrap() {
+                clientbound::SYSTEM_CHAT => {
+                    let mut payload = r.bytes(r.remaining()).unwrap();
+                    chat.push(read_network_slice(&mut payload, Limits::network()).unwrap());
+                }
+                clientbound::SET_TIME => {
+                    let payload = r.bytes(r.remaining()).unwrap();
+                    times.push(decode_set_time(payload));
+                }
+                _ => {}
+            }
+        }
+        (chat, times)
+    }
+
+    fn unwrap_arg(tag: &glowberry_nbt::Tag) -> &glowberry_nbt::Tag {
+        if let Some(c) = tag.as_compound()
+            && c.len() == 1
+            && let Some(v) = c.get("")
+        {
+            return v;
+        }
+        tag
+    }
+
+    fn translation_key(tag: &glowberry_nbt::Tag) -> Option<(&str, &[glowberry_nbt::Tag])> {
+        let c = tag.as_compound()?;
+        if let Some(key) = c.str("translate") {
+            return Some((key, c.list("with").unwrap_or(&[])));
+        }
+        if let Some(extra) = c.list("extra")
+            && let Some(first) = extra.first()
+        {
+            return translation_key(first);
+        }
+        None
+    }
+
+    fn run_and_capture(game: &mut Game, cmd: &str) -> Option<(bool, i32)> {
+        let parsed = game.commands.dispatcher.parse(cmd, 0, 4);
+        if let Some(run_cmd) = parsed.execute.filter(|_| parsed.cursor == cmd.len()) {
+            let mut outcome = None;
+            run::line(
+                game,
+                Sender::Player(0),
+                cmd,
+                &parsed.context,
+                run_cmd,
+                |n| {
+                    outcome = Some(match n {
+                        Some(v) => (true, v),
+                        None => (false, 0),
+                    });
+                },
+            );
+            outcome
+        } else {
+            let err = parsed.error.unwrap_or_else(|| {
+                let key = if parsed.cursor != cmd.len() && parsed.node != 0 {
+                    "command.unknown.argument"
+                } else {
+                    "command.unknown.command"
+                };
+                CommandError::at(key, parsed.cursor)
+            });
+            err.send(game, Sender::Player(0), cmd);
+            None
+        }
+    }
+
+    fn step_clock_tick(game: &mut Game) {
+        game.world.tick();
+        let step = game.world.step_time_and_weather();
+        game.apply_time_weather(step);
+        game.tick_block_entities();
+    }
+
+    fn clock_set_equal(
+        mut actual: Vec<(i32, i64, f32, f32)>,
+        mut expected: Vec<(i32, i64, f32, f32)>,
+    ) -> bool {
+        actual.sort_by_key(|c| c.0);
+        expected.sort_by_key(|c| c.0);
+        actual.len() == expected.len()
+            && actual.iter().zip(&expected).all(|(a, b)| {
+                a.0 == b.0
+                    && a.1 == b.1
+                    && (a.2 - b.2).abs() <= 1e-5
+                    && a.3.to_bits() == b.3.to_bits()
+            })
+    }
+
+    /// `/time` supports clocks, timelines, repetitions, pause, resume, rate,
+    /// Nether failure, separate End clock, tab completions and restart saves.
+    #[test]
+    fn time_clocks_timelines_dimensions_and_restart() {
+        let dir = TestWorld(
+            std::env::temp_dir().join(format!("glowberry-time-clocks-{}", Uuid::new_v4())),
+        );
+        let mut game = open_game(&dir.0);
+        let uuid = Uuid::from_u128(1);
+        game.shared.admin.write().unwrap().op(uuid, "alice".into());
+        let (out, mut rx) = play_channel();
+        game.join(
+            Joining {
+                conn: 1,
+                ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                uuid,
+                name: "alice".into(),
+                properties: Vec::new(),
+                client: Default::default(),
+                out,
+            },
+            Ok(None),
+        );
+        drain_packets(&mut rx);
+
+        // Nether has no default clock, but `query gametime` and `of <clock>` work.
+        assert_eq!(
+            run_and_capture(&mut game, "execute in minecraft:the_nether run time set 0"),
+            Some((false, 0)),
+        );
+        let (chat, times) = drain_packets(&mut rx);
+        let (key, args) = translation_key(&chat[0]).unwrap();
+        assert_eq!(key, "commands.time.no_default_clock");
+        assert_eq!(unwrap_arg(&args[0]).as_str(), Some("minecraft:the_nether"));
+        assert!(times.is_empty());
+
+        assert_eq!(
+            run_and_capture(
+                &mut game,
+                "execute in minecraft:the_nether run time query gametime"
+            ),
+            Some((true, game.world.game_time() as i32)),
+        );
+        drain_packets(&mut rx);
+
+        // Timelines and repetitions (including period-less `early_game`).
+        assert_eq!(
+            run_and_capture(&mut game, "time set 192000"),
+            Some((true, 192000))
+        );
+        assert_eq!(
+            run_and_capture(&mut game, "time query moon"),
+            Some((true, 0))
+        );
+        assert_eq!(
+            run_and_capture(&mut game, "time query moon repetition"),
+            Some((true, 1))
+        );
+        assert_eq!(
+            run_and_capture(&mut game, "time query day repetition"),
+            Some((true, 8))
+        );
+        assert_eq!(
+            run_and_capture(&mut game, "time query early_game"),
+            Some((true, 192000))
+        );
+        assert_eq!(
+            run_and_capture(&mut game, "time query early_game repetition"),
+            Some((true, 0))
+        );
+        drain_packets(&mut rx);
+
+        // Separate End clock via `time of minecraft:the_end` and direct End entry.
+        assert_eq!(
+            run_and_capture(&mut game, "time of minecraft:the_end set 500"),
+            Some((true, 500))
+        );
+        drain_packets(&mut rx);
+        assert_eq!(
+            run_and_capture(&mut game, "time of minecraft:the_end query day"),
+            Some((false, 0))
+        );
+        let (chat, _) = drain_packets(&mut rx);
+        assert_eq!(
+            translation_key(&chat[0]).unwrap().0,
+            "commands.time.wrong_timeline_for_clock"
+        );
+        assert_eq!(
+            run_and_capture(&mut game, "time of minecraft:the_end set minecraft:day"),
+            Some((false, 0))
+        );
+        let (chat, _) = drain_packets(&mut rx);
+        assert_eq!(
+            translation_key(&chat[0]).unwrap().0,
+            "commands.time.no_time_marker_found"
+        );
+
+        // Direct End dimension uses `minecraft:the_end` as default clock.
+        game.enter(crate::world::Dimension::End);
+        let parsed = game.commands.dispatcher.parse("time query time", 0, 4);
+        let mut end_res = None;
+        run::line(
+            &mut game,
+            Sender::Console,
+            "time query time",
+            &parsed.context,
+            parsed.execute.unwrap(),
+            |n| end_res = n,
+        );
+        assert_eq!(end_res, Some(500));
+        game.enter(crate::world::Dimension::Overworld);
+        drain_packets(&mut rx);
+
+        // Pause, rate, partial_tick, and restart persistence via overworld IO thread.
+        assert_eq!(
+            run_and_capture(&mut game, "time set 12500"),
+            Some((true, 12500))
+        );
+        assert_eq!(run_and_capture(&mut game, "time rate 2.5"), Some((true, 1)));
+        assert_eq!(
+            run_and_capture(&mut game, "time of minecraft:the_end set 300"),
+            Some((true, 300))
+        );
+        assert_eq!(
+            run_and_capture(&mut game, "time of minecraft:the_end rate 0.3"),
+            Some((true, 1))
+        );
+        step_clock_tick(&mut game);
+        assert_eq!(run_and_capture(&mut game, "time pause"), Some((true, 1)));
+        step_clock_tick(&mut game);
+        game.save_and_flush();
+        game.world.shutdown();
+
+        // Reopen from disk and check paused/rate/partial_tick survived.
+        let mut game = open_game(&dir.0);
+        game.shared.admin.write().unwrap().op(uuid, "alice".into());
+        let (out, mut rx) = play_channel();
+        game.join(
+            Joining {
+                conn: 1,
+                ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                uuid,
+                name: "alice".into(),
+                properties: Vec::new(),
+                client: Default::default(),
+                out,
+            },
+            Ok(None),
+        );
+        let (_, join_times) = drain_packets(&mut rx);
+        assert!(clock_set_equal(
+            join_times[0].1.clone(),
+            vec![(0, 12502, 0.5, 0.0), (1, 300, 0.6, 0.3)],
+        ));
+        assert_eq!(run_and_capture(&mut game, "time pause"), Some((false, 0)));
+        assert_eq!(
+            run_and_capture(&mut game, "time rate 2.5"),
+            Some((false, 0))
+        );
+        assert_eq!(run_and_capture(&mut game, "time resume"), Some((true, 1)));
+        step_clock_tick(&mut game);
+        assert_eq!(
+            run_and_capture(&mut game, "time query time"),
+            Some((true, 12505))
+        );
+
+        // Tab completions reflect command-visible markers and clock-bound timelines.
+        let complete_for = |game: &mut Game, rx: &mut crate::net::OutboundReceiver, input: &str| {
+            drain_packets(rx);
+            complete(game, 0, 1, input);
+            let mut out = Vec::new();
+            while let Ok(packet) = rx.try_recv() {
+                let mut r = Reader::new(&packet);
+                if r.varint().unwrap() == clientbound::COMMAND_SUGGESTIONS {
+                    let _id = r.varint().unwrap();
+                    let _start = r.varint().unwrap();
+                    let _len = r.varint().unwrap();
+                    let n = r.varint().unwrap() as usize;
+                    for _ in 0..n {
+                        out.push(r.string(256).unwrap().to_owned());
+                        if r.bool().unwrap() {
+                            let mut rest = r.bytes(r.remaining()).unwrap();
+                            let _ = read_network_slice(&mut rest, Limits::network());
+                        }
+                    }
+                }
+            }
+            out
+        };
+        assert_eq!(
+            complete_for(&mut game, &mut rx, "time set "),
+            vec![
+                "minecraft:day",
+                "minecraft:midnight",
+                "minecraft:night",
+                "minecraft:noon"
+            ]
+        );
+        assert_eq!(
+            complete_for(&mut game, &mut rx, "time query "),
+            vec![
+                "gametime",
+                "minecraft:day",
+                "minecraft:early_game",
+                "minecraft:moon",
+                "minecraft:villager_schedule",
+                "time",
+            ]
+        );
+        assert_eq!(
+            complete_for(&mut game, &mut rx, "time of "),
+            vec!["minecraft:overworld", "minecraft:the_end"]
+        );
+        assert!(complete_for(&mut game, &mut rx, "time of minecraft:the_end set ").is_empty());
+        assert_eq!(
+            complete_for(&mut game, &mut rx, "time of minecraft:the_end query "),
+            vec!["time"]
+        );
+        game.world.shutdown();
+    }
+
+    /// Replays the `time-clocks` and `time-clocks-restart` fixtures from
+    /// `tools/scoreboard-probe` against Glowberry.
+    #[test]
+    fn time_clocks_match_vanilla() {
+        let Some(ref_dir) = std::env::var_os("GLOWBERRY_TIME_CLOCKS_TRACE") else {
+            return;
+        };
+        let ref_dir = std::path::PathBuf::from(ref_dir);
+        let trace = std::fs::read_to_string(ref_dir.join("vanilla.tsv")).unwrap();
+        let restart_trace = std::fs::read_to_string(ref_dir.join("restart.tsv")).unwrap();
+
+        // 1. Compare isolated `/time` command tree wire bytes at all 5 permission levels.
+        let mut time_only = Dispatcher::new();
+        register_time(&mut time_only);
+        for line in trace.lines() {
+            let Some(rest) = line.strip_prefix("time-tree\t") else {
+                continue;
+            };
+            let (level_str, hex) = rest.split_once('\t').unwrap();
+            let level: u8 = level_str.parse().unwrap();
+            let nodes = time_only.visible_nodes(level);
+            let encoded = glowberry_protocol::encode(&DeclareCommands {
+                nodes: &nodes,
+                root: 0,
+            });
+            let mut r = Reader::new(&encoded);
+            assert_eq!(r.varint().unwrap(), clientbound::COMMANDS);
+            let actual_body = r.bytes(r.remaining()).unwrap();
+            assert_eq!(
+                actual_body,
+                decode_hex(hex).as_slice(),
+                "time command tree mismatch at level {level}"
+            );
+        }
+
+        // Enable End for the gated vanilla replay so `execute in minecraft:the_end` runs.
+        crate::world::enable_experimental_end();
+
+        let dir = TestWorld(
+            std::env::temp_dir().join(format!("glowberry-time-clocks-replay-{}", Uuid::new_v4())),
+        );
+        let open_and_join = |path: &std::path::Path| {
+            let mut game = open_game(path);
+            let alice_uuid = Uuid::from_u128(1);
+            game.shared
+                .admin
+                .write()
+                .unwrap()
+                .op(alice_uuid, "alice".into());
+            let (out, rx) = play_channel();
+            game.join(
+                Joining {
+                    conn: 1,
+                    ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                    uuid: alice_uuid,
+                    name: "alice".into(),
+                    properties: Vec::new(),
+                    client: Default::default(),
+                    out,
+                },
+                Ok(None),
+            );
+            crate::game::entity_chunks::tests::load(&mut game, ChunkPos { x: 0, z: 0 });
+            game.players[0].position = [0.5, 140.0, 2.5];
+            (game, rx)
+        };
+
+        let replay_phase = |game: &mut Game,
+                            rx: &mut crate::net::OutboundReceiver,
+                            text: &str,
+                            check_join_time: bool| {
+            let normal_pos = BlockPos::new(2, 140, 2);
+            let inv_pos = BlockPos::new(3, 140, 2);
+            let mut lines = text.lines().peekable();
+            if check_join_time {
+                let (_, join_times) = drain_packets(rx);
+                let expected_hex = lines
+                    .clone()
+                    .find_map(|l| l.strip_prefix("alice\tclientbound/minecraft:set_time\t"))
+                    .expect("join SetTime in restart trace");
+                let (_, expected_clocks) = decode_set_time(&decode_hex(expected_hex));
+                assert!(
+                    clock_set_equal(join_times[0].1.clone(), expected_clocks.clone()),
+                    "restart join SetTime mismatch: actual={:?}, expected={expected_clocks:?}",
+                    join_times[0].1
+                );
+            } else {
+                drain_packets(rx);
+            }
+
+            while let Some(line) = lines.next() {
+                if let Some(setup) = line.strip_prefix("setup\t") {
+                    dispatch(game, Sender::Player(0), setup, 4);
+                    drain_packets(rx);
+                    continue;
+                }
+                if line == "tick" {
+                    step_clock_tick(game);
+                    let (_, times) = drain_packets(rx);
+                    // Periodic syncs must carry no per-clock entries.
+                    for (_, clocks) in times {
+                        assert!(
+                            clocks.is_empty(),
+                            "expected empty clocks on periodic tick sync, got {clocks:?}"
+                        );
+                    }
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("state\t") {
+                    let fields: Vec<_> = rest.split('\t').collect();
+                    let label = fields[0];
+                    // Detectors read the sky every 20th tick of the game time.
+                    let expected_time: i64 =
+                        fields[1].strip_prefix("game=").unwrap().parse().unwrap();
+                    assert_eq!(
+                        game.world.game_time() % 20,
+                        expected_time % 20,
+                        "game time out of step at {label}"
+                    );
+                    let expected_sky: u8 = fields[2].strip_prefix("sky=").unwrap().parse().unwrap();
+                    let expected_normal: u8 =
+                        fields[3].strip_prefix("normal=").unwrap().parse().unwrap();
+                    let expected_inv: u8 = fields[4].strip_prefix("inv=").unwrap().parse().unwrap();
+                    let actual_sky = game.world.sky_darken();
+                    let actual_normal = game
+                        .world
+                        .block(normal_pos)
+                        .get(glowberry_data::property::POWER)
+                        .unwrap();
+                    let actual_inv = game
+                        .world
+                        .block(inv_pos)
+                        .get(glowberry_data::property::POWER)
+                        .unwrap();
+                    assert_eq!(
+                        (actual_sky, actual_normal, actual_inv),
+                        (expected_sky, expected_normal, expected_inv),
+                        "state mismatch at {label}"
+                    );
+                    continue;
+                }
+                if let Some(rest) = line
+                    .strip_prefix("saved-before-restart\tworld_clocks.dat\t")
+                    .or_else(|| line.strip_prefix("saved-after-restart\tworld_clocks.dat\t"))
+                {
+                    game.save_and_flush();
+                    let actual = glowberry_anvil::WorldClocks::read(&dir.0)
+                        .unwrap()
+                        .expect("world_clocks.dat saved");
+                    let expected = probe_tag(rest);
+                    assert_eq!(
+                        actual.data, expected,
+                        "world_clocks.dat mismatch:\n  actual:   {:?}\n  expected: {:?}",
+                        actual.data, expected
+                    );
+                    continue;
+                }
+                let Some(cmd) = line.strip_prefix("cmd\t") else {
+                    continue;
+                };
+                let mut expected_packets = Vec::new();
+                let mut expected_outcome = None;
+                let mut expected_times = Vec::new();
+                while lines.peek().is_some_and(|l| {
+                    !l.starts_with("cmd\t")
+                        && !l.starts_with("phase\t")
+                        && !l.starts_with("setup\t")
+                        && !l.starts_with("state\t")
+                        && !l.starts_with("saved-")
+                        && *l != "tick"
+                }) {
+                    let row = lines.next().unwrap();
+                    if let Some(hex) = row.strip_prefix("packet\t") {
+                        let bytes = decode_hex(hex);
+                        let mut slice = bytes.as_slice();
+                        expected_packets
+                            .push(read_network_slice(&mut slice, Limits::network()).unwrap());
+                    } else if let Some(rest) = row.strip_prefix("outcome\t") {
+                        let (ok, val) = rest.split_once('\t').unwrap();
+                        expected_outcome = Some((ok == "true", val.parse::<i32>().unwrap()));
+                    } else if let Some(hex) =
+                        row.strip_prefix("alice\tclientbound/minecraft:set_time\t")
+                    {
+                        expected_times.push(decode_set_time(&decode_hex(hex)).1);
+                    }
+                }
+
+                drain_packets(rx);
+                let actual_outcome = run_and_capture(game, cmd);
+                let (actual_packets, actual_times) = drain_packets(rx);
+
+                if cmd.ends_with("query gametime") && !cmd.contains(" of ") {
+                    let expected_gt = (game.world.game_time() % i64::from(i32::MAX)) as i32;
+                    assert_eq!(actual_outcome, Some((true, expected_gt)), "{cmd}");
+                    let (key, args) = translation_key(&actual_packets[0]).unwrap();
+                    assert_eq!(key, "commands.time.query.gametime", "{cmd}");
+                    assert_eq!(
+                        unwrap_arg(&args[0]),
+                        &glowberry_nbt::Tag::Long(game.world.game_time()),
+                        "{cmd}"
+                    );
+                    continue;
+                }
+
+                assert_eq!(
+                    actual_outcome, expected_outcome,
+                    "outcome mismatch for `{cmd}`"
+                );
+                assert!(
+                    !actual_packets.is_empty(),
+                    "missing chat packet for `{cmd}`"
+                );
+                let (exp_key, exp_args) =
+                    translation_key(&expected_packets[0]).expect("vanilla translation key");
+                let (act_key, act_args) =
+                    translation_key(&actual_packets[0]).expect("glowberry translation key");
+                assert_eq!(act_key, exp_key, "translation key mismatch for `{cmd}`");
+                assert_eq!(
+                    act_args.len(),
+                    exp_args.len(),
+                    "arg count mismatch for `{cmd}`"
+                );
+                for (i, (a, e)) in act_args.iter().zip(exp_args).enumerate() {
+                    assert_eq!(unwrap_arg(a), unwrap_arg(e), "arg {i} mismatch for `{cmd}`");
+                }
+
+                // Compare SetTime on every command, including failed marker sets,
+                // where vanilla resends the unchanged clock.
+                {
+                    assert_eq!(
+                        actual_times.len(),
+                        expected_times.len(),
+                        "SetTime count mismatch for `{cmd}`"
+                    );
+                    for (act, exp) in actual_times.iter().zip(&expected_times) {
+                        assert!(
+                            clock_set_equal(act.1.clone(), exp.clone()),
+                            "SetTime mismatch for `{cmd}`: actual={:?}, expected={exp:?}",
+                            act.1
+                        );
+                    }
+                }
+            }
+        };
+
+        let (mut game, mut rx) = open_and_join(&dir.0);
+        // Align game_time % 20 == 0 and reset both clocks to 0, just like the probe.
+        while game.world.game_time() % 20 != 0 {
+            step_clock_tick(&mut game);
+        }
+        for id in 0..glowberry_data::world_clocks().len() as u32 {
+            game.world.set_clock_ticks(id, 0);
+        }
+        replay_phase(&mut game, &mut rx, &trace, false);
+        game.world.shutdown();
+
+        let (mut game, mut rx) = open_and_join(&dir.0);
+        // The probe's test server starts its game time again, ours carries on.
+        let restarted = restart_trace
+            .lines()
+            .find_map(|line| line.strip_prefix("state\trestarted\tgame="))
+            .and_then(|rest| rest.split('\t').next())
+            .expect("restart state in trace");
+        game.world.tick_at(restarted.parse().unwrap());
+        replay_phase(&mut game, &mut rx, &restart_trace, true);
         game.world.shutdown();
     }
 }

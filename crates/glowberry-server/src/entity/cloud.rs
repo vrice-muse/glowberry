@@ -20,7 +20,10 @@ pub struct Cloud {
     pub radius: f32,
     pub shrink: f32,
     pub radius_on_use: f32,
+    pub on_ground: bool,
     pub removed: bool,
+    /// Drawn as a dragon's breath.
+    pub breath: bool,
     pub contents: ItemStack,
     pub saved: SavedFields,
     recipients: Vec<(i32, i32)>,
@@ -42,7 +45,9 @@ impl Cloud {
             radius: 3.0,
             shrink: -0.005,
             radius_on_use: -0.5,
+            on_ground: false,
             removed: false,
+            breath: false,
             saved: SavedFields::default(),
             recipients: Vec::new(),
         }

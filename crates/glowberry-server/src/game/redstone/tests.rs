@@ -1,6 +1,7 @@
 //! Replays `tools/redstone-probe/layouts.txt` and compares every tick with
 //! the trace the probe recorded from vanilla.
 
+use crate::world::wait::Wait;
 use std::{collections::BTreeMap, fmt::Write, fs, path::Path};
 
 use glowberry_anvil::{RuleValue, gamerules::find_rule};
@@ -12,6 +13,7 @@ use crate::{
     block::{BlockWorld, flags},
     block_entity::{
         BlockEntityData, StorageBlockEntity, StorageKind,
+        command::Orders,
         furnace::{Furnace, FurnaceKind},
     },
     game::{
@@ -60,7 +62,10 @@ enum Kind<'a> {
     /// Set, but shaped by the neighbours first, as a builder's block is.
     Place([i32; 3], [i32; 3], BlockState, &'a str),
     Use([i32; 3]),
+    Emit([i32; 3], &'a str),
     Touch([i32; 3], &'a str),
+    Walk([i32; 3]),
+    Stride,
     Stand([i32; 3]),
     Reload([i32; 3]),
     Unload,
@@ -69,6 +74,9 @@ enum Kind<'a> {
     Book([i32; 3], usize),
     Button([i32; 3], i32),
     Summon(&'a str, [f64; 3], &'a str),
+    /// A console command whose `~` counts from the layout's corner.
+    Run(&'a str),
+    Rule(&'a str),
     Data([i32; 3], &'a str),
     Kill,
     Items([i32; 3], usize, &'a str, i32),
@@ -163,10 +171,13 @@ fn parse(layouts: &str) -> Vec<Layout<'_>> {
             "open" | "close" => {
                 Kind::Viewer([number(2), number(3), number(4)], fields[1] == "open")
             }
+            "stride" => Kind::Stride,
+            "walk" => Kind::Walk([number(2), number(3), number(4)]),
             "stand" => Kind::Stand([number(2), number(3), number(4)]),
             "unload" => Kind::Unload,
             "restart" => Kind::Restart,
             "reload" => Kind::Reload([number(2), number(3), number(4)]),
+            "emit" => Kind::Emit([number(2), number(3), number(4)], fields[5]),
             "touch" => Kind::Touch([number(2), number(3), number(4)], fields[5]),
             "use" => Kind::Use([number(2), number(3), number(4)]),
             "book" => Kind::Book(
@@ -187,8 +198,12 @@ fn parse(layouts: &str) -> Vec<Layout<'_>> {
             "summon" => Kind::Summon(
                 fields[2],
                 [3, 4, 5].map(|index| fields[index].parse().unwrap()),
-                fields.get(6).copied().unwrap_or(""),
+                fields
+                    .get(6)
+                    .map_or("", |nbt| &line[line.find(nbt).unwrap()..]),
             ),
+            "run" => Kind::Run(line.split_once(" run ").unwrap().1),
+            "rule" => Kind::Rule(line.split_once(" rule ").unwrap().1),
             _ => {
                 let first = if fields[1] == "place" { 2 } else { 1 };
                 let min = [number(first), number(first + 1), number(first + 2)];
@@ -232,7 +247,7 @@ fn finish_step(game: &mut Game) {
 }
 
 fn apply(game: &mut Game, layout: &Layout<'_>, action: &Action<'_>) {
-    let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+    let mut level = blocks!(game);
     match action.kind {
         Kind::Set(min, max, state) => {
             for z in min[2]..=max[2] {
@@ -259,6 +274,43 @@ fn apply(game: &mut Game, layout: &Layout<'_>, action: &Action<'_>) {
             let pos = BlockPos::new(x, layout.y + y, z);
             level.use_empty_hand(pos);
         }
+        Kind::Emit([x, y, z], text) => {
+            let name = text.split(':').next().unwrap();
+            let (name, offset) = match name.split_once('@') {
+                Some((n, o)) => {
+                    let mut coords = o.split(',');
+                    (
+                        n,
+                        Some(std::array::from_fn::<f64, 3, _>(|_| {
+                            coords.next().unwrap().parse().unwrap()
+                        })),
+                    )
+                }
+                None => (name, None),
+            };
+            let id = glowberry_data::StaticRegistry::get("minecraft:game_event")
+                .unwrap()
+                .id_of(&format!("minecraft:{name}"))
+                .unwrap();
+            let pos = BlockPos::new(x, layout.y + y, z);
+            let source = match offset {
+                Some(o) => [
+                    f64::from(pos.x) + o[0],
+                    f64::from(pos.y) + o[1],
+                    f64::from(pos.z) + o[2],
+                ],
+                None => crate::world::vibrations::centre(pos),
+            };
+            let affected = text.ends_with(":affected").then(|| game.world.block(pos));
+            game.world.game_event(
+                &game.rules,
+                id as u16,
+                source,
+                text.ends_with(":sneak"),
+                affected,
+            );
+            return;
+        }
         Kind::Viewer([x, y, z], opening) => {
             let pos = BlockPos::new(x, layout.y + y, z);
             let kind = StorageKind::menu_for(level.block(pos).block()).unwrap();
@@ -283,6 +335,37 @@ fn apply(game: &mut Game, layout: &Layout<'_>, action: &Action<'_>) {
         }
         Kind::Button([x, y, z], button) => {
             crate::block::lectern::button(&mut level, BlockPos::new(x, layout.y + y, z), button);
+        }
+        Kind::Walk([x, y, z]) => {
+            let at = BlockPos::new(x, layout.y + y, z);
+            let height = if game.world.block(at) == glowberry_data::block::AIR {
+                0.
+            } else {
+                0.0625
+            };
+            let pos = [
+                f64::from(x) + 0.5,
+                f64::from(at.y) + height,
+                f64::from(z) + 0.5,
+            ];
+            if game.players.is_empty() {
+                join_probe(game, pos);
+            }
+            let p = &mut game.players[0];
+            p.position = pos;
+            p.on_ground = true;
+            p.game_mode = glowberry_protocol::packets::play::GameMode::Survival;
+            p.sneaking = false;
+            p.flying = false;
+            p.step_distance = 0.;
+            p.motion.reset_position();
+            return;
+        }
+        Kind::Stride => {
+            let from = game.players[0].position;
+            game.players[0].position[0] += 0.25;
+            game.moved(0, from, true);
+            return;
         }
         Kind::Stand([x, y, z]) => {
             let below = game.world.block(BlockPos::new(x, layout.y + y - 1, z));
@@ -315,7 +398,7 @@ fn apply(game: &mut Game, layout: &Layout<'_>, action: &Action<'_>) {
                 .data
                 .save_nbt(pos, world.game_time());
             let old = level.block(pos);
-            crate::block::display::interrupt(&mut level, pos, old);
+            (level.behaviour(old).gone)(&mut level, pos);
             let world = level.world_mut().unwrap();
             // The probe removes and re-adds the entity, moving its ticker to the end.
             world.remove_inventory_ticker(pos);
@@ -371,6 +454,21 @@ fn apply(game: &mut Game, layout: &Layout<'_>, action: &Action<'_>) {
         }
         Kind::Summon(kind, [x, y, z], nbt) => {
             game.summon_for_trace(kind, [x, f64::from(layout.y) + y, z], nbt);
+            return;
+        }
+        Kind::Run(_) | Kind::Rule(_) => {
+            let command = match action.kind {
+                Kind::Run(command) => {
+                    format!("execute positioned 0.0 {}.0 0.0 run {command}", layout.y)
+                }
+                Kind::Rule(rule) => format!("gamerule {rule}"),
+                _ => unreachable!(),
+            };
+            crate::game::commands::console(game, &command);
+            // The probe leaves out what the layout's own commands ask for.
+            if let Some(trace) = &mut game.world.trace {
+                trace.retain(|t| !matches!(t, Traced::Scheduled(..)));
+            }
             return;
         }
         Kind::Kill => {
@@ -430,6 +528,28 @@ fn drain_trace(out: &mut String, prefix: &str, layout: &Layout<'_>, game: &mut G
             {
                 writeln!(out, "{prefix}ticker {}", layout.at(pos)).unwrap();
             }
+            Traced::Command([x, y, z], command)
+                if layout.inside(BlockPos::new(
+                    x.floor() as i32,
+                    y.floor() as i32,
+                    z.floor() as i32,
+                )) =>
+            {
+                let y = y - f64::from(layout.y);
+                writeln!(out, "{prefix}run {x:?} {y:?} {z:?} {command}").unwrap();
+            }
+            Traced::Scheduled(pos, id, delay, priority)
+                if layout.name.starts_with("command_") && layout.inside(pos) =>
+            {
+                let name = BlockId(id).name();
+                let name = name.strip_prefix("minecraft:").unwrap_or(name);
+                writeln!(
+                    out,
+                    "{prefix}t {} {name} {delay} {priority}",
+                    layout.at(pos)
+                )
+                .unwrap();
+            }
             Traced::Set(pos, state) if layout.inside(pos) => {
                 writeln!(out, "{prefix}s {}={}", layout.at(pos), state.id()).unwrap();
             }
@@ -455,6 +575,11 @@ fn drain_trace(out: &mut String, prefix: &str, layout: &Layout<'_>, game: &mut G
                 )
                 .unwrap();
             }
+            Traced::NamedNote(pos, name) if layout.inside(pos) => {
+                let [x, y, z] = [pos.x, pos.y - layout.y, pos.z].map(|v| f64::from(v) + 0.5);
+                let name = name.split_once(':').unwrap().1;
+                writeln!(out, "{prefix}p {name} {x:?} {y:?} {z:?} 3.0 1.0").unwrap();
+            }
             Traced::Sound(sound) => {
                 let [x, y, z] = sound.position;
                 let at = sound.position.map(|v| v.floor() as i32);
@@ -475,6 +600,71 @@ fn drain_trace(out: &mut String, prefix: &str, layout: &Layout<'_>, game: &mut G
             }
             _ => {}
         }
+    }
+}
+
+/// What each command block and cart would save, without the time in its
+/// last output, and what the comparators read.
+fn command_trace(out: &mut String, prefix: &str, layout: &Layout<'_>, game: &Game) {
+    let now = game.world.game_time();
+    let mut row = |at: &str, switch: [i8; 3], orders: &Orders| {
+        let [auto, powered, met] = switch;
+        write!(
+            out,
+            "{prefix}k {at} {auto} {powered} {met} {} {} {} ",
+            u8::from(orders.track),
+            u8::from(orders.record),
+            orders.successes
+        )
+        .unwrap();
+        match orders.last_run {
+            Some(at) => write!(out, "{}", now - at).unwrap(),
+            None => out.push_str("never"),
+        }
+        if let Some(output) = &orders.output {
+            let text = crate::game::commands::plain(output);
+            let clock = text.starts_with('[') && text.as_bytes().get(9) == Some(&b']');
+            write!(
+                out,
+                " {}{}",
+                if clock { "[time]" } else { "" },
+                &text[if clock { 10 } else { 0 }..]
+            )
+            .unwrap();
+        }
+        out.push('\n');
+    };
+    let [min_x, min_z, max_x, max_z] = layout.bounds;
+    let mut signals = Vec::new();
+    for y in layout.bottom..=layout.top {
+        for z in min_z..=max_z {
+            for x in min_x..=max_x {
+                let pos = BlockPos::new(x, layout.y + y, z);
+                let at = layout.at(pos);
+                if let Some(block) = game.world.command_block(pos) {
+                    let switch = [block.auto, block.powered, block.met].map(i8::from);
+                    row(&at, switch, &block.orders);
+                } else if game.world.block(pos).block() == glowberry_data::block::COMPARATOR.block()
+                {
+                    // Vanilla's always has a block entity. Ours needs one
+                    // only while it puts something out.
+                    let signal = match game.world.block_entity(pos).map(|e| &e.data) {
+                        Some(&BlockEntityData::Comparator(signal)) => signal,
+                        _ => 0,
+                    };
+                    signals.push((at, signal));
+                }
+            }
+        }
+    }
+    for slot in game.entities.all_slots() {
+        if slot.pool() == crate::entity::CARTS {
+            let data = game.entities.cart(slot).data();
+            row("cart", [-1; 3], &data.map(Orders::read).unwrap_or_default());
+        }
+    }
+    for (at, signal) in signals {
+        writeln!(out, "{prefix}out {at} {signal}").unwrap();
     }
 }
 
@@ -540,11 +730,15 @@ fn touch(game: &mut Game, pos: BlockPos, action: &str, out: &mut String, prefix:
         "arrow" | "flame" => {
             let point = [pos.x, pos.y, pos.z].map(|c| c as f64 + 0.5);
             game.hit_target_block(
-                pos,
+                (pos, glowberry_data::property::Direction::North),
                 point,
                 20,
                 action == "flame",
-                (crate::entity::arrow::NAME, 0),
+                (
+                    crate::block::ProjectileKind::Arrow,
+                    crate::entity::arrow::NAME,
+                    0,
+                ),
             );
             return;
         }
@@ -795,7 +989,7 @@ fn extraction_trace(out: &mut String, prefix: &str, game: &mut Game, pos: BlockP
             if face == Down
                 && let Some(pull) = source.rules.pull_below
             {
-                let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+                let mut level = blocks!(game);
                 // Reject the offer so the real hopper can still take it.
                 pull(&mut level, pos, &mut |_, _| {
                     out.push_str(" 0");
@@ -922,10 +1116,9 @@ fn run(layouts: &[Layout<'_>]) -> String {
                 }
                 // Loading delivers the chunk during the first tick. Finish that
                 // tick before advancing the clock or we lose a cooldown tick.
-                let start = std::time::Instant::now();
+                let mut wait = Wait::new("the layout's chunk");
                 while game.world.chunk(target).is_none() {
-                    assert!(start.elapsed().as_secs() < 10);
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    wait.on_world(&game.world);
                     game.world.tick();
                     game.install_entities();
                 }
@@ -993,6 +1186,9 @@ fn run(layouts: &[Layout<'_>]) -> String {
             game.world.trace = None;
             let snapshot = layout.snapshot(&mut previous, |pos| game.world.block(pos).id().into());
             writeln!(out, "{prefix}={snapshot}").unwrap();
+            if layout.name.starts_with("command_") {
+                command_trace(&mut out, &prefix, layout, &game);
+            }
             if layout.name.starts_with("transfer_") {
                 if tick == 0 && !layout.name.starts_with("transfer_reload") {
                     extraction_trace(
@@ -1145,6 +1341,18 @@ fn run(layouts: &[Layout<'_>]) -> String {
     out
 }
 
+/// Whether a case drops what containers held, which splits at random but
+/// always adds up to the same.
+fn spills(case: &str) -> bool {
+    let kinds = [
+        "cart_",
+        "command_setblock_",
+        "command_fill_",
+        "command_clone_",
+    ];
+    kinds.iter().any(|kind| case.starts_with(kind))
+}
+
 /// What of an entity line can be compared. Where an item lands and how
 /// many drop are random. Keep the item name and packed contents. A summoned
 /// item on the floor in front of a lid and other deterministic entities keep
@@ -1159,7 +1367,7 @@ fn entity_summary(case: &str, line: &str) -> String {
         return fields[4..].join(" ");
     }
     if fields[0] == "item" && case != "shulker_viewers" {
-        if case.starts_with("interact_") || case.starts_with("cart_") {
+        if case.starts_with("interact_") || spills(case) {
             return format!("item {}", fields[4]);
         }
         let name = fields[4]
@@ -1200,6 +1408,7 @@ type Grouped<'a> = BTreeMap<(usize, &'a str, i32), BTreeMap<&'a str, Vec<String>
 fn group(trace: &str) -> (Grouped<'_>, Vec<&str>) {
     let mut grouped = Grouped::new();
     let mut cases: Vec<&str> = Vec::new();
+    let barrier = glowberry_data::block::BARRIER.0.to_string();
     for line in trace.lines() {
         let mut fields = line.splitn(4, ' ');
         let case = fields.next().unwrap();
@@ -1210,12 +1419,38 @@ fn group(trace: &str) -> (Grouped<'_>, Vec<&str>) {
         if case == "bulb_rod" && kind == "n" && rest.starts_with("lightning_bolt ") {
             continue;
         }
+        // The walking client plays its own footsteps. Compare the sensor's
+        // signal and click, which depend on the exact tick of the step.
+        if (matches!(case, "sculk_walk" | "sculk_carpet") || case.starts_with("rc_walk_"))
+            && kind == "p"
+            && rest.contains(".step ")
+        {
+            continue;
+        }
         // Player footsteps need the distance walked before the stroke.
         if case == "stroke_drag" && kind == "p" && rest.starts_with("block.stone.step ") {
             continue;
         }
-        if kind == "p" && rest.starts_with("entity.arrow.") {
-            // An arrow's own sounds go straight to players, past the blocks.
+        // A clone puts a barrier down first, which no client hears about.
+        if case.starts_with("command_") && kind == "s" && rest.split('=').nth(1) == Some(&barrier) {
+            continue;
+        }
+        // Vanilla still lists a pig while it falls over.
+        if case == "command_comparators" && kind == "n" && tick >= 12 && rest.starts_with("pig ") {
+            continue;
+        }
+        // A blast tears up random blocks and flings what they drop.
+        if case == "command_blocks"
+            && (kind == "n" && rest.starts_with("item ")
+                || tick == 17 && matches!(kind, "s" | "x" | "="))
+        {
+            continue;
+        }
+        if !case.starts_with("switch_")
+            && kind == "p"
+            && (rest.starts_with("entity.arrow.") || rest.starts_with("item.trident.hit_ground "))
+        {
+            // Those layouts were made for other things and shoot from spread.
             continue;
         }
         if case == "rocket_dispensers"
@@ -1289,7 +1524,12 @@ fn group(trace: &str) -> (Grouped<'_>, Vec<&str>) {
         let kind = if (case.starts_with("transfer_")
             && matches!(kind, "s" | "l" | "e" | "p" | "ticker"))
             || (case.starts_with("craft_") && matches!(kind, "s" | "l" | "e" | "p" | "eject"))
+            || (case.starts_with("command_") && matches!(kind, "s" | "l" | "t" | "run"))
             || (case.starts_with("lectern_") && matches!(kind, "s" | "l" | "p"))
+            || (matches!(
+                case,
+                "wind_target_button" | "wind_target_lever" | "wind_chorus_candle" | "wind_chorus"
+            ) && matches!(kind, "s" | "l" | "e" | "p" | "x"))
             || ((case.starts_with("dispense_")
                 || case == "dispensers"
                 || case.starts_with("shulker_")
@@ -1298,6 +1538,7 @@ fn group(trace: &str) -> (Grouped<'_>, Vec<&str>) {
                 || case.starts_with("bulb_")
                 || case.starts_with("brew_")
                 || case.starts_with("interact_")
+                || case.starts_with("switch_")
                 || matches!(
                     case,
                     "trapped_viewers"
@@ -1326,6 +1567,12 @@ fn group(trace: &str) -> (Grouped<'_>, Vec<&str>) {
     // Random drop offsets change the position ordering of simultaneous
     // items. Slot order is checked separately against the block entity.
     for ((_, name, _), row) in &mut grouped {
+        // Vanilla lists carts by the sections they are in.
+        if name.starts_with("command_cart")
+            && let Some(carts) = row.get_mut("k")
+        {
+            carts.sort_unstable();
+        }
         let Some(items) = row.get_mut("n") else {
             continue;
         };
@@ -1346,7 +1593,7 @@ fn group(trace: &str) -> (Grouped<'_>, Vec<&str>) {
             || name.starts_with("dispense_")
         {
             items.sort_unstable();
-        } else if name.starts_with("cart_") {
+        } else if spills(name) {
             // Container drops split randomly. Compare the total of each item
             // each tick without changing the order of any other entities.
             let mut drops = BTreeMap::new();
@@ -1389,7 +1636,7 @@ fn differences(expected: &str, actual: &str) -> Vec<String> {
             .map(|(want, got)| {
                 let kind = [
                     "s", "e", "l", "p", "x", "=", "m", "b", "v", "n", "u", "c", "d", "display",
-                    "eject", "sky", "ordered", "slots", "pull",
+                    "eject", "sky", "ordered", "slots", "pull", "k", "out",
                 ]
                 .into_iter()
                 .find(|kind| want.1.get(kind) != got.1.get(kind))
@@ -1441,6 +1688,260 @@ fn game_at_spawn() -> (TestWorld, Game, BlockPos) {
 }
 
 #[test]
+fn step_triggers_follow_edits_and_chunk_reloads() {
+    use crate::world::vibrations::Cause;
+    use glowberry_data::block;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(dir.path());
+    let at = ChunkPos { x: 0, z: 0 };
+    load(&mut game, at);
+    let feet = BlockPos::new(0, -60, 0);
+    let other = BlockPos::new(1, -60, 0);
+    let _packets = join_probe(&mut game, [0.5, -60., 0.5]);
+    assert!(!game.world.has_step_triggers(&game.rules));
+    game.world.blame(game.players[0].cause());
+    game.step_on_plates();
+    assert_eq!(game.world.blame(Cause::default()), Cause::default());
+
+    game.world.set_block(feet, block::STONE_PRESSURE_PLATE);
+    game.step_on_plates();
+    assert_eq!(
+        game.world.block(feet),
+        state("stone_pressure_plate[powered=true]")
+    );
+    game.world.set_block(other, block::BIG_DRIPLEAF);
+    game.world.set_block(feet, block::AIR);
+    assert!(game.world.has_step_triggers(&game.rules));
+    game.world.set_block(other, block::TRIPWIRE);
+    game.save_and_flush();
+    game.world.unload_unless(|_| false);
+    assert!(!game.world.has_step_triggers(&game.rules));
+    load(&mut game, at);
+    assert!(game.world.has_step_triggers(&game.rules));
+    game.world.set_block(other, block::AIR);
+    assert!(!game.world.has_step_triggers(&game.rules));
+}
+
+/// An arrow must find a chunk's buttons, but nobody else looks for them.
+#[test]
+fn only_arrows_look_for_the_buttons_of_a_chunk() {
+    use glowberry_data::block;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(dir.path());
+    let at = ChunkPos { x: 0, z: 0 };
+    load(&mut game, at);
+    let pos = BlockPos::new(8, -60, 8);
+    let found = |game: &Game| {
+        let has = |x: i32, arrow| {
+            let world = &game.world;
+            world.has_flight_triggers_in(&game.rules, x..=x, 8..=8, arrow)
+        };
+        assert!(!has(20, true), "nothing in the next chunk");
+        (has(8, true), has(8, false))
+    };
+    assert_eq!(found(&game), (false, false));
+    for (block, expected) in [
+        ("oak_button", (true, false)),
+        ("oak_button[powered=true]", (true, false)),
+        ("stone_button", (false, false)),
+        ("stone_pressure_plate", (true, true)),
+        ("oak_button", (true, false)),
+        ("tripwire", (true, true)),
+        ("air", (false, false)),
+        ("oak_button", (true, false)),
+    ] {
+        game.world.set_block(pos, state(block));
+        assert_eq!(found(&game), expected, "{block}");
+        assert_eq!(game.world.has_step_triggers(&game.rules), expected.1);
+    }
+    game.save_and_flush();
+    game.world.unload_unless(|_| false);
+    assert_eq!(found(&game), (false, false));
+    load(&mut game, at);
+    assert_eq!(found(&game), (true, false));
+    // Rules the chunks weren't counted by have to look for themselves.
+    game.rules = crate::block::Rules::vanilla().into();
+    game.world.set_block(pos, block::AIR);
+    let world = &game.world;
+    assert!(world.has_flight_triggers_in(&game.rules, 8..=8, 8..=8, false));
+}
+
+/// How a button behaves goes with the block, whatever its name.
+#[test]
+fn a_registered_button_takes_arrows_and_pops_out_by_its_own_rules() {
+    use crate::block::{Behaviour, Rules};
+    use glowberry_data::block;
+
+    static CUSTOM: Behaviour = Behaviour {
+        press_ticks: 5,
+        ..Behaviour::BUTTON
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(dir.path());
+    let mut rules = Rules::vanilla();
+    rules.register(block::STONE_BUTTON.block(), &CUSTOM);
+    rules.register(block::OAK_BUTTON.block(), &Behaviour::STONE_BUTTON);
+    game.rules = rules.into();
+    game.world.block_rules = game.rules.clone();
+    // A chunk's ticks wait for the chunks around it.
+    for x in -1..=1 {
+        for z in -1..=1 {
+            load(&mut game, ChunkPos { x, z });
+        }
+    }
+    let _packets = join_probe(&mut game, [2.5, -60., 2.5]);
+    for (x, name) in [(6, "stone_button"), (10, "oak_button")] {
+        let at = BlockPos::new(x, -60, 8);
+        game.world
+            .set_block(at, state(&format!("{name}[face=floor]")));
+        let at = [f64::from(x) + 0.5, -59.9, 8.5];
+        let still = glowberry_nbt::Compound::new().with("NoGravity", true);
+        game.summon("minecraft:arrow", at, still).unwrap();
+    }
+    let pressed = |game: &Game, x| {
+        game.world
+            .block(BlockPos::new(x, -60, 8))
+            .get(glowberry_data::property::POWERED)
+    };
+    game.tick();
+    assert_eq!(pressed(&game, 6), Some(true));
+    assert_eq!(pressed(&game, 10), Some(false));
+    game.entities.remove_where(|_, _| true);
+    let held = (1..40).find(|_| {
+        game.tick();
+        pressed(&game, 6) == Some(false)
+    });
+    assert_eq!(held, Some(5));
+}
+
+/// The target answers first, then the arrow or trident is heard to land.
+#[test]
+fn a_target_changes_before_the_hit_is_heard() {
+    use glowberry_data::block;
+
+    let (_dir, mut game, pos) = game_at_spawn();
+    for (x, shot) in ["arrow", "spectral_arrow", "trident"].iter().enumerate() {
+        let target = BlockPos::new(pos.x + x as i32, pos.y + 3, pos.z + 3);
+        let from = [target.x, target.y, target.z - 1].map(|axis| f64::from(axis) + 0.5);
+        game.world.set_block(target, block::TARGET);
+        let fly = glowberry_nbt::Compound::new().with("NoGravity", true).with(
+            "Motion",
+            [0., 0., 1.].map(glowberry_nbt::Tag::Double).to_vec(),
+        );
+        game.world.trace = Some(Vec::new());
+        game.summon(&format!("minecraft:{shot}"), from, fly)
+            .unwrap();
+        (0..3).for_each(|_| game.tick());
+        let trace = game.world.trace.take().unwrap();
+        let order = trace.iter().filter_map(|step| match step {
+            Traced::Set(at, _) if *at == target => Some("target"),
+            Traced::Sound(sound) if sound.sound.name().contains(".hit") => Some("hit"),
+            _ => None,
+        });
+        assert_eq!(order.collect::<Vec<_>>(), ["target", "hit"], "{shot}");
+    }
+}
+
+/// Whether bodies about the corner of four chunks press exactly the plates
+/// their boxes reach, whichever of the chunks hold any.
+#[test]
+fn plates_press_under_bodies_across_chunk_borders() {
+    use glowberry_data::block;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Set(i32, i32, BlockState),
+        Stand(f64, f64),
+    }
+    const CELLS: std::ops::Range<i32> = -3..3;
+    let pressed = state("stone_pressure_plate[powered=true]");
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(dir.path());
+    for (x, z) in [(-1, -1), (-1, 0), (0, -1), (0, 0)] {
+        load(&mut game, ChunkPos { x, z });
+    }
+    let _packets = join_probe(&mut game, [0.5, -60., 0.5]);
+    let cells = || CELLS.flat_map(|x| CELLS.map(move |z| BlockPos::new(x, -60, z)));
+    crate::checks::compare(
+        0..64,
+        |rng| {
+            let kinds = [
+                block::AIR,
+                block::STONE_PRESSURE_PLATE,
+                block::STONE_PRESSURE_PLATE,
+                block::TRIPWIRE,
+            ];
+            let cell = |rng: &mut crate::rng::Rng| rng.below(6) as i32 - 3;
+            (0..24)
+                .map(|_| match rng.below(2) {
+                    0 => Step::Set(cell(rng), cell(rng), kinds[rng.below(4) as usize]),
+                    _ => Step::Stand(rng.between_f64(-2.5, 2.5), rng.between_f64(-2.5, 2.5)),
+                })
+                .collect()
+        },
+        |_| Vec::new(),
+        |steps| {
+            for pos in cells() {
+                game.world.set_block(pos, block::AIR);
+            }
+            for &step in steps {
+                let (x, z) = match step {
+                    Step::Set(x, z, state) => {
+                        game.world.set_block(BlockPos::new(x, -60, z), state);
+                        continue;
+                    }
+                    Step::Stand(x, z) => (x, z),
+                };
+                game.players[0].position = [x, -60., z];
+                // A plate feels all but the outer sixteenth of its block.
+                let covers = |cell: i32, at: f64| (f64::from(cell) + 0.5 - at).abs() < 0.4375 + 0.3;
+                let expected: Vec<_> = cells()
+                    .map(|pos| match game.world.block(pos) {
+                        block::STONE_PRESSURE_PLATE if covers(pos.x, x) && covers(pos.z, z) => {
+                            (pos, true)
+                        }
+                        now => (pos, now == pressed),
+                    })
+                    .collect();
+                game.step_on_plates();
+                for (pos, down) in expected {
+                    if (game.world.block(pos) == pressed) != down {
+                        return Err(format!("{pos:?} should be pressed: {down}"));
+                    }
+                }
+            }
+            Ok(())
+        },
+    );
+}
+
+#[test]
+fn generated_blocks_run_registered_standing_hooks() {
+    use crate::block::{Behaviour, Rules};
+    use glowberry_data::block;
+
+    static CUSTOM: Behaviour = Behaviour {
+        stood_on: Some(|level, pos, _, _| {
+            level.set_block(pos, block::DIRT, flags::DEFAULT);
+        }),
+        ..Behaviour::DEFAULT
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut game = open_game(dir.path());
+    let mut rules = Rules::vanilla();
+    rules.register(block::GRASS_BLOCK.block(), &CUSTOM);
+    game.rules = rules.into();
+    game.world.block_rules = game.rules.clone();
+    load(&mut game, ChunkPos { x: 0, z: 0 });
+    let _packets = join_probe(&mut game, [0.5, -61., 0.5]);
+    game.players[0].on_ground = true;
+    game.step_on_plates();
+    assert_eq!(game.world.block(BlockPos::new(0, -61, 0)), block::DIRT);
+}
+
+#[test]
 fn campfire_without_a_saved_block_entity_cooks_on_first_use() {
     let (_dir, mut game, pos) = game_at_spawn();
     game.world.set_block(pos, glowberry_data::block::CAMPFIRE);
@@ -1473,6 +1974,88 @@ fn a_player_at_protected_spawn_lights_ore_but_cannot_crack_ice() {
         .set_block(pos, glowberry_data::block::BRITTLE_ICE);
     game.tick_player_footing(0);
     assert_eq!(game.world.block(pos), glowberry_data::block::BRITTLE_ICE);
+}
+
+fn container_trace(name: &str) -> String {
+    let layouts = parse(include_str!(
+        "../../../../../tools/redstone-probe/containers.txt"
+    ));
+    run(&[layouts.into_iter().find(|l| l.name == name).unwrap()])
+}
+
+fn comparator_changes(trace: &str) -> Vec<(i32, &str, bool)> {
+    trace
+        .lines()
+        .filter_map(|line| {
+            let (_, rest) = line.split_once(' ')?;
+            let (tick, change) = rest.split_once(" s ")?;
+            let (pos, id) = change.split_once('=')?;
+            let state = BlockState(id.parse().unwrap());
+            (state.block() == glowberry_data::block::COMPARATOR.block()).then(|| {
+                (
+                    tick.parse().unwrap(),
+                    pos,
+                    state.get(glowberry_data::property::POWERED).unwrap(),
+                )
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn blocked_chests_wait_for_a_comparator_update() {
+    assert_eq!(
+        comparator_changes(&container_trace("chest_lids")),
+        [
+            (1, "9,0,8", false),
+            (1, "9,0,11", false),
+            (3, "3,0,2", true),
+            (3, "3,0,8", true),
+            (3, "3,0,11", true),
+            (3, "3,0,14", true),
+            (3, "9,0,2", true),
+            (3, "9,0,11", true),
+            (9, "3,0,2", false),
+            (10, "7,0,5", true),
+            (11, "10,0,5", true),
+            (17, "3,0,2", true),
+        ]
+    );
+}
+
+#[test]
+fn shelves_read_only_from_behind_even_through_stone() {
+    assert_eq!(
+        comparator_changes(&container_trace("shelf_sides")),
+        [(2, "4,0,7", true), (2, "13,0,6", true)]
+    );
+}
+
+#[test]
+fn a_gate_opens_away_from_the_player() {
+    let trace = run(&parse(
+        "case gate 96 1 -1 3
+         0 10 0 4 oak_fence_gate[facing=north]
+         1 use 10 0 4",
+    ));
+    let open = state("oak_fence_gate[facing=south,open=true]");
+    assert!(trace.contains(&format!("gate 1 s 10,0,4={}\n", open.id())));
+    assert!(trace.contains("gate 1 p block.fence_gate.open 10.5 0.5 4.5 "));
+}
+
+#[test]
+fn a_dispenser_ejecting_an_item_sends_smoke_then_a_click() {
+    let trace = run(&parse(
+        "case eject 96 5 -1 3
+         0 2 0 2 dispenser[facing=east]
+         0 items 2 0 2 0 stone 1
+         2 1 0 2 redstone_block",
+    ));
+    let events: Vec<_> = trace
+        .lines()
+        .filter_map(|line| line.strip_prefix("eject 5 l "))
+        .collect();
+    assert_eq!(events, ["2000 2,0,2 5", "1000 2,0,2 0"]);
 }
 
 #[test]
@@ -1833,7 +2416,7 @@ fn jukebox_listeners_match_storage_probe() {
     use glowberry_protocol::packets::inventory::{ContainerSetData, OpenScreen};
     let above = BlockPos::new(0, 141, 0);
     for cover in ["air", "barrel", "chest", "copper_chest"] {
-        let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+        let mut level = blocks!(game);
         level.set_block(above, BlockState::AIR, flags::DEFAULT);
         level.set_block(pos, glowberry_data::block::JUKEBOX, flags::DEFAULT);
         let block = state(cover);
@@ -1912,5 +2495,70 @@ fn jukebox_listeners_match_storage_probe() {
             }
             assert_eq!(actual, expected, "{cover} {name}");
         }
+    }
+}
+
+#[test]
+#[ignore = "time step dispatch with and without nearby listeners"]
+fn vibration_dispatch_benchmark() {
+    use std::{hint::black_box, time::Instant};
+    const MOBS: usize = 1000;
+    for (label, sensors) in [
+        ("none", vec![]),
+        ("one far", vec![BlockPos::new(150, -60, -25)]),
+        (
+            "16 among",
+            (0..16)
+                .map(|i| BlockPos::new(8 + (i % 4) * 30, -59, 8 + (i / 4) * 20))
+                .collect(),
+        ),
+    ] {
+        let dir = TestWorld(
+            std::env::temp_dir().join(format!("glowberry-vibrations-{}", Uuid::new_v4())),
+        );
+        let mut game = open_game(&dir.0);
+        for x in -2..10 {
+            for z in -2..7 {
+                load(&mut game, ChunkPos { x, z });
+            }
+        }
+        for i in 0..MOBS {
+            let pos = [(i % 40 * 3) as f64 + 0.5, -60., (i / 40 * 3) as f64 + 0.5];
+            game.summon("minecraft:pig", pos, glowberry_nbt::Compound::new())
+                .unwrap();
+        }
+        for &pos in &sensors {
+            game.world
+                .set_block(pos, glowberry_data::block::SCULK_SENSOR);
+        }
+        let positions: Vec<_> = game
+            .entities
+            .mob_slots()
+            .map(|slot| game.entities.mob(slot).pos)
+            .collect();
+        assert_eq!(positions.len(), MOBS);
+        assert_eq!(game.world.listening(), !sensors.is_empty());
+        let mut samples = [0u128; 11];
+        for sample in &mut samples {
+            step(&mut game);
+            let start = Instant::now();
+            for _ in 0..100 {
+                for &pos in &positions {
+                    black_box(&mut game.world).game_event(
+                        &game.rules,
+                        glowberry_data::game_event::STEP,
+                        pos,
+                        false,
+                        None,
+                    );
+                }
+            }
+            *sample = start.elapsed().as_nanos();
+        }
+        samples.sort_unstable();
+        eprintln!(
+            "{label}: median {:.3} ns per step",
+            samples[5] as f64 / 100_000.
+        );
     }
 }

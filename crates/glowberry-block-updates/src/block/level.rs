@@ -37,6 +37,8 @@ pub mod flags {
     /// The new block's own reaction to being written doesn't run.
     pub const NO_ON_WRITE: u32 = 512;
     pub const DEFAULT: u32 = NOTIFY | SEND;
+    /// The block goes in as it is and nothing reacts, as a strict command asks.
+    pub const STRICT: u32 = SEND | NO_RESHAPE | NO_ON_WRITE;
 }
 
 /// How far one write may ripple through shape updates before it stops, as in vanilla.
@@ -69,17 +71,42 @@ enum Update {
     },
 }
 
+impl Update {
+    fn pos(&self) -> BlockPos {
+        match *self {
+            Self::Neighbours { pos, .. }
+            | Self::Neighbour { pos, .. }
+            | Self::Shape { pos, .. } => pos,
+        }
+    }
+}
+
 /// Vanilla's neighbour updater. A block reacting to an update finishes
 /// before the updates it caused begin, and those run before anything queued
 /// earlier: depth first, but never re-entrant. Redstone depends on exactly
 /// this order.
-#[derive(Default)]
 struct Updates {
     stack: Vec<Update>,
     /// Queued by the update that is running, in the order they were asked for.
     added: Vec<Update>,
     /// Updates since the stack was last empty. Zero means nothing is running.
     count: u32,
+    /// How many can run before the rest are dropped.
+    limit: u32,
+    /// Where the first one was dropped, until the host asks.
+    dropped: Option<BlockPos>,
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Self {
+            stack: Vec::new(),
+            added: Vec::new(),
+            count: 0,
+            limit: MAX_CHAINED_UPDATES,
+            dropped: None,
+        }
+    }
 }
 
 /// Block changes waiting for the end of the tick, which is when vanilla sends
@@ -133,7 +160,8 @@ impl Default for SettledWires {
 
 impl SettledWires {
     fn slot(pos: BlockPos) -> usize {
-        ((pos.x * 31 + pos.y) * 31 + pos.z) as usize % SETTLED_WIRES
+        let hash = pos.x.wrapping_mul(31).wrapping_add(pos.y);
+        hash.wrapping_mul(31).wrapping_add(pos.z) as usize % SETTLED_WIRES
     }
 
     fn wire_changed(&mut self, pos: BlockPos) {
@@ -177,6 +205,19 @@ impl SettledWires {
 }
 
 impl Changes {
+    /// With a limit of its own on the updates one change may set off. A
+    /// negative one is no limit.
+    pub fn with_update_limit(limit: i32) -> Self {
+        let mut changes = Self::default();
+        changes.updates.limit = u32::try_from(limit).unwrap_or(u32::MAX);
+        changes
+    }
+
+    /// Where the first update past the limit was dropped since the last ask.
+    pub fn take_dropped(&mut self) -> Option<BlockPos> {
+        self.updates.dropped.take()
+    }
+
     #[inline]
     pub fn record(&mut self, pos: BlockPos, send: bool) {
         let changed = self.chunks.entry(ChunkPos::of_block(pos)).or_default();
@@ -209,6 +250,12 @@ pub enum Effect<D> {
         family: u8,
         id: u16,
     },
+    /// A game event that this player answers for, whoever is acting.
+    CausedEvent {
+        entity_id: i32,
+        pos: BlockPos,
+        event: u16,
+    },
     /// A `level_event` for everyone within 64 blocks except `except`.
     Event {
         except: Option<i32>,
@@ -219,10 +266,17 @@ pub enum Effect<D> {
         except: Option<i32>,
         sound: Sound,
     },
+    /// A sculk shrieker fell silent.
+    Shrieked(BlockPos),
     /// A bucket of water went up in smoke.
     Evaporation(BlockPos),
     /// Dust particles released when a decorated pot accepts an item.
     PotInsert(BlockPos),
+    /// A note block plays a sound the client's registry doesn't have.
+    NamedNote {
+        pos: BlockPos,
+        name: Box<str>,
+    },
     /// The block at `pos` wants its scheduled tick in `delay` ticks.
     ScheduleTick {
         pos: BlockPos,
@@ -241,9 +295,27 @@ pub enum Effect<D> {
         pos: BlockPos,
         state: BlockState,
     },
+    /// A block was broken by an entity (such as a projectile) with no tool,
+    /// satisfying loot conditions that require a breaker entity.
+    EntityDrops {
+        pos: BlockPos,
+        state: BlockState,
+    },
     /// An interaction produced a loose item without breaking the block.
     DropItem {
         pos: BlockPos,
+        stack: ItemStack,
+    },
+    /// Loose items launched from a carved face can be collected immediately.
+    CarvedDrop {
+        pos: BlockPos,
+        facing: Direction,
+        stack: ItemStack,
+    },
+    /// A tool transformation pushes its loot out through the clicked face.
+    FaceDrop {
+        pos: BlockPos,
+        facing: Direction,
         stack: ItemStack,
     },
     /// A rising surface pushes entities out of the space it filled.
@@ -277,6 +349,14 @@ pub enum Effect<D> {
     },
     BuildDefender {
         pos: BlockPos,
+    },
+    /// Eggs or frogspawn at `pos` hatched. The game places the young.
+    Hatch {
+        pos: BlockPos,
+        young: &'static str,
+        count: u8,
+        /// The way they face, unless they decide for themselves.
+        yaw: Option<f32>,
     },
     /// Check the pumpkin or statue again before replacing it with a mob.
     CopperGolem {
@@ -316,17 +396,37 @@ pub enum Effect<D> {
         facing: Direction,
         item: D,
     },
+    /// The command block at `pos` is due. The next scheduled tick waits for
+    /// what its chain does.
+    Command {
+        pos: BlockPos,
+    },
+    /// Power reached the structure block at `pos`.
+    Structure {
+        pos: BlockPos,
+    },
     /// A block took a block event, which the players near it hear about.
     BlockEvent(crate::scheduled::BlockEvent),
+}
+
+/// Which entities a block feels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Felt {
+    Anything,
+    /// Players, mobs and armour stands.
+    Living,
+    /// Arrows and tridents.
+    Arrows,
 }
 
 /// What blocks may ask about the entities around them.
 pub trait EntityView {
     /// A detector's search box can contain a cart with no analogue output.
     fn cart_signal(&self, area: &Aabb) -> Option<u8>;
-    /// How many entities' boxes meet `area`. With `living`, only players
-    /// and mobs count.
-    fn count_in(&self, area: &Aabb, living: bool) -> u32;
+    /// The signal of the only item frame in a cell that faces `face`.
+    fn frame_signal(&self, at: BlockPos, face: Direction) -> Option<u8>;
+    /// How many of those entities' boxes meet `area`.
+    fn count_in(&self, area: &Aabb, felt: Felt) -> u32;
     /// A non-spectator strictly inside the radius from the block's lower corner.
     fn player_near(&self, pos: BlockPos, radius: i32) -> bool;
 }
@@ -335,7 +435,10 @@ impl EntityView for () {
     fn cart_signal(&self, _: &Aabb) -> Option<u8> {
         None
     }
-    fn count_in(&self, _: &Aabb, _: bool) -> u32 {
+    fn frame_signal(&self, _: BlockPos, _: Direction) -> Option<u8> {
+        None
+    }
+    fn count_in(&self, _: &Aabb, _: Felt) -> u32 {
         0
     }
     fn player_near(&self, _: BlockPos, _: i32) -> bool {
@@ -363,11 +466,13 @@ pub trait Blocks<W: Host> {
     }
     /// Sets a block and returns the old one, or `None` where blocks can't be set.
     fn set_block(&mut self, pos: BlockPos, state: BlockState) -> Option<BlockState>;
-    /// Live replacements may also release items held by the old block.
+    /// Live replacements may also release items held by the old block. A
+    /// `quiet` one leaves fluids asleep, its own included.
     fn replace_block(
         &mut self,
         pos: BlockPos,
         state: BlockState,
+        _quiet: bool,
         _effects: &mut Vec<Effect<W::Dispense>>,
     ) -> Option<BlockState> {
         self.set_block(pos, state)
@@ -414,9 +519,8 @@ pub struct BlockWorld<'a, W: Host> {
     pub rules: &'a W::Rules,
     changes: &'a mut Changes,
     generating: bool,
-    pub dispensing_meal: bool,
     source: BlockId,
-    entities: Option<&'a W::Entities<'a>>,
+    pub(super) entities: Option<W::Entities<'a>>,
     pub effects: Vec<Effect<W::Dispense>>,
 }
 
@@ -433,7 +537,6 @@ impl<'a, W: Host> BlockWorld<'a, W> {
             rules,
             changes,
             generating: false,
-            dispensing_meal: false,
             source: BlockId(0),
             entities: None,
             effects: Vec::new(),
@@ -441,7 +544,7 @@ impl<'a, W: Host> BlockWorld<'a, W> {
     }
 
     /// Lets blocks that react to entities, such as pressure plates, see them.
-    pub fn with_entities(mut self, entities: &'a W::Entities<'a>) -> Self {
+    pub fn with_entities(mut self, entities: W::Entities<'a>) -> Self {
         self.entities = Some(entities);
         self
     }
@@ -480,20 +583,28 @@ impl<'a, W: Host> BlockWorld<'a, W> {
             || radius > 0
                 && self
                     .entities
+                    .as_ref()
                     .is_some_and(|view| view.player_near(pos, radius))
     }
 
     pub fn cart_signal(&self, at: BlockPos) -> Option<u8> {
         let [x, y, z] = [at.x, at.y, at.z].map(f64::from);
-        self.entities?.cart_signal(&Aabb {
+        self.entities.as_ref()?.cart_signal(&Aabb {
             min: [x + 0.2, y, z + 0.2],
             max: [x + 0.8, y + 0.8, z + 0.8],
         })
     }
 
-    pub fn entities_in(&self, area: &Aabb, living: bool) -> u32 {
+    /// What a comparator facing `face` reads from the frame that hangs in
+    /// this cell and faces the same way. Two of them come to nothing.
+    pub fn frame_signal(&self, at: BlockPos, face: Direction) -> Option<u8> {
+        self.entities.as_ref()?.frame_signal(at, face)
+    }
+
+    pub fn entities_in(&self, area: &Aabb, felt: Felt) -> u32 {
         self.entities
-            .map_or(0, |entities| entities.count_in(area, living))
+            .as_ref()
+            .map_or(0, |entities| entities.count_in(area, felt))
     }
 
     pub fn for_generation(
@@ -605,9 +716,10 @@ impl<'a, W: Host> BlockWorld<'a, W> {
     /// Writes a block as [`Self::set_block`] does, with a limit on how far
     /// the shape updates may ripple.
     pub fn write(&mut self, pos: BlockPos, state: BlockState, flags: u32, budget: u32) -> bool {
+        let quiet = flags & flags::NO_ON_WRITE != 0;
         let Some(old) = match &mut self.world {
-            Access::Live(w) => w.replace_block(pos, state, &mut self.effects),
-            Access::Scratch(p) => p.replace_block(pos, state, &mut self.effects),
+            Access::Live(w) => w.replace_block(pos, state, quiet, &mut self.effects),
+            Access::Scratch(p) => p.replace_block(pos, state, quiet, &mut self.effects),
         }
         .filter(|&old| old != state) else {
             return false;
@@ -618,20 +730,24 @@ impl<'a, W: Host> BlockWorld<'a, W> {
             self.touch();
         }
         self.changes.record(pos, flags & flags::SEND != 0);
-        if self.quench_lava(pos, state, budget) {
+        let reacts = !quiet;
+        if reacts && self.quench_lava(pos, state, budget) {
             return true;
         }
-        if budget > 0 && !state.data().fluid.is_empty() && flags & flags::NOTIFY == 0 {
+        if reacts && budget > 0 && !state.data().fluid.is_empty() && flags & flags::NOTIFY == 0 {
             for direction in fluid::NOTIFY_ORDER {
                 let at = relative(pos, direction);
                 self.quench_lava(at, self.block(at), budget - 1);
             }
         }
         let moved = flags & flags::MOVED != 0;
+        if old.block() != state.block() {
+            (self.behaviour(old).gone)(self, pos);
+        }
         if old.block() != state.block() && (flags & flags::NOTIFY != 0 || moved) {
             (self.behaviour(old).after_replacement)(self, pos, old, moved);
         }
-        if flags & flags::NO_ON_WRITE == 0 {
+        if reacts {
             (self.behaviour(state).on_write)(self, pos, state, old);
         }
         // A block that changed itself again has told its neighbours already.
@@ -665,6 +781,13 @@ impl<'a, W: Host> BlockWorld<'a, W> {
             }
         }
         true
+    }
+
+    /// Puts a barrier where a block is about to go, so nothing around reacts
+    /// to a half finished edit. What was there is lost, contents and all,
+    /// and nobody is told.
+    pub fn set_aside(&mut self, pos: BlockPos) {
+        self.set_block(pos, block::BARRIER, flags::STRICT & !flags::SEND);
     }
 
     /// Tells the six neighbours of `pos` that it changed, in vanilla's
@@ -760,16 +883,41 @@ impl<'a, W: Host> BlockWorld<'a, W> {
         state
     }
 
+    /// As [`Self::shaped_by_neighbours`], with the ticks that asks for. A
+    /// plant put down on nothing breaks on one of them, and an observer set
+    /// down by a piston starts its pulse with one.
+    pub fn settled_by_neighbours(&mut self, pos: BlockPos, mut state: BlockState) -> BlockState {
+        for direction in NEIGHBOUR_ORDER {
+            state = self.reshaped(NeighbourChange {
+                pos,
+                state,
+                direction,
+                neighbour: self.block(relative(pos, direction)),
+            });
+        }
+        state
+    }
+
+    /// What a block becomes on hearing of one neighbour, with any tick it
+    /// asks for. The caller decides whether to write it.
+    pub fn reshaped(&mut self, change: NeighbourChange) -> BlockState {
+        let behaviour = self.behaviour(change.state);
+        (behaviour.schedule_neighbour_ticks)(self, change);
+        (behaviour.reshape)(self, change)
+    }
+
     fn queue(&mut self, update: Update) {
         let updates = &mut self.changes.updates;
         let running = updates.count > 0;
         updates.count += 1;
-        if updates.count <= MAX_CHAINED_UPDATES {
+        if updates.count <= updates.limit {
             if running {
                 updates.added.push(update);
             } else {
                 updates.stack.push(update);
             }
+        } else if updates.dropped.is_none() {
+            updates.dropped = Some(update.pos());
         }
         if !running {
             self.run_updates();
@@ -888,12 +1036,11 @@ impl<'a, W: Host> BlockWorld<'a, W> {
             direction,
             neighbour,
         };
-        let behaviour = self.behaviour(before);
-        (behaviour.schedule_neighbour_ticks)(self, change);
         if flags & flags::NO_RESHAPE != 0 {
+            (self.behaviour(before).schedule_neighbour_ticks)(self, change);
             return;
         }
-        let after = (behaviour.reshape)(self, change);
+        let after = self.reshaped(change);
         if after == before {
             return;
         }
@@ -923,10 +1070,7 @@ impl<'a, W: Host> BlockWorld<'a, W> {
         if state.data().is_air() {
             return false;
         }
-        // Fire goes out quietly.
-        if !self.rules.is_fire(state) {
-            self.level_event(None, LevelEvent::DESTROY_BLOCK, pos, i32::from(state.id()));
-        }
+        self.level_event(None, LevelEvent::DESTROY_BLOCK, pos, i32::from(state.id()));
         self.effects.push(Effect::Drops { pos, state });
         let remains = self.fluid_left_behind(state);
         self.write(pos, remains, flags::DEFAULT, budget)
@@ -1063,6 +1207,12 @@ impl<'a, W: Host> BlockWorld<'a, W> {
         }
     }
 
+    /// Asks for a tick for the block that hears of `change`, which may not
+    /// be in the world yet.
+    pub fn schedule_shape_tick(&mut self, change: NeighbourChange, delay: u32) {
+        self.schedule_tick_as(change.pos, change.state.block(), delay, 0);
+    }
+
     pub fn schedule_fluid(&mut self, pos: BlockPos, fluid: FluidId, delay: u32) {
         self.effects
             .push(Effect::ScheduleFluid { pos, fluid, delay });
@@ -1088,5 +1238,17 @@ impl<'a, W: Host> BlockWorld<'a, W> {
                 global: false,
             },
         });
+    }
+}
+
+#[test]
+fn wires_settle_on_both_sides_of_the_world() {
+    let mut wires = SettledWires::default();
+    for x in [-29_999_999, -1, 0, 1, 29_999_999] {
+        let pos = BlockPos::new(x, -60, 17);
+        let hash = (i64::from(x) * 31 - 60) * 31 + 17;
+        assert_eq!(SettledWires::slot(pos), hash.rem_euclid(256) as usize);
+        wires.settle(pos, wires.clock(), false);
+        assert!(wires.is_settled(pos));
     }
 }

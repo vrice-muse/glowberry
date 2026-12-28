@@ -24,27 +24,33 @@ impl Game {
 
     fn lunge(&mut self, index: usize, weapon: &ItemStack) {
         for (level, effect) in enchantments::effects(weapon, MAIN) {
-            let Action::Lunge { amounts, sounds } = effect.action else {
+            let Action::Lunge {
+                amounts,
+                sounds,
+                playback,
+            } = effect.action
+            else {
                 continue;
             };
-            let [wear, exhaustion, impulse, volume, pitch] = *amounts;
+            let [wear, exhaustion, impulse] = *amounts;
             let context = Living::Player(index).enchantment_context(self);
             if !context.matches(effect.condition, level, &mut Some(&mut self.rng)) {
                 continue;
             }
             let player = &mut self.players[index];
             let [x, z] = player.forward();
-            let force =
-                f64::from(impulse.value(level)) * f64::from(player.pitch).to_radians().cos();
+            let force = f64::from(impulse.value(level).clamp(-256., 256.))
+                * f64::from(player.pitch).to_radians().cos();
             player.add_exhaustion(exhaustion.value(level));
             player.add_motion([x * force, 0., z * force]);
             let pos = player.position;
             self.damage_held_item(index, false, wear.value(level) as u16);
+            let [volume, pitch] = playback.map(|p| p.sample(|| self.rng.next_f32()));
             self.entity_sound_from(
                 enchantments::level_sound(sounds, level),
                 pos,
-                volume.value(level),
-                pitch.value(level),
+                volume,
+                pitch,
                 7,
             );
         }
@@ -74,7 +80,7 @@ impl Game {
         }
     }
 
-    fn spear_attack(&mut self, index: usize, spear: &Spear, active: Option<u16>) {
+    pub(super) fn spear_attack(&mut self, index: usize, spear: &Spear, active: Option<u16>) {
         let player = &self.players[index];
         let weapon = player.inventory.main_hand().clone();
         let base = attack_damage(player, &weapon);
@@ -109,6 +115,12 @@ impl Game {
         let vehicle = player.controls.vehicle;
         hits.retain(|target| {
             if vehicle == target.id(self) {
+                return false;
+            }
+            if let Living::Mob(slot) = *target
+                && player.game_mode != GameMode::Creative
+                && self.entities.mob(slot).flags.invulnerable()
+            {
                 return false;
             }
             let bounds = inflate(target.bounds(self), [spear.margin; 3]);
@@ -168,6 +180,7 @@ impl Game {
                 self.melee_hit(
                     index,
                     victim,
+                    0,
                     DamageKind::Spear,
                     damage,
                     if push { 0.4 } else { 0. },
@@ -182,8 +195,17 @@ impl Game {
                 && push
                 && let Living::Mob(slot) = victim
             {
+                let player = &self.players[index];
+                let blow = Blow {
+                    source: HitSource {
+                        direction: Some([x, z]),
+                        ..HitSource::melee(Some((player.entity_id, player.position)))
+                    },
+                    damage,
+                    extra: 0.,
+                };
                 let strength = 0.4 * victim.resistance_scale(self);
-                if strength > 0.0 {
+                if strength > 0. && !self.launch_mob(slot, &blow) {
                     self.entities
                         .mob_mut(slot)
                         .knockback([x, z], strength, &mut self.rng);
@@ -192,13 +214,13 @@ impl Game {
             if eject {
                 match victim {
                     Living::Player(i) => self.dismount(i),
-                    Living::Mob(_) => self.unseat(id),
+                    Living::Mob(_) | Living::Stand(_) => self.unseat(id),
                 }
             }
             if landed || push || eject {
                 contact += 1;
                 if landed {
-                    self.after_attack(index, victim, &weapon, health);
+                    self.after_attack(index, victim, true, &weapon, health);
                 } else {
                     self.damage_held_item(
                         index,
@@ -244,9 +266,12 @@ impl Game {
     }
 
     fn combat_velocity(&self, target: Living) -> [f64; 3] {
+        // A rolling cube or a pig moving either way takes the same
+        // charge. A player contributes their reported motion.
         match target {
-            Living::Player(i) => self.players[i].known_movement,
-            Living::Mob(slot) => self.entities.mob(slot).vel,
+            Living::Player(index) => self.players[index].known_movement,
+            Living::Mob(_) => [0.; 3],
+            Living::Stand(slot) => self.entities.stand(slot).vel,
         }
     }
 }

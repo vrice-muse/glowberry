@@ -3,7 +3,7 @@
 
 use super::{Game, Mob, Pursuit, Slot, Target, distance_squared};
 use crate::{
-    block::{BlockWorld, DirectionExt, copper, flags, horizontal_facing, relative},
+    block::{DirectionExt, copper, flags, horizontal_facing, relative},
     block_entity::{BlockEntityData, StorageKind, transfer::Container},
     container::is_chest_blocked_by,
     entity::mob::{
@@ -179,7 +179,7 @@ impl Game {
         let Ok(golem) = self.summon(NAME, [x, y, z], tag) else {
             return;
         };
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         if source(replace) {
             for at in [top, pos] {
                 let state = level.block(at);
@@ -269,7 +269,7 @@ impl Game {
             .cloned();
         let held = mob.equipment("mainhand");
         self.stop_sorting(slot);
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         if !level.set_block(at, statue, flags::DEFAULT) {
             return false;
         }
@@ -339,6 +339,8 @@ impl Game {
     }
 
     fn golem_hand(&mut self, slot: Slot, stack: ItemStack) {
+        let old = self.entities.mob(slot).equipment("mainhand");
+        self.gear_event(slot, &old, &stack);
         let mob = self.entities.mob_mut(slot);
         let id = mob.id;
         let extra = Arc::make_mut(mob.extra.get_or_insert_with(Default::default));
@@ -550,7 +552,11 @@ impl Game {
                 };
             }
         } else if near {
-            chest.unpack(&mut self.world);
+            if !chest.unpack(&mut self.world) {
+                self.remember_chest(slot, pos);
+                self.stop_sorting(slot);
+                return None;
+            }
             let first = self.world.open_inventories.open(primary);
             let second = secondary.map(|pos| self.world.open_inventories.open(pos));
             let kind = StorageKind::for_block(state.block()).unwrap();

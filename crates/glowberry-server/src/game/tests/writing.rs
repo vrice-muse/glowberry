@@ -37,7 +37,7 @@ fn reader_level(dir: &TestWorld, game: &Game, level: u8) {
         game.players[1].uuid
     );
     std::fs::write(dir.0.join("ops.json"), ops).unwrap();
-    *game.shared.admin.write().unwrap() = crate::admin::AdminLists::load(&dir.0, false);
+    *game.shared.admin.write().unwrap() = crate::admin::AdminLists::load(&dir.0, false).unwrap();
 }
 
 fn stack(name: &str) -> ItemStack {
@@ -322,12 +322,24 @@ fn place_on_wall(game: &mut Game) {
 #[test]
 fn placing_a_sign_opens_its_editor_even_when_the_wall_gains_a_post() {
     let (_dir, mut game, [mut packets, _]) = readers();
+    while packets.try_recv().is_ok() {}
     place_on_wall(&mut game);
     let editor = encode(&play::OpenSignEditor {
         pos: POS,
         front: true,
     });
-    assert!(std::iter::from_fn(|| packets.try_recv().ok()).any(|body| body == editor));
+    let update = |pos| {
+        encode(&BlockUpdate {
+            pos,
+            state: game.world.block(pos),
+        })
+    };
+    let sign_update = update(POS);
+    let support = update(BlockPos::new(0, 139, 0));
+    let shown: Vec<_> = std::iter::from_fn(|| packets.try_recv().ok())
+        .filter(|body| body == &editor || body == &sign_update || body == &support)
+        .collect();
+    assert_eq!(shown, [sign_update.clone(), editor, support, sign_update]);
     submit(&mut game, 0, true, "welcome");
     assert_eq!(
         sign(&game).faces[1].list("messages").unwrap()[0].as_str(),
@@ -456,4 +468,88 @@ fn edits_keep_filtered_sign_lines_book_pages_and_titles() {
             assert_eq!(title.str("filtered"), Some(""));
         }
     }
+}
+
+#[test]
+fn offhand_stone_places_on_waxed_sign_while_mainhand_does_not() {
+    let (_dir, mut game, _) = readers();
+    let BlockEntityData::Sign(sign) = &mut game.world.block_entity_mut(POS).unwrap().data else {
+        panic!()
+    };
+    sign.waxed = true;
+    let above = BlockPos::new(POS.x, POS.y + 1, POS.z);
+    let hit = |hand, sequence| glowberry_protocol::packets::block::UseItemOn {
+        hand,
+        hit: glowberry_protocol::packets::block::BlockHit {
+            pos: POS,
+            face: Direction::Up,
+            cursor: [0.5, 1.0, 0.5],
+            inside: false,
+            world_border: false,
+        },
+        sequence,
+    };
+
+    game.players[0].inventory.set_slot(OFF_HAND, stack("stone"));
+    game.use_item_on(0, hit(Hand::Main, 1));
+    game.use_item_on(0, hit(Hand::Off, 2));
+    assert_eq!(game.world.block(above), block::STONE);
+
+    game.world.set_block(above, block::AIR);
+    game.players[0]
+        .inventory
+        .set_slot(OFF_HAND, ItemStack::EMPTY);
+    game.players[0]
+        .inventory
+        .set_slot(HOTBAR.start, stack("stone"));
+    game.use_item_on(0, hit(Hand::Main, 3));
+    assert_eq!(game.world.block(above), block::AIR);
+}
+
+#[test]
+fn sign_treatment_check_agrees_with_use_sign_for_filtered_text_and_dead_players() {
+    let (_dir, mut game, _) = readers();
+    let tag = commands::probe_tag(
+        r#"{id:"minecraft:sign",front_text:{messages:["hi","","",""],filtered_messages:["","","",""]}}"#,
+    );
+    game.world
+        .set_block_entity(POS, BlockEntityData::from_nbt(Box::new(tag)));
+    let hit = |hand, sequence| glowberry_protocol::packets::block::UseItemOn {
+        hand,
+        hit: glowberry_protocol::packets::block::BlockHit {
+            pos: POS,
+            face: Direction::Up,
+            cursor: [0.5, 1.0, 0.5],
+            inside: false,
+            world_border: false,
+        },
+        sequence,
+    };
+
+    // With text filtering on, the visible lines are blank, so off-hand dye must
+    // neither dye the sign nor open the editor from the off hand.
+    game.players[0].client.text_filtering = true;
+    game.players[0]
+        .inventory
+        .set_slot(OFF_HAND, stack("red_dye"));
+    game.use_item_on(0, hit(Hand::Off, 1));
+    assert_eq!(
+        sign(&game).faces[1].str("color"),
+        Some("black"),
+        "blank filtered sign must not be dyed"
+    );
+    assert!(
+        game.world.sign_editors.is_empty(),
+        "off-hand click must not open the sign editor"
+    );
+
+    // A dead player cannot treat a sign from the off hand either.
+    game.players[0].client.text_filtering = false;
+    game.players[0].vitals.health = 0.0;
+    game.players[0]
+        .inventory
+        .set_slot(OFF_HAND, stack("honeycomb"));
+    game.use_item_on(0, hit(Hand::Off, 2));
+    assert!(!sign(&game).waxed);
+    assert!(game.world.sign_editors.is_empty());
 }

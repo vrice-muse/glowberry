@@ -87,6 +87,11 @@ second connection loads the same player file before the death check.
 
 ## Player movement and gliding
 
+The `movement-edges` replay starts one block inside each limit so the speed
+check can distinguish a clamped step from an impossible jump. It records
+the final position on foot and in a boat after a report 40 million blocks
+from the origin on each axis, in both directions.
+
 `PlayerProbe.java` runs a stock 26.4 dedicated server offline. Two in-process
 connections play the pilot and the observer. The pilot feeds movement and
 gliding packets to the server. The observer records the tracker’s pose and
@@ -127,6 +132,29 @@ The hovering client is kicked after 81 ticks with flight disabled. The
 [glide bot](../../AGENTS.md) checks the moving client and its observer.
 Azalea simulates gliding and the bot adds the predicted boost for the
 lifetime of the attachment sent by the server.
+
+### Jumps
+
+The `jumps` mode sends the packets of a client that holds jump, walking and
+sprinting. After each packet it records the jump statistic and exhaustion, and
+after each tick whether the server has the player on the ground.
+
+```sh
+work="$(mktemp -d)"
+printf 'level-seed=42\ngenerate-structures=false\nonline-mode=false\n' > "$work/server.properties"
+tools/run-java.sh tools/velocity-probe/PlayerProbe.java "$work" jumps
+GLOWBERRY_JUMP_TRACE="$work/players.txt" cargo test -p glowberry-server --lib jumps_match_vanilla
+```
+
+The courses cover flat ground, a step up, a slab, a low ceiling, Jump Boost,
+slime, honey, soul sand, a puddle, deep water, lava, a ladder and powder snow.
+They also cover creative, flight, spectators, riding and gliding. In the
+`paired` courses two client ticks share a server tick. In the `late` ones some
+ticks have no packet. Vanilla ignores a jump while the server still has the
+player in the air. That happens after a bounce on slime, straight after landing
+from a shallow glide or creative flight, and after some landings in the
+`paired` courses. The `snap` courses land one tick after takeoff, and only the
+first jump counts.
 
 ## Thrown items
 
@@ -180,6 +208,14 @@ the experience orb. Separate casts check hooking a pig and a dropped
 item, the line's distance limit, reeling in over land and the lifetime
 of a hook held against the ground.
 
+The `impact` rows follow five casts at a stone wall for 16 ticks, including
+one starting on the face and one with the hook just touching it.
+They give the initial gap, tick, position, velocity and ground contact.
+The cast from a quarter of a block away reaches the wall on tick three
+and the floor on tick 16.
+The [fixture plots](../mob-probe/README.md#fixture-interactions) cover what
+the hook pulls and what sculk hears when the angler reels it in.
+
 The loot replay uses the actual hook during a bite in open and shallow
 water, in plains and jungle biomes. It gives the fishing table 2,048 seeds
 at each of three luck values and checks the item, stack size, damage,
@@ -216,6 +252,23 @@ The probe uses only the vanilla pack so the trade experiment cannot add
 a loot pool to mineshaft chests. The replay checks eight seeds by slot,
 item and count. It also checks the first activation of summoned and
 loaded command carts with `allow_op_features` absent, false or true.
+
+The `passenger` rows follow stacks on a powered activator rail for eight
+ticks. Each command can see the block the cart below it just placed.
+A player or pig rides the middle cart in two plots. Others kill or move
+the cart or its mount. A cart that comes off before its own place in the
+tick list gets another turn there. The last four plots check furnace fuel,
+hopper activation, the TNT fuse and the spawner delay.
+
+The `sibling` rows check that an earlier passenger can dismount a cart
+or teleport a player before their seat comes up. The cart gets just its
+ordinary turn later that tick. The `riding` rows follow a chest cart on
+a moving cart for five ticks. A passenger can slow a standard cart. On
+improved rails it never blocks its mount, even when placed just ahead
+of it. On the ground both modes allow a push. Neither sends the rider's
+temporary path to viewers. The `unseat` rows measure the fall distance
+a TNT cart builds up on a stationary pig over 80 ticks. It explodes on
+landing in both modes.
 
 ## Boats and rafts
 

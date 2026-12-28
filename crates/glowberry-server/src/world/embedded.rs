@@ -1,9 +1,11 @@
 //! A world folder owned entirely by the host. Only the IO workers see the
 //! working copy. The host can export a checkpoint or take the final save.
 
-#[cfg(test)]
+#[cfg(all(test, feature = "embedded"))]
 pub(crate) use super::storage::save_bytes;
 use super::*;
+#[cfg(all(test, feature = "embedded"))]
+pub(crate) use jobs::HEADER;
 pub(super) mod jobs;
 mod transfer;
 use crate::player_data::Statistics;
@@ -201,6 +203,18 @@ impl Files {
         Ok(files)
     }
 
+    pub(super) fn file(&self, path: &str) -> Option<Vec<u8>> {
+        self.store().files.get(path).cloned()
+    }
+
+    pub(super) fn set_file(&self, path: &str, bytes: Vec<u8>) {
+        self.store().files.insert(path.to_owned(), bytes);
+    }
+
+    pub(super) fn paths(&self) -> Vec<String> {
+        self.store().files.keys().cloned().collect()
+    }
+
     fn root(&self, path: &str) -> Result<Option<Compound>, String> {
         let store = self.store();
         let Some(bytes) = store.files.get(path) else {
@@ -272,7 +286,7 @@ impl Files {
             LevelFile::SavedData(path, data) => self.write_data(path, data),
             LevelFile::CommandStorage(path, data) => self.write_data(&path, data),
             LevelFile::Trader(data) => self.write_data(super::trader::FILE, data),
-            LevelFile::EndFight(data) => self.write_data(end_exit::FILE, *data),
+            LevelFile::EndFight(data) => self.write_data(dragon_fight::FILE, *data),
             LevelFile::Maps(save) => {
                 let dir = maps::DIRECTORY;
                 for id in save.first..=save.last {
@@ -531,9 +545,9 @@ impl World {
     pub(crate) fn embedded(
         config: &Config,
         files: Files,
-        game_rules: GameRules,
+        mut game_rules: GameRules,
     ) -> Result<Self, String> {
-        let (level, terrain, seed, generate_structures, game_rules, clocks, weather) =
+        let (level, generators, game_rules, clocks, weather) =
             if let Some(mut root) = files.root("level.dat")? {
                 let data = root
                     .remove("Data")
@@ -551,12 +565,11 @@ impl World {
                         .ok_or_else(|| format!("missing {SETTINGS}"))?,
                     data_version: WORLD_VERSION,
                 };
-                let (terrain, seed) = saved_terrain(dir, &settings)?;
+                let generators = Generators::saved(&settings)
+                    .map_err(|e| format!("can't open {}: {e}", dir.display()))?;
                 (
                     level,
-                    terrain,
-                    seed,
-                    settings.generates_structures(),
+                    generators,
                     match files.data(RULES)? {
                         Some(data) => GameRules {
                             data,
@@ -581,31 +594,39 @@ impl World {
                     return Err("missing level.dat".into());
                 }
                 let seed = config.seed.expect("embedded seed");
-                let (terrain, settings, spawn) = new_terrain(config, seed);
+                let (generators, settings) = new_generators(config, seed)?;
+                let level = generators.new_level("world", config, &settings);
                 files.write_data(SETTINGS, settings.data);
-                let mut level = LevelData::new("world", VERSION_NAME, WORLD_VERSION, spawn);
-                level.set_difficulty(config.difficulty);
+                let mut clocks = WorldClocks::new(WORLD_VERSION);
+                if generators.is_debug() {
+                    debug::stand_still(&mut game_rules, &mut clocks);
+                }
                 (
                     level,
-                    terrain,
-                    seed,
-                    config.generate_structures,
+                    generators,
                     game_rules,
-                    WorldClocks::new(WORLD_VERSION),
+                    clocks,
                     WeatherData::new(WORLD_VERSION),
                 )
             };
+        let Generators {
+            terrain,
+            sources,
+            seed,
+            structures,
+        } = generators;
         Self::in_memory(
             files,
             Dimension::Overworld,
             terrain,
+            seed,
             Arc::new(MobRegistry::vanilla()),
             Arc::new(crate::block::Rules::vanilla()),
+            Homes::new(Dimension::Overworld),
         )
         .with_level(
             level,
-            seed,
-            generate_structures,
+            (sources, seed, structures),
             game_rules,
             (clocks, weather),
             config.max_world_size,
@@ -615,8 +636,7 @@ impl World {
     fn with_level(
         mut self,
         level: LevelData,
-        seed: i64,
-        generate_structures: bool,
+        (sources, seed, generate_structures): (preset::Sources, i64, bool),
         game_rules: GameRules,
         (clocks, weather): (WorldClocks, WeatherData),
         max_world_size: i32,
@@ -627,19 +647,33 @@ impl World {
         self.time = level.time();
         let (sequences, save_sequences) =
             sequences::load(self.io.files().expect("inline IO").data(sequences::FILE));
+        let (clocks, clocks_extra) = Self::load_clock_states(clocks);
+        let overworld_clock_id = Dimension::Overworld
+            .default_clock_id()
+            .expect("overworld has default clock") as usize;
         self.state = Some(Box::new(LevelState {
             improved_carts: crate::packs::improved_carts(&level),
             seed,
             spawn,
-            flat: self.overworld.is_none(),
+            flat: sources[0].is_flat(),
+            debug: sources[0] == Source::Debug,
+            bonus_chest: bonus_chest::planned(&level),
+            others: preset::others(sources),
             generate_structures,
             #[cfg(not(target_arch = "wasm32"))]
             worldgen_threads: 0,
             fluid_sources: fluid::Sources::from_rules(&game_rules),
             game_rules,
-            sky_darken: sky::darken(clocks.overworld_ticks(), rain_level, thunder_level),
+            sky_darken: sky::darken(
+                clocks[overworld_clock_id].total_ticks,
+                rain_level,
+                thunder_level,
+            ),
             clocks,
+            clocks_extra,
+            overworld_clock_id,
             weather,
+            structures: structures::Shelf::new(self.io.requests()),
             storage: {
                 let files = self.io.files().expect("inline IO");
                 let names: Vec<_> = files
@@ -667,12 +701,27 @@ impl World {
                     .expect("inline IO")
                     .data(super::trader::FILE),
             ),
+            schedule: super::schedule::Schedule::load(
+                self.io
+                    .files()
+                    .expect("inline IO")
+                    .data(super::schedule::FILE),
+            ),
+            // An embedded world has no packs.
+            functions: Default::default(),
             rain_level,
             thunder_level,
             players_read: Vec::new(),
             sequences,
             save_sequences,
             sequences_changed: false,
+            held_sequences: Default::default(),
+            stopwatches: super::stopwatches::Stopwatches::load(
+                self.io
+                    .files()
+                    .expect("inline IO")
+                    .data(super::stopwatches::FILE),
+            ),
             maps: Maps::new(
                 self.io
                     .files()
@@ -690,22 +739,35 @@ impl World {
             _lock: None,
             level,
             packs: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            mods: Path::new(crate::packs::MODS_DIR).into(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pack_entries: None,
         }));
         self.difficulty_changed(self.difficulty());
         Ok(self)
+    }
+
+    pub(super) fn embedded_forced(files: &Files, dimension: Dimension) -> forced::Forced {
+        files
+            .data(&dimension_path(dimension, forced::FILE))
+            .ok()
+            .flatten()
+            .map(|data| forced::Forced::decode(&data))
+            .unwrap_or_default()
     }
 
     pub(super) fn in_memory(
         files: Files,
         dimension: Dimension,
         terrain: Terrain,
+        seed: i64,
         mobs: Arc<MobRegistry>,
         rules: Arc<crate::block::Rules>,
+        homes: Homes,
     ) -> Self {
-        let overworld = match &terrain {
-            Terrain::Normal(generator) => Some(generator.clone()),
-            _ => None,
-        };
+        let overworld = terrain.overworld();
+        let sea_level = terrain.sea_level();
         let staged = terrain.staged();
         let portals = files
             .root(&dimension_path(dimension, "data/glowberry/portals.dat"))
@@ -719,18 +781,23 @@ impl World {
             .flatten()
             .map(|data| lodestones::Lodestones::decode(&data))
             .unwrap_or_default();
+        let forced = Self::embedded_forced(&files, dimension);
         let claims = files
             .data(&dimension_path(dimension, claims::FILE))
             .ok()
             .flatten()
             .map(|data| claims::Claims::decode(&data))
             .unwrap_or_default();
-        let exit = if dimension == Dimension::End {
-            end_exit::Exit::load(files.data(end_exit::FILE))
-        } else {
-            end_exit::Exit::IDLE
-        };
-        let io = Io::in_memory(files, dimension, terrain, mobs.clone());
+        let raids = files
+            .data(&dimension_path(dimension, raids::FILE))
+            .ok()
+            .flatten()
+            .map(|data| raids::Raids::decode(&data))
+            .unwrap_or_default();
+        let fight = (dimension == Dimension::End)
+            .then(|| Fight::load(files.data(dragon_fight::FILE), seed))
+            .flatten();
+        let io = Io::in_memory(files, dimension, terrain, seed, mobs.clone(), homes.clone());
         let mut world = Self::empty(
             dimension,
             #[cfg(not(target_arch = "wasm32"))]
@@ -739,12 +806,16 @@ impl World {
             mobs,
             rules,
             portals,
+            homes,
         );
         world.claims = claims;
+        world.raids = raids;
         world.lodestones = lodestones;
-        world.end_exit = exit;
+        world.forced = forced;
+        world.fight = fight;
         world.overworld = overworld;
         world.staged = staged;
+        world.sea_level = sea_level;
         world
     }
 }

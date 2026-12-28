@@ -6,7 +6,7 @@ Run from the repository root with Java 25 and the server jar downloaded by
 ```sh
 work="$(mktemp -d)"
 tools/run-java.sh tools/storage-probe/StorageProbe.java "$work"
-GLOWBERRY_STORAGE_PROBE="$work/vanilla.tsv" cargo test -p glowberry-server storage_matches_vanilla
+GLOWBERRY_STORAGE_PROBE="$work/vanilla.tsv" cargo test -p glowberry-server --lib storage_matches_vanilla
 ```
 
 For each copper pairing the player places the second chest by hand. The
@@ -146,9 +146,11 @@ GLOWBERRY_PROBE_WORK="$work/structures" tools/structure-probe/places.sh "$work" 
 tools/run-java.sh tools/storage-probe/StorageProbe.java "$work/brush" archaeology "$work/place/ruin_warm_large_8.txt"
 tools/run-java.sh tools/storage-probe/StorageProbe.java "$work/extra" archextra
 tools/run-java.sh tools/storage-probe/StorageProbe.java "$work/pots" potproj
+tools/run-java.sh tools/storage-probe/StorageProbe.java "$work/potdrops" potdrops
 GLOWBERRY_STRUCTURE_PROBE="$work" cargo test -p glowberry-structures --test place
 GLOWBERRY_BRUSH_TRACE="$work/brush/vanilla.tsv" GLOWBERRY_BRUSH_EXTRA="$work/extra/vanilla.tsv" \
-  GLOWBERRY_POT_TRACE="$work/pots/vanilla.tsv" cargo test -p glowberry-server --lib game::tests::archaeology
+  GLOWBERRY_POT_TRACE="$work/pots/vanilla.tsv" GLOWBERRY_POT_DROPS_TRACE="$work/potdrops/vanilla.tsv" \
+  cargo test -p glowberry-server --lib game::tests::archaeology
 ```
 
 The structure placement replay checks the generated loot table and seed
@@ -171,7 +173,8 @@ fall on tick 31. The falling entity carries no loot.
 
 The projectile plot fires every supported type at a fresh pot with
 `projectiles_can_break_blocks` on and off. The large fireball has zero
-blast power to isolate the impact. A blaze owns the next two shots with
+blast power to isolate the impact. A wither skull still blows up the pot
+with the rule off. A blaze owns the next two shots with
 `mob_griefing` on and off. A player throws snowballs in survival and
 adventure with mob griefing disabled. The last plots place a filled pot from item
 components, explode it and check a comparator beside an unopened loot pot.
@@ -210,3 +213,10 @@ slot count, ten properties and slot changes including the preview after the
 hotbar. The recording also shows the saved grid over ten ticks of power.
 The [redstone probe](../redstone-probe/README.md#crafters) compares saved
 values and the order of block changes through a reload.
+
+## Data carried by placed items
+
+The [placement plots](../mob-probe/README.md#placement-and-contact) use
+the mob probe's two clients to record placement in creative and survival,
+including a dispenser placing shulker boxes. Replay with
+`GLOWBERRY_PLACED_TRACE` pointing to the folder containing all three recordings.

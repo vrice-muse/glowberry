@@ -73,7 +73,7 @@ fn objectives(game: &mut Game, i: Sender, mut r: Cursor<'_>) -> ResultOf {
                 "commands.scoreboard.objectives.add.success",
                 [title(&n).into()],
             );
-            game.world.board_mut().objectives.push(n);
+            game.world.board_mut().add_objective(n);
             game.watch_added(c);
         }
         "remove" => {
@@ -224,7 +224,11 @@ fn objectives(game: &mut Game, i: Sender, mut r: Cursor<'_>) -> ResultOf {
                 game,
                 i,
                 format!("commands.scoreboard.objectives.modify.{suffix}"),
-                [label(&b.objectives[id]).into()],
+                if field == "display_auto_update" {
+                    vec![key.to_owned().into(), title(&b.objectives[id]).into()]
+                } else {
+                    vec![label(&b.objectives[id]).into()]
+                },
             )
         }
         _ => return Err(syntax()),
@@ -241,7 +245,12 @@ pub(in crate::game::commands) fn value_changed(game: &mut Game, name: &str, id: 
         let display = game
             .all_players()
             .find(|p| p.name == name)
-            .map(|p| display_name(board, p).to_nbt());
+            .map(|p| display_name(board, p))
+            .or_else(|| {
+                entity_holder(game, name)
+                    .map(|(entities, slot)| entity_display_name(board, entities, slot))
+            })
+            .map(automatic_name);
         if let Some(display) = display {
             game.world
                 .board_mut()
@@ -262,6 +271,7 @@ fn sync(game: &Game, name: &str, id: usize) {
     }
 }
 pub(super) fn trigger(game: &mut Game, i: Sender, ctx: &Context<'_>) -> ResultOf {
+    let name = game.players[i.player()?].name.clone();
     let mut r = args(ctx);
     let key = r.token();
     let b = game.world.board();
@@ -269,7 +279,6 @@ pub(super) fn trigger(game: &mut Game, i: Sender, ctx: &Context<'_>) -> ResultOf
     if criterion(&b.objectives[id]) != "trigger" {
         return Err(CommandError::new("commands.trigger.failed.invalid"));
     }
-    let name = game.players[i.player()?].name.clone();
     let score = b
         .score(&name, id)
         .filter(|s| s.enabled)
@@ -425,7 +434,7 @@ fn players(game: &mut Game, i: Sender, mut r: Cursor<'_>, ctx: &Context<'_>) -> 
         let s = b.score(&names[0], id).ok_or_else(|| {
             CommandError::with_args(
                 "commands.scoreboard.players.get.null",
-                [label.clone(), who.clone()],
+                [key.to_owned().into(), who.clone()],
                 None,
             )
         })?;

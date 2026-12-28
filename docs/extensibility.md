@@ -3,7 +3,7 @@
 Glowberry supports WASM plugins and compiled Rust mods for vanilla clients. Section 7 lists what the wider APIs still need.
 
 - **Plugins** react to events and act through a narrow API. They are untrusted, sandboxed, capped and hot reloadable. Vanilla clients connect unchanged.
-- **Mods** are trusted Rust crates in `mods/`. Glowberry builds a server with them linked in. The first mod API lets them react to player block breaks, and their data can add recipes and change supported tags, loot and world generation.
+- **Mods** are trusted Rust crates in `mods/`. Glowberry builds a server with them linked in. The mod API lets them react to player block breaks and nearby game events, and their data can add recipes and change supported tags, loot and world generation.
 
 ## 1. Recommendations
 
@@ -141,6 +141,14 @@ Glowberry checks the manifest before compiling. Optional `depends` entries map m
 ### Registration
 
 A mod exports `pub static MOD: glowberry_mod_api::Mod`. Its registration function can look up tags by registry and name and install a block break handler. Handlers run on the game thread after a successful player break, in registration order. The action exposes sneaking, the held item's tags and the world blocks. Extra breaks use normal protection, block updates, drops and wear. They stop before breaking the player's tool and run without re-entering the handlers. [Timber](../examples/mods/timber) shows the API and a recipe with an item tag.
+
+`Registrar::listen` takes a block id by name, a radius from 1 to 16 blocks
+and a callback. Each matching block hears events within that radius, measured
+between block centres. The callback gets the listener position and state,
+the event name, the exact source coordinates, whether the source was sneaking
+and any affected block state. It runs on the game thread before sensor
+filters such as wool occlusion. `Registrar::vibration` assigns an existing
+game event a sensor frequency from 1 to 15. The last registration wins.
 
 ### Planned registration and events
 
@@ -315,59 +323,97 @@ Mods depend on `glowberry-mod-api` and nothing else of ours. It holds `Mod`, `Re
 
 Vanilla loads its data pack and the world's `datapacks/` at startup. Glowberry bakes vanilla's pack, and the content of compiled mods, into the content cache's images at first run: the 30 MB of JSON becomes file pages that are resident only where touched. Facts stay in rodata.
 
-Packs in `mods/` and in the world's `datapacks/`, as directories or `.zip` files, can supply crafting, brewing, stonecutting and smithing recipes. Glowberry reads the enabled packs under the world lock and bakes these recipes over the compiled data at startup. The recipe paths and contents contribute to the image key. Recipes can use items, tags and trim patterns known to the build. Brewing accepts lists of bottles, base potions and reagents, including item tags for bottles and reagents. The finished stack takes its components from the recipe. Unsupported brewing predicates are skipped with a warning. Stonecutting and transform results accept an item and count. Transforms carry the base stack’s components across. Stonecutting and smithing reject explicit result component patches. Crafting accepts names, enchantments, damage, maximum durability, repair cost, dye colour, map id and suspicious stew effects. Unsupported crafting patches stop the bake with the recipe id. Startup discovery may allocate temporary paths and lists. A packless server retains no pack entries or overlay heap, and discovery leaves the baked resource hashes untouched.
+Packs in `mods/` and in the world's `datapacks/`, as directories or `.zip` files, can supply tags, recipes, advancements, functions, loot tables, predicates, item modifiers, number providers and merchant trades. Glowberry reads the enabled packs under the world lock at startup and again on `/reload`, and builds the tables they change in memory over the baked ones (`glowberry_data::reload`). Recipes can use items, tags and trim patterns known at startup. Brewing accepts lists of bottles, base potions and reagents, including item tags for bottles and reagents. The finished stack takes its components from the recipe. Unsupported brewing predicates are skipped with a warning. Stonecutting and transform results accept an item and count. Transforms carry the base stack’s components across. Stonecutting and smithing reject explicit result component patches. Crafting accepts names, enchantments, damage, maximum durability, repair cost, dye colour, map id and suspicious stew effects. Unsupported crafting patches are an error that names the recipe. Startup discovery may allocate temporary paths and lists. A packless server retains no pack entries or overlay heap.
 
-**Order.** Baked vanilla and compiled mods go first, followed by packs in `mods/` by file name. These apply to every world and stay out of `level.dat` (ids `mods/<name>`). The world's packs (ids `file/<name>`, as vanilla) follow in the order of `Data.DataPacks.Enabled`, with newly found packs appended in Java's UTF-16 id order. `Disabled` is honoured. After missing packs are resolved, startup requires vanilla at the bottom of the effective selection. If the selection is empty, vanilla's fallback applies and an explicit disable stays in `level.dat`. An explicitly enabled ZIP the server cannot inspect stops startup before the lists can be rewritten.
+**Order.** Baked vanilla and compiled mods go first, followed by packs in `mods/` by file name. These apply to every world and stay out of `level.dat` (ids `mods/<name>`). The world's packs (ids `file/<name>`, as vanilla) follow in the order of `Data.DataPacks.Enabled`, with newly found packs appended in Java's UTF-16 id order. `Disabled` is honoured. A pack may sit below vanilla's own, and then vanilla's files win. If the selection is empty, vanilla's fallback applies and an explicit disable stays in `level.dat`. An explicitly enabled ZIP the server cannot inspect stops startup before the lists can be rewritten.
 
-**`pack.mcmeta`** follows vanilla's format. The data format is the generated `DATA_PACK_VERSION` (129.0 in 26.4). A pack gives `min_format` and `max_format`. `supported_formats` is the legacy range field. A newer pack may still give an in-range `pack_format`. A pack outside the range still loads and is labelled incompatible, as on a vanilla dedicated server. Overlay directories apply when their range holds the current format, with later entries taking priority. In vanilla, `filter.block` hides files of the packs below when any pattern matches a substring of the namespace and any pattern matches a substring of the path. Packs that request a known experiment stay off. Unknown feature flags invalidate the metadata.
+**`pack.mcmeta`** follows vanilla's format. The data format is the generated `DATA_PACK_VERSION` (129.0 in 26.4). A pack gives `min_format` and `max_format`. `supported_formats` is the legacy range field. A newer pack may still give an in-range `pack_format`. A pack outside the range still loads and is labelled incompatible, as on a vanilla dedicated server. Overlay directories apply when their range holds the current format, with later entries taking priority. `filter.block` hides files of the packs below when any pattern matches a substring of the namespace and any pattern matches a substring of the path. A pattern can compile to 1 MiB at most and runs in time proportional to the path. Packs that request a known experiment stay off. Unknown feature flags invalidate the metadata.
 
 Discovery rejects symbolic links in directory packs. The ZIP reader supports stored and deflated metadata, including ZIP64 and streamed entries. The central directory is limited to 32 MiB. Metadata is limited to 1 MiB after decoding and 2 MiB compressed.
 
-**`/datapack list`** shows the startup selection and the packs that were available then. Restart to pick up changes on disk. Pack title and description hover text is deferred.
+**`/reload` and `/datapack`** follow [recordings of vanilla](../tools/datapack-probe/README.md#reloads). A thread reads the packs and builds every table while the game ticks on, then the game thread swaps them in between two ticks, saves the pack lists with the next `level.dat` and sends everybody the tags, recipes, recipe book and advancements, whether or not they changed. `#minecraft:load` runs in the next functions phase. A pack that doesn't load changes nothing, and the reason goes to whoever asked as well as to the log. Requests queue and run in the order given. As in vanilla, `/reload` and `/datapack list` see new packs, `/reload` turns them on, and `enable` and `disable` only know the packs those have seen. `/datapack create` needs level 4. Pack title and description hover text is deferred.
+
+It differs from vanilla in these ways:
+
+- Vanilla stops its tick for a reload. Here the command waits, as `/locate` does, and so does the rest of its function. Commands given after it don't, so they still see the old data.
+- Vanilla's own pack can't be turned off. A pack in `mods/` is always on and sits right above it.
+- A pack that breaks the rules in the table below fails the reload.
+- Progress in an advancement that goes away is kept and comes back with it. Vanilla forgets it.
+- Block transformers and anything in a compiled mod need a restart. `/reload` says so when a pack changes the former.
+
+**Functions.** `/function`, `/return`, `/schedule`, `execute if|unless function` and the `#minecraft:load` and `#minecraft:tick` tags follow recordings of vanilla. `commands/functions/library.rs` keeps every name and distinct line once in one string, and running a line parses it again. That trades time for memory: parsed arguments would take hundreds of bytes a line. A server whose packs have no functions keeps nothing and ticks nothing. `commands/run.rs` carries out every command that can lead to a function, from a stack on the heap, so endless recursion ends at `max_command_sequence_length`. A run stops, as vanilla's does, once ten million entries wait in it. It also stops once they take 64 MiB, which vanilla doesn't limit. Command blocks can start there too. `/schedule` saves to `data/minecraft/scheduled_events.dat` as vanilla does.
+
+A command that waits, such as `/locate`, holds up the rest of its function and whatever called it. Vanilla stops its whole tick instead, so there nothing else runs in between. If the server stops before the command finishes, the rest of the function is lost. A scheduled function is saved until it finishes and starts again from the top. A function that is running finishes with the text it started with, and one that is scheduled runs the text there is when its time comes.
+
+**Loot tables, predicates, item modifiers and number providers.** These follow [recordings of vanilla](../tools/datapack-probe/README.md#loot-tables-predicates-and-item-modifiers). `glowberry_data::definitions` keeps the packs' files as text beside the baked tables. Vanilla's own loot tables stay baked records, so a block or mob whose table no pack replaces rolls as it does without packs. The first use of a pack's file reads it into closures in `game/tables.rs`, and the next swap drops them. A chest or a function that waits rolls the tables in force when it carries on. A saved chest whose table has gone opens empty, as in vanilla.
+
+Like vanilla's, a reload fails for any file here that doesn't parse, for a reference to something that isn't there and for files that lead back to themselves. It also fails for what Glowberry can't do yet, and the message names it: the `environment_attribute` provider and check, a fluid's `state`, entity components other than `custom_name`, `custom_data` and the variants, and text in a modifier that uses a selector other than `@s` or an entity's NBT. A file may nest 128 levels deep, where vanilla takes 255.
+
+One roll can take 200,000 steps and give 8,192 stacks, and all the rolls of a tick share a million steps. Making a stack takes 20 of them. Lists, texts and item data count by their size. Vanilla has no such limit, so the log says when a pack reaches one, once for each set of packs.
+
+Being stopped never costs anybody anything. A modifier leaves the item as it was and the command fails. A container keeps its table and stays shut until a later try gets through, and a vault keeps its key and a pot its item. Hoppers and other machines wait a second before they try again, or until the packs or the table change. If the table used all the steps one roll can have, they leave it until the packs change. A player who opens the container always gets another try. What can't wait, such as a broken block, a dead mob or a catch, gives what vanilla's own table does, or nothing if vanilla has no table by that name. So ordinary drops still come in a tick whose steps are gone.
+
+**Merchant trades.** On [vanilla 26.4](../tools/datapack-probe/README.md#merchant-trades), `villager_trade` and `trade_set` entries load at startup. A set can list trade ids or name a tag. To extend a level, add ids to its `tags/villager_trade` file. To empty it, replace the tag with an empty list. These tags reload. If a set's tag disappears on reload it keeps the last list. A villager keeps the offers it has already rolled, even after a restart without the pack. Only future rolls see a change.
+
+A changed set refers to the same baked offers as before wherever it can. A pack's own offers use the loot evaluator for inline predicates, item modifiers and number providers. Vanilla cannot look up a named item modifier while reading a trade. Glowberry rejects named loot definitions in trades, new sets that no merchant uses, and unsupported fields with the file name. Villagers can still draw baked map trades and search on a worker. Wandering traders cannot wait for a map search. A pack cannot yet define its own map search or apply extra enchantment costs.
+
+Trade and set files together have a limit of 4,096 entries and 8 MiB. Trade tags have 4,096 files, 4 MiB and 65,536 nested member visits. Each file has 64 KiB and a path of up to 512 bytes, with 32 levels of nesting for a trade. Each set can offer up to 32 trades from 256 candidates. Items with components in one offer can take up to 8 KiB together after modifiers. Changed sets share the loot step limits. A stopped draw leaves existing offers alone and can be tried again.
 
 **What a pack may change, and what happens otherwise.** A pack cannot add blocks, items or entity types. Glowberry reports pack content as follows.
 
 | Content | Action |
 | --- | --- |
-| `worldgen/**`, `dimension/**`, `dimension_type/**`, a `minecraft:` structure template | Startup error. Vanilla terrain generated into such a world leaves permanent seams |
-| Worldgen or dimension tags, and edits to vanilla block or fluid tags | Startup error while generation still uses baked tag data |
-| A world whose `enabled_features` is more than `minecraft:vanilla` | Startup error |
-| A filter that might hide world generation resources | Startup error. Broad patterns are treated conservatively |
-| Vanilla crafting serializers, `minecraft:stonecutting`, `minecraft:smithing_transform` and `minecraft:smithing_trim` under `data/<namespace>/recipe/` | Baked in pack order at startup. Later definitions of an id take priority |
-| Advancements under `data/<namespace>/advancement/` | Baked at startup with the recipes. Only implemented gameplay events fire. Function rewards need function support |
+| `worldgen/**`, `dimension/**`, `dimension_type/**`, a `minecraft:` structure template | Error. Vanilla terrain generated into such a world leaves permanent seams |
+| Worldgen or dimension tags, and edits to vanilla block or fluid tags | Error, since generation reads some of them |
+| Any other tag, including new block and fluid tags | Applied, with `replace`, nested and optional entries |
+| A world whose `enabled_features` is more than `minecraft:vanilla` | Error |
+| A filter that might hide world generation resources | Error. Broad patterns are treated conservatively |
+| Vanilla crafting serializers, `minecraft:stonecutting`, `minecraft:smithing_transform` and `minecraft:smithing_trim` under `data/<namespace>/recipe/` | Applied in pack order. Later definitions of an id take priority |
+| Advancements under `data/<namespace>/advancement/` | Applied with the recipes. Only implemented gameplay events fire. A function reward runs once the command, packet or dimension tick that earned it is done |
+| Functions under `data/<namespace>/function/` and tags under `tags/function/` | Checked and kept as text. A function with a line that doesn't parse is logged and left out, as is a tag that requires it |
+| Loot tables, predicates, item modifiers and number providers | Applied in pack order. One that doesn't load, or asks for what isn't supported, is an error that names it |
+| `villager_trade` and `trade_set` | Applied at startup in pack order, including the three wandering trader sets. Changing entries needs a restart |
+| `tags/villager_trade` | Applied at startup and on reload. A required reference that cannot resolve is an error |
+| `tags/trade_set` | Warning per file. Merchants choose a set by name |
 | Other changes to vanilla resources that Glowberry cannot apply yet | Warning per file, or once for an unsupported filter section |
-| New resources of a kind Glowberry doesn't load yet (functions and predicates) | One line per pack with counts per kind |
+| New resources of a kind Glowberry doesn't load yet | One line per pack with counts per kind |
+| `data/minecraft/block_transformer/` | Applied at startup only |
 | Pre-1.21 directory names such as `recipes/` or `tags/blocks/` | One line per pack. Vanilla skips these directories too |
 
-The refusal and reporting policy lives in `packs::policy`. The build bakes a sorted table of hashes of vanilla's and the mods' resource paths for the report to consult when it scans a pack, or a pack that overrides a mod's recipe would look like a new resource.
+An error stops the world opening at startup and fails a `/reload`. The refusal and reporting policy lives in `packs::policy`. The build bakes a sorted table of hashes of vanilla's and the mods' resource paths for the report to consult when it scans a pack, or a pack that overrides a mod's recipe would look like a new resource.
 
 **Storage.** Baked ids never move.
 
-- One immutable generation holds every table a pack can change. A single atomic pointer leads to it and starts out pointing at rodata. A pack swaps in a leaked generation that still points at rodata for everything it left alone, so every table stays `&'static` and no reader changes shape. Leaked entries are deduplicated by their resolved content: a reload that changes nothing leaks nothing.
-- Tags are read through `TagKey`, a registry and an index, with a generated const per vanilla tag. `ids()` gives the members in vanilla's order, which is what the client receives and what worldgen indexes into; `contains()` searches a sorted copy. No reader caches a slice, so a reload reaches all of them. Two tables are worked out from tags at startup, the bubble column bases in `Rules` and the pathfinding surfaces, and a reload rebuilds them. From stage 3 the data image also holds each tag's unflattened definition, read only when a pack touches that registry: a pack that adds to `#minecraft:logs` changes every tag that refers to it. The overlay never goes back to the jar or the mod data, since in a mod build the definition is the jar plus the mod layers, and a server without the jar could not `/reload`.
-- Tag files stack bottom to top, `replace` clears what lower packs gave, references expand in place and the first occurrence wins. A missing optional reference is skipped. A tag with a missing required reference is dropped and logged, and is absent from the wire; a tag a pack empties is present and empty.
-- Recipes and loot tables: the baked slice, a list of baked entries a pack hid, and the pack's own entries, compiled by the same code the build script uses. Recipe displays a pack adds take ids after the baked ones; an override whose displays change retires its baked ids.
+- One immutable generation holds every table a pack can change. A single atomic pointer leads to it and starts out pointing at rodata. A pack swaps in a leaked generation that still points at rodata for everything it left alone, so every table stays `&'static` and no reader changes shape. Leaked tables are found again by their content, so a reload that changes nothing keeps nothing, and nor does going back to an earlier set of packs. Each new set of recipes and advancements takes about 0.9 MB. The next generation is built as owned data and only leaked once nothing more can fail, so a set of packs that is refused takes no memory and no tag indices. At 128 MiB `/reload` refuses more until a restart.
+- Tags are read through `TagKey`, a registry and an index, with a generated const per vanilla tag. `ids()` gives the members in vanilla's order, which is what the client receives and what worldgen indexes into; `contains()` searches a sorted copy. No reader caches a slice, so a reload reaches all of them. Two tables are worked out from vanilla's block tags at startup, the bubble column bases in `Rules` and the pathfinding surfaces. No pack may change those tags yet. The data image also holds the source files of vanilla's tags, recipes and advancements, read only when a pack changes them: a pack that adds to `#minecraft:logs` changes every tag that refers to it. The overlay never goes back to the jar or the mod data, since in a mod build the definition is the jar plus the mod layers, and a server without the jar could not `/reload`.
+- Tag files stack bottom to top, `replace` clears what lower packs gave, references expand in place and the first occurrence wins. A file that isn't JSON is logged and skipped. A missing optional reference is skipped. A missing required reference in a tag for an extensible synced registry stops the load. Other broken tags are logged and dropped. A tag a pack empties is present and empty.
+- Recipes and advancements: the bakers run again over vanilla's files and the packs' together. Books and progress are renumbered by name. A recipe a player knows that goes away is still saved.
 - Synced registries: pack entries append after the baked ones and overrides keep their id. Each registry's entries go through its own network projection, since a malformed entry would disconnect every client. A filter that hides a baked entry stops startup.
 
 **Wire.** The known pack offer stays `minecraft:core`. The client numbers a registry's entries in the order they arrive, so appended entries get the ids Glowberry uses and stock ids are unchanged. An entry goes without contents only when it is baked, not overridden, and the client echoed the offer exactly. A vanilla server would sort pack entries in among its own; the client doesn't depend on that, and matching it would end copy encoding of chunks.
 
-**`/reload`** rediscovers packs and rebuilds tags, recipes and loot on a worker thread. The game thread waits for running worldgen jobs, swaps the generation at a tick boundary, resends tags, recipes and each player's recipe book, and writes the pack lists to `level.dat`. A failed reload changes nothing. A player who configured against the old generation is sent the new tags on joining. Synced registry entries and worldgen wait for a restart, as in vanilla.
+A player who was configured before a reload and joins after it is sent the new tags on joining. Generation reads none of the tags a pack may change, so its jobs carry on through a swap. Registry entries load at startup. A reload that changes them asks for a restart. A new tag referring to an entry that is not loaded yet can prevent the reload. A tag needed by an existing entry stays available empty if its pack is disabled.
 
-**Worldgen packs** are deferred. Terrain and features already parse vanilla's JSON when a generator is built, so an override is a merge before parsing, but the parsers trust their input, types vanilla doesn't use aren't written, biome placement is baked from the generator's report, and structures are static tables with hand-written pieces. Function rewards still need a command VM.
+Packs can add or replace chat types, damage types, enchantments, armour trim materials and patterns, banner patterns, jukebox songs, instruments, painting variants, dialogs and animal variants and sounds. Only the data image is baked again. Missing entries stay in saved items and mobs. Paintings with a missing variant stay saved until the pack returns. World generation picks animal variants by biome without testing structures or moon brightness. Stock wolves and cats keep their default voice.
+
+Each registry holds up to 4,096 entries, or 256 for variants. Each registry allows 4,096 spawn condition tests and 1 MiB of network NBT from packs. The enchantments together can have up to 16,384 steps, 256 actions and eight explosions or disks. Unsupported enchantment effects and conditions stop the load and name their file.
+
+**Worldgen packs** are deferred. Terrain and features already parse vanilla's JSON when a generator is built, so an override is a merge before parsing, but the parsers trust their input, types vanilla doesn't use aren't written, biome placement is baked from the generator's report, and structures are static tables with hand-written pieces.
 
 RAM: a pack costs roughly its compact size, a few hundred bytes per recipe or loot table and two bytes per tag member in each order. The risk is the transient parse, so files are parsed one at a time and the heap is trimmed afterwards.
 
-Built so far: stages 1 and 2. The stages:
+Stages 1 to 8 are implemented. The stages:
 
 | # | Stage | Proven by |
 | --- | --- | --- |
 | 1 | Find packs, read `pack.mcmeta`, select from and write back to `level.dat`, report what is ignored, `/datapack list` | Fixture packs built in the tests |
 | 2 | Tag keys and vanilla's member order | `tools/datapack-probe` tag dump from vanilla |
-| 3 | Tags from packs at startup | Probe fixtures, `/fill` with a pack tag, a wire test |
-| 4 | `/reload`, `/datapack enable` and `disable` | Azbot |
+| 3 | Tags from packs at startup | `tools/datapack-probe` tag dump with packs |
+| 4 | `/reload`, `/datapack enable`, `disable` and `create` | `tools/datapack-probe` reload recordings, Azbot |
 | 5 | Recipes | Probe grid fixtures, `--recipe-dump` with a pack |
-| 6 | Loot tables | Probe loot rolls |
-| 7 | Synced registry entries, chat types first | Vanilla's full-contents capture |
+| 6 | Loot tables, predicates, item modifiers and number providers | `tools/datapack-probe` loot recordings, Azbot |
+| 7 | Synced registry entries | Registry recordings and the datapacks bot |
+| 8 | Villager and wandering trader trades | Merchant packets across reloads and restarts in `tools/datapack-probe` |
 
 ### Clients
 
@@ -476,8 +522,7 @@ ABI v1 implements the plugin portions of steps 2 to 4. Timber exercises the serv
 - **Command extensions.** The dispatcher handles native commands and plugin literals, and command trees use op levels. A mod registrar still needs access to the private builder. Console input, plugin arguments, plugin suggestions and per-player permission grants need their own designs.
 - **More fire sites.** Placement decides its state inside `block::use_item_on`, where the placement hook will live. Break and interact hooks need to preserve client correction. Damage hooks need a common point before health changes. Item grants will need to go through the existing inventory and drop paths.
 - **Vanilla registration.** Block and mob behaviours still use the server's private registrars. Moving those APIs out should follow a mod that needs them.
-- **Data pack tags.** Compiled mods can change networked tags at build time. Runtime pack overlays still have to apply their tag edits to the baked tags.
-- **Configuration is all or nothing.** `net.rs:484` sends every synced entry with or without contents depending on one known pack, straight from the statics. Overlays and mod entries need it per entry.
+- **Vanilla block and fluid tags.** Packs can't change these yet because world generation reads some of them. 194 of the 318 block tags aren't named by any world generation file or by the generator, and could be allowed once the pathfinding and bubble column tables are rebuilt with them.
 - **Missing packets.** No custom payload in either direction (`packets/config.rs:66` and `game.rs:781` drop unknown ids) and no resource pack push. Tiers B and C need them.
 - **Wire ids equal server ids everywhere.** Chunk encoding (`world/palette.rs`), block updates, and the inventory's idea of what the client holds (`inventory.rs:35`) all assume it. Tier B needs the `wire()` boundary. Tier A and tier C mods do not.
 - **Derived tables assume the baked counts**, which stays correct with merged data: `GLOBAL_BITS` (`world/palette.rs:19`) and the occlusion table (`glowberry-light/src/occlusion.rs:38`). Only the biome bit width has to follow the overlay's count.

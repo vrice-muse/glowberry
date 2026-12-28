@@ -46,13 +46,14 @@ public final class StructureProbe {
    static net.minecraft.server.packs.resources.ResourceManager resources;
    static NoiseBasedChunkGenerator generator;
    static StructureTemplateManager templates;
-   /** `PROBE_DIMENSION=the_nether` asks the Nether's generator and gives the fake level the Nether's heights. */
+   /** The real generator and the fake level use the same dimension. */
    static final boolean NETHER = "the_nether".equals(System.getenv("PROBE_DIMENSION"));
-   static final int BOTTOM = NETHER ? 0 : -64;
+   static final boolean END = "the_end".equals(System.getenv("PROBE_DIMENSION"));
+   static final int BOTTOM = END || NETHER ? 0 : -64;
    /** One above the highest block. */
-   static final int TOP = NETHER ? 256 : 320;
-   static final int SEA = NETHER ? 32 : 63;
-   static ResourceKey<Level> dimension() { return NETHER ? Level.NETHER : Level.OVERWORLD; }
+   static final int TOP = END || NETHER ? 256 : 320;
+   static final int SEA = END ? 0 : NETHER ? 32 : 63;
+   static ResourceKey<Level> dimension() { return END ? Level.END : NETHER ? Level.NETHER : Level.OVERWORLD; }
    static final LevelHeightAccessor HEIGHT = LevelHeightAccessor.create(BOTTOM, TOP - BOTTOM);
 
    public static void main(final String[] args) throws Exception {
@@ -75,8 +76,9 @@ public final class StructureProbe {
       // Vaults load their trial key item when their first block entity is made.
       net.minecraft.core.registries.BuiltInRegistries.DATA_COMPONENT_INITIALIZERS.build(access)
          .forEach(net.minecraft.core.component.DataComponentInitializers.PendingComponents::apply);
-      Holder<NoiseGeneratorSettings> settings = access.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(NETHER ? NoiseGeneratorSettings.NETHER : NoiseGeneratorSettings.OVERWORLD);
-      MultiNoiseBiomeSource biomeSource = MultiNoiseBiomeSource.createFromPreset(
+      Holder<NoiseGeneratorSettings> settings = access.lookupOrThrow(Registries.NOISE_SETTINGS).getOrThrow(END ? NoiseGeneratorSettings.END : NETHER ? NoiseGeneratorSettings.NETHER : NoiseGeneratorSettings.OVERWORLD);
+      var biomeSource = END ? net.minecraft.world.level.biome.TheEndBiomeSource.create(access.lookupOrThrow(Registries.BIOME))
+         : MultiNoiseBiomeSource.createFromPreset(
          access.lookupOrThrow(Registries.MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST).getOrThrow(NETHER ? MultiNoiseBiomeSourceParameterLists.NETHER : MultiNoiseBiomeSourceParameterLists.OVERWORLD));
       generator = new NoiseBasedChunkGenerator(biomeSource, settings);
       var storage = net.minecraft.world.level.storage.LevelStorageSource.createDefault(java.nio.file.Path.of("probe-saves")).createAccess("empty");
@@ -265,7 +267,7 @@ public final class StructureProbe {
          String last = null;
          int run = 0;
          for (int y = BOTTOM; y < TOP; y++) {
-            String name = column.isSolid(y) ? (NETHER ? "minecraft:netherrack" : "minecraft:stone") : describe(column.getBlock(y));
+            String name = column.isSolid(y) ? (END ? "minecraft:end_stone" : NETHER ? "minecraft:netherrack" : "minecraft:stone") : describe(column.getBlock(y));
             if (name.equals(last)) { run++; continue; }
             if (last != null) sb.append(last).append('*').append(run).append(',');
             last = name;
@@ -368,11 +370,11 @@ public final class StructureProbe {
          .withBiomeAndLayers(layers, java.util.Optional.empty(), fake.biome);
       // The estimate a start asks for follows the boxes of other columns too.
       return new net.minecraft.world.level.levelgen.FlatLevelSource(settings) {
-         // What the Nether's own generator answers, so a start measures the same world.
+         // Use each dimension's depth and sea level even on layered terrain.
          // `PROBE_DEPTH` and `PROBE_SEA` change them, to show what a start takes from each.
-         @Override public int getMinY() { return NETHER ? 0 : super.getMinY(); }
-         @Override public int getGenDepth() { return NETHER ? Integer.parseInt(System.getenv().getOrDefault("PROBE_DEPTH", "128")) : super.getGenDepth(); }
-         @Override public int getSeaLevel() { return NETHER ? Integer.parseInt(System.getenv().getOrDefault("PROBE_SEA", "32")) : super.getSeaLevel(); }
+         @Override public int getMinY() { return BOTTOM; }
+         @Override public int getGenDepth() { return END || NETHER ? Integer.parseInt(System.getenv().getOrDefault("PROBE_DEPTH", "128")) : super.getGenDepth(); }
+         @Override public int getSeaLevel() { return END || NETHER ? Integer.parseInt(System.getenv().getOrDefault("PROBE_SEA", Integer.toString(SEA))) : super.getSeaLevel(); }
          @Override public int getFirstFreeHeight(int x, int z, net.minecraft.world.level.levelgen.Heightmap.Types type, LevelHeightAccessor height, RandomState state) {
             for (int y = TOP - 1; y >= BOTTOM; y--) {
                if (type.isOpaque().test(fake.layer(x, y, z))) return y + 1;
@@ -407,7 +409,7 @@ public final class StructureProbe {
       String brightness = System.getenv().getOrDefault("PROBE_BRIGHTNESS", "0");
       System.out.println("run " + name + " " + seed + " " + cx + " " + cz + " | " + terrain + " | " + biomeName +
          (difficulty.equals("normal") && brightness.equals("0") ? "" : " | " + difficulty + " | " + brightness));
-      if (NETHER) System.out.println("dimension the_nether");
+      if (END || NETHER) System.out.println("dimension " + dimension().identifier().getPath());
       fake.seed = seed;
       worldSeed = seed;
       fake.quiet = !System.getenv().containsKey("PROBE_TRACE");
@@ -448,6 +450,39 @@ public final class StructureProbe {
       var piece = selection.isEmpty() ? null : start.getPieces().get(Integer.parseInt(selection));
       if (piece != null) System.out.println("selected " + selection + " " + piece.createTag(context));
       BoundingBox whole = piece == null ? start.getBoundingBox() : piece.getBoundingBox();
+      if (chunks.equals("guardian-spawns")) {
+         // Present the same start on either side so vanilla must test its bounds.
+         var references = new StructureManager(level, new WorldOptions(seed, true, false), null) {
+            @Override public Map<Structure, it.unimi.dsi.fastutil.longs.LongSet> getAllStructuresAt(int x, int y, int z) {
+               return Map.of(structure, it.unimi.dsi.fastutil.longs.LongSets.singleton(origin.pack()));
+            }
+            @Override public void fillStartsForStructure(Structure wanted, it.unimi.dsi.fastutil.longs.LongSet roots,
+                  java.util.function.Consumer<StructureStart> accept) {
+               if (wanted == structure) accept.accept(start);
+            }
+         };
+         for (var direction : net.minecraft.core.Direction.values()) {
+            var centre = whole.getCenter();
+            int depth = switch (direction) {
+               case DOWN -> centre.getY() - whole.minY();
+               case UP -> whole.maxY() - centre.getY();
+               case NORTH -> centre.getZ() - whole.minZ();
+               case SOUTH -> whole.maxZ() - centre.getZ();
+               case WEST -> centre.getX() - whole.minX();
+               case EAST -> whole.maxX() - centre.getX();
+            };
+            for (int offset = 0; offset <= 1; offset++) {
+               var pos = centre.relative(direction, depth + offset);
+               var monsters = flat.getMobsAt(serverLevel(), references, net.minecraft.world.entity.MobCategory.MONSTER, pos);
+               boolean guardian = monsters.unwrap().stream().anyMatch(row ->
+                  row.value().type() == net.minecraft.world.entity.EntityTypes.GUARDIAN);
+               boolean axolotlsEmpty = flat.getMobsAt(serverLevel(), references, net.minecraft.world.entity.MobCategory.AXOLOTLS, pos).isEmpty();
+               boolean undergroundEmpty = flat.getMobsAt(serverLevel(), references, net.minecraft.world.entity.MobCategory.UNDERGROUND_WATER_CREATURE, pos).isEmpty();
+               System.out.println("boundary " + pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + guardian + " " + axolotlsEmpty + " " + undergroundEmpty);
+            }
+         }
+         return;
+      }
       if (chunks.equals("first")) {
          targets.add(new ChunkPos(whole.minX() >> 4, whole.minZ() >> 4));
       } else if (chunks.equals("all")) {
@@ -561,8 +596,16 @@ public final class StructureProbe {
       drawLog = new StringBuilder();
       var sampler = randomState.createClimateSampler(net.minecraft.world.level.levelgen.densityfunction.SamplerContext.EMPTY_UNCACHED);
       var resolver = source.getBiomeSource().createUncachedResolver(randomState);
+      // The ordinary draw trace forces placement. To check an exact tie,
+      // prime the same resolver and let the structure filter its biome.
+      String previous = System.getenv("PROBE_PREVIOUS_CELL");
+      if (previous != null) {
+         String[] cell = previous.split(",");
+         var prior = resolver.getNoiseBiome(Integer.parseInt(cell[0]), Integer.parseInt(cell[1]), Integer.parseInt(cell[2]));
+         System.out.println("previous " + prior.getRegisteredName());
+      }
       var context = new Structure.GenerationContext(access, source, source.getBiomeSource(), sampler,
-         resolver, randomState, templates, random, seed, origin, HEIGHT, biome -> true);
+         resolver, randomState, templates, random, seed, origin, HEIGHT, biome -> previous == null || structure.biomes().contains(biome));
       var stub = structure.findValidGenerationPoint(context);
       System.out.println("run " + name + " " + seed + " " + cx + " " + cz + " | " + terrain);
       if (stub.isEmpty()) {
@@ -655,9 +698,6 @@ public final class StructureProbe {
       final List<net.minecraft.world.level.block.state.BlockState> layers;
       final List<Box> boxes = new ArrayList<>();
       final Holder<net.minecraft.world.level.biome.Biome> biome;
-      /** When set, the biome outside this chunk. */
-      Holder<net.minecraft.world.level.biome.Biome> outside;
-      ChunkPos inside;
       final StringBuilder log;
       final int brightness = Integer.parseInt(System.getenv().getOrDefault("PROBE_BRIGHTNESS", "0"));
       boolean quiet;
@@ -709,8 +749,8 @@ public final class StructureProbe {
       net.minecraft.world.level.chunk.ProtoChunk chunk(final int x, final int z) {
          return chunks.computeIfAbsent(new ChunkPos(x, z), pos -> {
             var chunk = new net.minecraft.world.level.chunk.ProtoChunk(pos, net.minecraft.world.level.chunk.UpgradeData.EMPTY, HEIGHT, factory(biome), null);
-            chunk.fillNoiseBiomesFromNoise(factory, (qx, qy, qz) -> biomeAt(qx >> 2, qz >> 2));
-            chunk.fillBiomes((bx, by, bz) -> biomeAt(bx >> 4, bz >> 4));
+            chunk.fillNoiseBiomesFromNoise(factory, (qx, qy, qz) -> biome);
+            chunk.fillBiomes((bx, by, bz) -> biome);
             for (int y = BOTTOM; y < TOP; y++) {
                var section = chunk.getSection(chunk.getSectionIndex(y));
                for (int i = 0; i < 256; i++) {
@@ -738,10 +778,6 @@ public final class StructureProbe {
          } else if (blockEntities.containsKey(pos)) {
             blockEntities.get(pos).setBlockState(state);
          }
-      }
-
-      Holder<net.minecraft.world.level.biome.Biome> biomeAt(final int chunkX, final int chunkZ) {
-         return outside != null && (chunkX != inside.x() || chunkZ != inside.z()) ? outside : biome;
       }
 
       /** A column's height. The worldgen heightmaps stop at the terrain, as a real chunk's do once decoration begins. */
@@ -843,12 +879,12 @@ public final class StructureProbe {
                var pos = args[0] instanceof net.minecraft.core.BlockPos p ? p
                   : new net.minecraft.core.BlockPos((Integer)args[0], (Integer)args[1], (Integer)args[2]);
                line("biome " + pos.getX() + " " + pos.getY() + " " + pos.getZ());
-               return biomeAt(pos.getX() >> 4, pos.getZ() >> 4);
+               return biome;
             }
             case "getNoiseBiome":
             case "getUncachedNoiseBiome":
                line("noisebiome " + args[0] + " " + args[1] + " " + args[2]);
-               return biomeAt((Integer)args[0] >> 2, (Integer)args[2] >> 2);
+               return biome;
             case "getLevel": return serverLevel();
             case "getChunk":
                if (args[0] instanceof net.minecraft.core.BlockPos pos) return chunk(pos.getX() >> 4, pos.getZ() >> 4);
@@ -956,13 +992,6 @@ public final class StructureProbe {
       initialise.setAccessible(true);
       initialise.invoke(server);
       return server;
-   }
-
-   static void bindField(final Class<?> owner, final Object target, final Object value) throws Exception {
-      var field = java.util.Arrays.stream(owner.getDeclaredFields())
-         .filter(f -> f.getType().isInstance(value)).findFirst().orElseThrow();
-      field.setAccessible(true);
-      field.set(target, value);
    }
 
    static net.minecraft.world.level.chunk.PalettedContainerFactory factory;

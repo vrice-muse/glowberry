@@ -7,7 +7,7 @@ use glowberry_protocol::{
     Clientbound, WriteExt, packets::block::BlockPos, packets::play::LightData,
 };
 
-use crate::block_entity::{self, BlockEntity, BlockEntityData, LocalPos};
+use crate::block_entity::{self, BlockEntity, BlockEntityData, LocalPos, TickerKind};
 
 use super::{
     palette::{Biomes, Blocks, section_index},
@@ -33,7 +33,15 @@ pub struct Section {
 }
 
 fn is_portal(state: BlockState) -> bool {
-    state == block::END_PORTAL || state.block() == block::NETHER_PORTAL.block()
+    state == block::END_PORTAL
+        || state == block::END_GATEWAY
+        || state.block() == block::NETHER_PORTAL.block()
+}
+
+// These states only contribute to the non-air count.
+fn ordinary_block(state: BlockState) -> bool {
+    let data = state.data();
+    !data.is_air() && data.fluid.is_empty() && !data.takes_random_ticks() && !is_portal(state)
 }
 
 impl Section {
@@ -46,21 +54,23 @@ impl Section {
             random_blocks: 0,
             portals: 0,
         };
-        section.blocks.count(|state, count| {
-            let data = state.data();
-            if is_portal(state) {
-                section.portals += count;
-            }
-            if data.takes_random_ticks() {
-                section.random_blocks += count;
-            }
-            if !data.is_air() {
-                section.non_air += count;
-                if !data.fluid.is_empty() {
-                    section.fluids += count;
+        section
+            .blocks
+            .count_grouped(ordinary_block, |state, count| {
+                let data = state.data();
+                if is_portal(state) {
+                    section.portals += count;
                 }
-            }
-        });
+                if data.takes_random_ticks() {
+                    section.random_blocks += count;
+                }
+                if !data.is_air() {
+                    section.non_air += count;
+                    if !data.fluid.is_empty() {
+                        section.fluids += count;
+                    }
+                }
+            });
         section
     }
 
@@ -86,7 +96,7 @@ impl Section {
         }
     }
 
-    #[cfg(feature = "embedded")]
+    #[cfg(any(test, feature = "embedded"))]
     pub(super) fn write_job(&self, out: &mut Vec<u8>, biomes: bool) {
         out.put_u16(self.non_air);
         self.blocks.write_job(out);
@@ -97,13 +107,20 @@ impl Section {
         }
     }
 
-    #[cfg(feature = "embedded")]
-    pub(super) fn read_job(input: &mut &[u8], biomes: bool) -> Self {
+    #[cfg(any(test, feature = "embedded"))]
+    pub(super) fn read_job(input: &mut &[u8], biomes: bool, validate: bool) -> Option<Self> {
         use bytes::Buf;
-        let non_air = input.get_u16();
-        let blocks = Blocks::read_job(input);
+        // `non_air`, `fluids` and `random_blocks` are not checked against the
+        // block states, which would need a per-block scan. Bounding them by the
+        // section's 4096 blocks still stops a forged count overflowing on the
+        // next placement.
+        const BLOCKS: u16 = 4096;
+        let non_air = input.try_get_u16().ok().filter(|&n| n <= BLOCKS)?;
+        let blocks = Blocks::read_job(input, validate)?;
         let (fluids, random_blocks, biomes) = if biomes {
-            (input.get_u16(), input.get_u16(), Biomes::read_job(input))
+            let fluids = input.try_get_u16().ok().filter(|&n| n <= BLOCKS)?;
+            let random_blocks = input.try_get_u16().ok().filter(|&n| n <= BLOCKS)?;
+            (fluids, random_blocks, Biomes::read_job(input, validate)?)
         } else {
             (0, 0, Biomes::Uniform(0))
         };
@@ -116,14 +133,14 @@ impl Section {
                 }
             });
         }
-        Self {
+        Some(Self {
             non_air,
             blocks,
             fluids,
             random_blocks,
             biomes,
             portals,
-        }
+        })
     }
 
     fn has_random_blocks(&self) -> bool {
@@ -231,10 +248,16 @@ pub(super) struct GenerationData {
     /// Maximum stored value across `heightmaps[1]` (`OCEAN_FLOOR_WG`).
     pub max_ocean_floor: u16,
     pub post_processing: Vec<LocalPos>,
+    /// Answers from neighbours until the shape pass. No entry means the
+    /// wall was unavailable, distinct from a known missing support.
+    pub edge_support: Vec<(BlockPos, bool)>,
     /// Each section's biome per 4 by 4 by 4 cell, in YZX order, for a save
     /// before the chunk is finished: vanilla zooms a neighbour's edge from
     /// them. `None` for a chunk read back without them.
     pub noise_biomes: Option<Box<[[u16; 64]]>>,
+    /// Neighbour-supplied surface animal-light (`max(sky, block) > 8`), sampled
+    /// during `prelight_region` and dropped once `finish_generating` runs.
+    pub population_light: Option<super::population::PopulationLight>,
 }
 
 #[derive(Clone)]
@@ -272,6 +295,10 @@ fn next_instance_id() -> u64 {
 }
 
 impl Chunk {
+    pub fn is_bare(&self) -> bool {
+        self.sections.iter().all(|section| section.non_air == 0)
+    }
+
     pub fn has_portals(&self, low: i32, high: i32) -> bool {
         let bottom = self.min_y() >> 4;
         (low..=high).any(|y| {
@@ -291,6 +318,7 @@ impl Chunk {
     }
 
     /// An empty overworld chunk.
+    #[cfg(test)]
     pub fn empty() -> Self {
         Self::empty_in(LIGHT_HEIGHT)
     }
@@ -400,7 +428,9 @@ impl Chunk {
             heightmaps: [surface.clone(), floor.clone()],
             max_ocean_floor,
             post_processing: Vec::new(),
+            edge_support: Vec::new(),
             noise_biomes: Some(generated.sections.iter().map(|s| s.biomes).collect()),
+            population_light: None,
         }));
         Self {
             sections,
@@ -481,6 +511,7 @@ impl Chunk {
                     }
                     BlockEntityData::Display(d) => d.contents.playing(),
                     BlockEntityData::Hive(hive) => !hive.occupants().is_empty(),
+                    BlockEntityData::Spring(spring) => spring.running(),
                     _ => false,
                 })
                 .then_some(time);
@@ -540,29 +571,6 @@ impl Chunk {
                 }
             }
         }
-    }
-
-    pub(super) fn bubble_bases<'a>(
-        &'a self,
-        rules: &'a crate::block::Rules,
-    ) -> impl Iterator<Item = (usize, i32, usize)> + 'a {
-        self.sections
-            .iter()
-            .enumerate()
-            .filter(|(_, section)| {
-                section
-                    .blocks
-                    .any_state(|state| rules.bubble_base(state).is_some())
-            })
-            .flat_map(move |(section, _)| {
-                let bottom = self.min_y() + (section as i32) * 16;
-                (0..4096).filter_map(move |index| {
-                    let (x, y, z) = (index & 15, bottom + (index >> 8) as i32, (index >> 4) & 15);
-                    (rules.bubble_base(self.block(x, y, z)).is_some()
-                        && self.block(x, y + 1, z) == block::WATER)
-                        .then_some((x, y, z))
-                })
-            })
     }
 
     pub fn random_block_sections(&self) -> u32 {
@@ -651,8 +659,30 @@ impl Chunk {
             heightmaps: [surface.clone(), floor.clone()],
             max_ocean_floor,
             post_processing: Vec::new(),
+            edge_support: Vec::new(),
             noise_biomes: None,
+            population_light: None,
         }));
+    }
+
+    pub(super) fn population_light_allows(
+        &self,
+        map: usize,
+        x: usize,
+        z: usize,
+        cx: usize,
+        cz: usize,
+    ) -> bool {
+        self.generation
+            .as_ref()
+            .and_then(|g| g.population_light.as_ref())
+            .is_some_and(|lit| lit.allows(map, x, z, cx, cz))
+    }
+
+    pub(super) fn set_population_light(&mut self, lit: Option<super::population::PopulationLight>) {
+        if let Some(proto) = &mut self.generation {
+            proto.population_light = lit;
+        }
     }
 
     /// Whether any column in `x0..x1` by `z0..z1` (chunk-local) has
@@ -907,6 +937,15 @@ impl Chunk {
             .get(section_index(x, local_y & 15, z))
     }
 
+    /// Every section's biomes, as clients read them.
+    pub fn encode_biomes(&self) -> bytes::Bytes {
+        let mut out = BytesMut::new();
+        for section in &self.sections {
+            section.biomes.write(&mut out);
+        }
+        out.freeze()
+    }
+
     /// Checks every section palette once for any of `blocks`, returning whether
     /// each block appears anywhere in the chunk.
     pub(super) fn has_any_blocks<const N: usize>(
@@ -970,6 +1009,25 @@ impl Chunk {
             .get(section_index(x, local_y & 15, z))
     }
 
+    /// Whether a section overlapping these inclusive heights might contain a match.
+    pub fn may_have_block(&self, low: i32, high: i32, wanted: impl Fn(BlockState) -> bool) -> bool {
+        let section = |y: i32| (y >> 4) - (self.min_y() >> 4);
+        let last = section(high).min(self.sections.len() as i32 - 1);
+        (section(low).max(0)..=last)
+            .any(|i| self.sections[i as usize].blocks.may_have_state(&wanted))
+    }
+
+    /// Whether a section between two heights has any fluid, from its count alone.
+    pub fn holds_fluid(&self, low: i32, high: i32) -> bool {
+        let section = |y: i32| ((y - self.min_y()) >> 4).max(0) as usize;
+        let last = section(high).min(self.sections.len() - 1);
+        (section(low)..=last).any(|i| self.sections[i].fluids != 0)
+    }
+
+    pub fn block_entities(&self) -> &[BlockEntity] {
+        &self.block_entities
+    }
+
     pub fn block_entity(&self, pos: LocalPos) -> Option<&BlockEntity> {
         block_entity::find(&self.block_entities, pos)
     }
@@ -980,25 +1038,37 @@ impl Chunk {
         block_entity::find_mut(&mut self.block_entities, pos)
     }
 
-    /// A spawner's NBT, to read.
-    pub(super) fn spawner_nbt(&self, pos: LocalPos) -> Option<&glowberry_nbt::Compound> {
+    /// The NBT of a spawner of this kind, to read.
+    pub(super) fn ticker_nbt(
+        &self,
+        pos: LocalPos,
+        kind: TickerKind,
+    ) -> Option<&glowberry_nbt::Compound> {
         match &self.block_entity(pos)?.data {
-            BlockEntityData::Unmodelled(nbt) if block_entity::is_spawner(nbt) => Some(nbt),
+            BlockEntityData::Unmodelled(nbt) if TickerKind::of(nbt) == Some(kind) => Some(nbt),
             _ => None,
         }
     }
 
-    /// A spawner's NBT, to change, marking the chunk for saving.
-    pub(super) fn spawner_nbt_mut(
+    /// The NBT of a spawner of this kind, to change, marking the chunk for saving.
+    pub(super) fn ticker_nbt_mut(
         &mut self,
         pos: LocalPos,
+        kind: TickerKind,
+    ) -> Option<&mut glowberry_nbt::Compound> {
+        self.dirty |= self.ticker_nbt(pos, kind).is_some();
+        self.ticker_nbt_quietly(pos, kind)
+    }
+
+    /// The same, without marking the chunk.
+    pub(super) fn ticker_nbt_quietly(
+        &mut self,
+        pos: LocalPos,
+        kind: TickerKind,
     ) -> Option<&mut glowberry_nbt::Compound> {
         self.bump_revision();
         match &mut block_entity::find_mut(&mut self.block_entities, pos)?.data {
-            BlockEntityData::Unmodelled(nbt) if block_entity::is_spawner(nbt) => {
-                self.dirty = true;
-                Some(nbt)
-            }
+            BlockEntityData::Unmodelled(nbt) if TickerKind::of(nbt) == Some(kind) => Some(nbt),
             _ => None,
         }
     }
@@ -1011,6 +1081,16 @@ impl Chunk {
             self.bump_revision();
         }
         Some(change)
+    }
+
+    /// Points the furnaces at the recipes in use now. None of that is saved,
+    /// so the chunk isn't marked changed.
+    pub(super) fn refresh_recipes(&mut self) {
+        for entity in &mut self.block_entities {
+            if let BlockEntityData::Furnace(furnace) = &mut entity.data {
+                furnace.refresh_recipe();
+            }
+        }
     }
 
     pub fn set_block_entity(&mut self, pos: LocalPos, data: BlockEntityData) {
@@ -1359,3 +1439,6 @@ mod tests {
         assert_eq!(chunk.heightmaps[0].get(0, 0), 0);
     }
 }
+
+#[cfg(test)]
+mod counts;

@@ -104,6 +104,8 @@ fn observer_sees_the_archer_stand_up_after_cancelling_a_draw() {
 
     let (_dir, mut game) = fixture();
     let mut observer = join_probe(&mut game, [9.5, 100., 4.5]);
+    game.players[1].chunks.sent.insert(ChunkPos { x: 0, z: 0 });
+    game.sync_peers();
     game.players[0].inventory.set_slot(36, item("bow"));
     game.players[0].inventory.set_slot(OFF_HAND, item("arrow"));
     game.handle_packet(0, play::Serverbound::PlayerInput(PlayerInput(32)));
@@ -909,7 +911,9 @@ fn firework_damage_at_distance_matches_vanilla() {
                 Compound::new(),
             )
             .unwrap();
-        game.entities.mob_mut(target).health = 100.;
+        let cow = game.entities.mob_mut(target);
+        cow.set_attribute("minecraft:max_health", 100.);
+        cow.health = 100.;
         game.tick_fireball(rocket);
         assert!(game.entities.removed(rocket));
         close(f64::from(100. - game.entities.mob(target).health), f[3]);
@@ -995,7 +999,7 @@ fn hand_rockets_save_their_stars_and_only_boost_the_attached_player() {
         panic!("missing hand rocket")
     };
     assert_eq!(restored.owner, game.players[0].uuid.as_u128());
-    assert_eq!(restored.thrown, rocket.thrown);
+    assert_eq!(restored.thrown(), rocket.thrown());
     assert_eq!(restored.stars(), 1);
 
     game.players[0].on_ground = false;
@@ -1004,7 +1008,7 @@ fn hand_rockets_save_their_stars_and_only_boost_the_attached_player() {
     assert!(game.players[0].inventory.off_hand().is_empty());
     let attached = game.entities.at(1);
     assert!(matches!(
-        game.entities.fireball(attached).thrown,
+        game.entities.fireball(attached).thrown(),
         Some(Thrown::Rocket {
             flight: RocketFlight::Attached,
             lifetime: 20..=31,

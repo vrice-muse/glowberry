@@ -249,11 +249,10 @@ fn a_book_can_refer_to_itself_but_cannot_expand_forever() {
     let page = commands::probe_tag(
         r#"{raw:{nbt:'SelectedItem.components."minecraft:written_book_content".pages[0].raw',entity:'@p',interpret:true},filtered:'tail'}"#,
     );
-    let result = place(&mut game, book([Tag::compound(page)]));
-    assert_eq!(
-        result[0],
-        Tag::compound(commands::probe_tag("{raw:'',filtered:''}"))
-    );
+    let page = Tag::compound(page);
+    let result = place(&mut game, book([page.clone()]));
+    // What is left at the depth limit stays unread. Clients show nothing for it.
+    assert_eq!(result[0], page);
 }
 
 #[test]
@@ -284,5 +283,31 @@ fn styled_nbt_counts_bytes_in_strings_and_keys() {
         );
         let result = place(&mut game, book([Tag::compound(page)]));
         assert_eq!(result[0].as_compound().unwrap().str("raw"), Some(""));
+    }
+}
+
+#[test]
+fn content_of_the_wrong_type_makes_way_for_content_that_reads() {
+    let (dir, mut game, _) = readers();
+    reader_level(&dir, &game, 2);
+    for (first, lines) in [
+        ("{translate:42}", "['','','','']"),
+        ("{keybind:42}", "['','','','']"),
+        ("{translate:42,text:'b'}", "['b','tail','','']"),
+        (
+            "{text:42,keybind:'key.jump'}",
+            "[{keybind:'key.jump'},'tail','','']",
+        ),
+    ] {
+        let face = format!("messages:[{first},'tail','','']");
+        commands::execute(
+            &mut game,
+            1,
+            &format!("setblock 0 140 0 oak_sign{{allow_op_features:1b,front_text:{{{face}}}}}"),
+        );
+        let saved = round_trip(&game);
+        let front = saved.compound("front_text").unwrap();
+        let wanted = commands::probe_tag(&format!("{{messages:{lines}}}"));
+        assert_eq!(front.get("messages"), wanted.get("messages"), "{first}");
     }
 }

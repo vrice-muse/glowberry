@@ -1,7 +1,10 @@
 //! Block and cart spawners count down and place mobs while a player is
 //! nearby. The saved NBT holds both the timer and the next mob.
 
-use glowberry_data::{Aabb, EntityTypeId, block};
+use glowberry_data::{
+    Aabb, EntityTypeId, block, game_event,
+    spawns::{self, Category},
+};
 use glowberry_light::{Channel, LitChunk};
 use glowberry_nbt::{Compound, Tag};
 use glowberry_protocol::{
@@ -14,13 +17,16 @@ use glowberry_protocol::{
 
 use super::{
     Game,
-    spawning::{current_shade, monster_light, monster_light_rule},
+    mobs::SummonError,
+    spawning::{comforts, current_shade, monster_light, monster_light_rule},
 };
+use crate::game::tables::Stage;
 use crate::{
     block::Effect,
+    block_entity::TickerKind,
     entity::{
         intersects,
-        mob::{NaturalSpawn, RegisteredMob},
+        mob::{NaturalSpawn, RegisteredMob, block_at},
         physics,
     },
     world::chunk::ChunkPos,
@@ -53,6 +59,8 @@ struct Settings {
 }
 
 impl Settings {
+    /// Vanilla reads the time left as a short and everything else as an int,
+    /// although it saves shorts throughout.
     fn read(nbt: &Compound) -> Self {
         let [
             delay,
@@ -67,13 +75,16 @@ impl Settings {
             Some(Tag::Short(v)) => i32::from(*v),
             Some(Tag::Int(v)) => *v,
             Some(Tag::Long(v)) => *v as i32,
+            Some(Tag::Float(v)) => v.floor() as i32,
+            Some(Tag::Double(v)) => v.floor() as i32,
             _ => i32::from(default),
         });
         Self {
-            delay,
+            delay: i32::from(delay as i16),
             min_delay,
             max_delay,
-            count,
+            // No more than a save can hold.
+            count: count.min(i16::MAX.into()),
             max_nearby,
             player_range,
             spawn_range,
@@ -83,21 +94,74 @@ impl Settings {
 
 /// Whether [`complete`] would add any missing keys to `nbt`.
 fn needs_complete(nbt: &Compound) -> bool {
-    DEFAULTS.iter().any(|(key, _)| !nbt.contains(key))
-        || (!nbt.contains("SpawnPotentials") && nbt.contains("SpawnData"))
+    DEFAULTS.iter().any(|(key, _)| !nbt.contains(key)) || nbt.list("SpawnPotentials").is_none()
 }
 
-/// Writes out what vanilla would have saved: every setting, and the weighted
-/// list the next mob is picked from.
-fn complete(nbt: &mut Compound) {
+/// The next mob, if the spawner has settled on one.
+fn chosen(nbt: &Compound) -> Option<&Compound> {
+    nbt.compound("SpawnData")
+        .filter(|data| data.compound("entity").is_some())
+}
+
+/// An entry of the weighted list, unless it can't be read.
+fn weighted(entry: &Tag) -> Option<(i32, &Compound)> {
+    let entry = entry.as_compound()?;
+    let weight = entry.get("weight")?.as_double()? as i32;
+    let data = entry.compound("data")?;
+    (weight >= 0 && data.compound("entity").is_some()).then_some((weight, data))
+}
+
+/// Use the saved widths for an item's settings before its first tick.
+pub(crate) fn placed_spawner(raw: &Compound, nbt: &mut Compound) {
+    for (key, default) in DEFAULTS {
+        nbt.insert(key, raw.get(key).and_then(Tag::as_short).unwrap_or(default));
+    }
+    fn qualify(data: &mut Compound) {
+        if let Some(entity) = data.compound_mut("entity")
+            && let Some(id) = entity.str("id")
+        {
+            entity.insert("id", super::normalise_id(id).into_owned());
+        }
+    }
+    if let Some(data) = nbt
+        .compound_mut("SpawnData")
+        .filter(|d| d.compound("entity").is_some())
+    {
+        qualify(data);
+    } else {
+        nbt.remove("SpawnData");
+    }
+    if nbt
+        .list("SpawnPotentials")
+        .is_none_or(|entries| entries.iter().any(|e| weighted(e).is_none()))
+    {
+        nbt.remove("SpawnPotentials");
+    } else if let Some(Tag::List(entries)) = nbt.get_mut("SpawnPotentials") {
+        for entry in entries.iter_mut() {
+            if let Tag::Compound(entry) = entry
+                && let Some(data) = entry.compound_mut("data")
+            {
+                qualify(data);
+            }
+        }
+    }
+}
+
+/// Fills in every setting that `nbt` leaves out.
+pub(crate) fn spawner_defaults(nbt: &mut Compound) {
     for (key, default) in DEFAULTS {
         if !nbt.contains(key) {
             nbt.insert(key, default);
         }
     }
-    if !nbt.contains("SpawnPotentials")
-        && let Some(data) = nbt.get("SpawnData").cloned()
-    {
+}
+
+/// Writes out what vanilla would have saved: every setting, and the weighted
+/// list the next mob is picked from.
+fn complete(nbt: &mut Compound) {
+    spawner_defaults(nbt);
+    if nbt.list("SpawnPotentials").is_none() {
+        let data = chosen(nbt).cloned().unwrap_or_else(nobody);
         nbt.insert(
             "SpawnPotentials",
             vec![Tag::compound(
@@ -107,11 +171,92 @@ fn complete(nbt: &mut Compound) {
     }
 }
 
+/// What a spawner with nothing to choose from makes.
+fn nobody() -> Compound {
+    Compound::new().with("entity", Compound::new())
+}
+
+type LightRules = ((i32, i32), (i32, i32));
+
+/// The light levels `custom_spawn_rules` allow, all of them if `limit` can't be
+/// read. `None` if it asks for a level there isn't.
+fn light_limit(limit: Option<&Tag>) -> Option<(i32, i32)> {
+    let level = |tag: &Tag| tag.as_double().map(|n| n as i32);
+    let range = match limit {
+        Some(Tag::Compound(range)) => range
+            .get("min_inclusive")
+            .and_then(level)
+            .zip(range.get("max_inclusive").and_then(level)),
+        Some(tag) => match tag.as_list() {
+            Some([min, max]) => level(min).zip(level(max)),
+            Some(_) => None,
+            None => level(tag).map(|level| (level, level)),
+        },
+        None => None,
+    };
+    match range.filter(|(min, max)| min <= max) {
+        Some((min, max)) => (min >= 0 && max <= 15).then_some((min, max)),
+        None => Some((0, 15)),
+    }
+}
+
+/// The block light and sky light a mob's `custom_spawn_rules` ask for. Rules
+/// that can't be read are no rules at all.
+pub(super) fn light_rules(data: &Compound) -> Option<LightRules> {
+    let rules = data.compound("custom_spawn_rules")?;
+    light_limit(rules.get("block_light_limit")).zip(light_limit(rules.get("sky_light_limit")))
+}
+
+/// Draws the next mob from the weighted list, if there is one to draw.
+fn draw_next(nbt: &Compound, random: &mut impl FnMut(i32) -> i32) -> Option<Compound> {
+    let potentials = nbt.list("SpawnPotentials").unwrap_or_default();
+    let mut entries = potentials.iter().filter_map(weighted);
+    let total = entries
+        .clone()
+        .try_fold(0_i32, |sum, (weight, _)| sum.checked_add(weight))
+        .filter(|&total| total > 0)?;
+    let mut roll = random(total);
+    entries.find_map(|(weight, data)| {
+        roll -= weight;
+        (roll < 0).then(|| data.clone())
+    })
+}
+
+/// Leaves out riders of a kind nobody knows.
+fn drop_strangers(entity: &mut Compound) {
+    let Some(riders) = entity.list("Passengers") else {
+        return;
+    };
+    let known = riders.iter().filter_map(|rider| {
+        let mut rider = rider.as_compound()?.clone();
+        EntityTypeId::from_name(rider.str("id")?)?;
+        drop_strangers(&mut rider);
+        Some(rider.into())
+    });
+    let known = known.collect::<Vec<Tag>>();
+    entity.insert("Passengers", known);
+}
+
+fn turn_riders(entity: &mut Compound, yaw: &mut impl FnMut() -> f32) {
+    let Some(mut riders) = entity.list("Passengers").map(<[Tag]>::to_vec) else {
+        return;
+    };
+    for rider in &mut riders {
+        if let Tag::Compound(rider) = rider {
+            let mut turned = (**rider).clone();
+            turned.insert("Rotation", vec![Tag::Float(yaw()), Tag::Float(0.0)]);
+            turn_riders(&mut turned, yaw);
+            *rider = turned.into();
+        }
+    }
+    entity.insert("Passengers", riders);
+}
+
 impl Game {
     /// An egg changes only the next entity id. A weighted list still takes
     /// over on the next reset, and the current countdown keeps running.
     pub(super) fn change_spawner(&mut self, pos: BlockPos, kind: EntityTypeId) -> bool {
-        if self.world.spawner_nbt(pos).is_none() {
+        if self.world.ticker_nbt(pos, TickerKind::Spawner).is_none() {
             self.world.set_block_entity(
                 pos,
                 crate::block_entity::BlockEntityData::Unmodelled(Box::new(
@@ -119,7 +264,7 @@ impl Game {
                 )),
             );
         }
-        let Some(nbt) = self.world.spawner_nbt_mut(pos) else {
+        let Some(nbt) = self.world.ticker_nbt_mut(pos, TickerKind::Spawner) else {
             return false;
         };
         if nbt.compound("SpawnData").is_none() {
@@ -134,26 +279,31 @@ impl Game {
             .insert("id", kind.name());
         complete(nbt);
         self.send_block_entity(pos);
+        let mut level = blocks!(self);
+        let state = level.block(pos);
+        level.emit_game_event(pos, glowberry_data::game_event::BLOCK_CHANGE, state);
         true
     }
 
     pub(super) fn tick_spawners(&mut self) {
-        if !self
+        let monsters = self
             .world
             .game_rules()
-            .get_bool("minecraft:spawner_blocks_work", true)
-        {
-            return;
-        }
-        for pos in self.world.spawner_positions() {
-            self.tick_spawner(pos, None);
+            .get_bool("minecraft:spawner_blocks_work", true);
+        for (pos, kind) in self.world.nbt_ticker_positions() {
+            match kind {
+                TickerKind::Spawner if monsters => self.tick_spawner(pos, None),
+                TickerKind::Spawner => {}
+                TickerKind::TrialSpawner => self.tick_trial_spawner(pos),
+                TickerKind::Vault => self.tick_vault(pos),
+            }
         }
     }
 
     fn spawner_data(&self, pos: BlockPos, cart: Option<crate::entity::Slot>) -> Option<&Compound> {
         match cart {
             Some(slot) => self.entities.cart(slot).data(),
-            None => self.world.spawner_nbt(pos),
+            None => self.world.ticker_nbt(pos, TickerKind::Spawner),
         }
     }
 
@@ -164,7 +314,7 @@ impl Game {
     ) -> Option<&mut Compound> {
         match cart {
             Some(slot) => Some(self.entities.cart_mut(slot).data_mut()),
-            None => self.world.spawner_nbt_mut(pos),
+            None => self.world.ticker_nbt_mut(pos, TickerKind::Spawner),
         }
     }
 
@@ -214,18 +364,15 @@ impl Game {
             return;
         }
 
-        let data = self
-            .spawner_data(pos, cart)
-            .and_then(|nbt| nbt.compound("SpawnData"))
-            .cloned();
-        let Some(data) = data else {
-            self.restart_spawner(pos, cart);
-            return;
-        };
+        let data = self.settle_spawner(pos, cart);
         let mut spawned = false;
+        let mut crowd = None;
         for _ in 0..settings.count.max(0) {
-            match self.spawner_attempt(pos, &settings, &data) {
-                Attempt::Spawned => spawned = true,
+            match self.spawner_attempt(pos, &settings, &data, &mut crowd) {
+                Attempt::Spawned => {
+                    spawned = true;
+                    crowd = None;
+                }
                 Attempt::Blocked => {}
                 Attempt::Crowded => {
                     self.restart_spawner(pos, cart);
@@ -238,24 +385,217 @@ impl Game {
         }
     }
 
+    /// The mob a spawner is about to make. One that has none yet draws it now.
+    fn settle_spawner(&mut self, pos: BlockPos, cart: Option<crate::entity::Slot>) -> Compound {
+        let nbt = self.spawner_data(pos, cart);
+        if let Some(data) = nbt.and_then(chosen) {
+            return data.clone();
+        }
+        let next = nbt
+            .cloned()
+            .and_then(|nbt| draw_next(&nbt, &mut |total| self.spawning.random.below(total)));
+        let data = next.unwrap_or_else(nobody);
+        if let Some(nbt) = self.spawner_data_mut(pos, cart) {
+            nbt.insert("SpawnData", data.clone());
+        }
+        data
+    }
+
     /// One try at placing a mob. Where it goes is drawn around the spawner
-    /// unless the mob's data names a spot.
-    fn spawner_attempt(&mut self, pos: BlockPos, settings: &Settings, data: &Compound) -> Attempt {
+    /// unless the mob's data names a spot. `crowd` is how many of its kind are
+    /// near, once a try has counted them.
+    fn spawner_attempt(
+        &mut self,
+        pos: BlockPos,
+        settings: &Settings,
+        data: &Compound,
+        crowd: &mut Option<i32>,
+    ) -> Attempt {
         let Some(entity) = data.compound("entity") else {
             return Attempt::Crowded;
         };
         let Some(type_id) = entity.str("id").and_then(EntityTypeId::from_name) else {
             return Attempt::Crowded;
         };
+        let spread = f64::from(settings.spawn_range);
         let Some(ty) = self.world.mob_registry().get(type_id) else {
+            return self.spawner_thing(pos, settings, entity, type_id, crowd);
+        };
+        let Some(at) = self.spawner_point(pos, spread, entity) else {
+            return Attempt::Blocked;
+        };
+        let (width, height) = ty.dimensions();
+        let radius = f64::from(width) * 0.5;
+        let area = Aabb {
+            min: [at[0] - radius, at[1], at[2] - radius],
+            max: [at[0] + radius, at[1] + f64::from(height), at[2] + radius],
+        };
+        if physics::is_stuck(&self.world, &area) || !self.spawner_allows(ty, at, light_rules(data))
+        {
+            return Attempt::Blocked;
+        }
+
+        // A solid shell in the way rejects the attempt before the yaw draw.
+        // Even touching its top or bottom counts here.
+        if ty.hooks().anchored.is_some() {
+            let mut blocked = false;
+            self.entities.visit_sections(&area, |slot| {
+                if slot.is_mob() {
+                    let mob = self.entities.mob(slot);
+                    if mob.ty.hooks.anchored.is_some() && mob.health > 0. {
+                        let mut body = mob.bbox();
+                        body.min[1] = body.min[1].next_down();
+                        body.max[1] = body.max[1].next_up();
+                        blocked |= intersects(&area, &body);
+                    }
+                }
+            });
+            if blocked {
+                return Attempt::Blocked;
+            }
+        }
+        let crowd = *crowd.get_or_insert_with(|| self.spawner_crowd(pos, settings, type_id));
+        if crowd >= settings.max_nearby {
+            return Attempt::Crowded;
+        }
+
+        let slot = match self.spawner_mob(ty, at, entity, data, false) {
+            Ok(slot) => slot,
+            Err(refused) => return refused,
+        };
+        let id = self.entities.mob(slot).id;
+        self.spawner_flames(pos, at, self.entity_cause(slot));
+        self.broadcast_entity(
+            id,
+            encode(&play::EntityEvent {
+                entity_id: id,
+                event: SPAWN_POOF,
+            }),
+        );
+        Attempt::Spawned
+    }
+
+    fn spawner_flames(
+        &mut self,
+        pos: BlockPos,
+        at: [f64; 3],
+        cause: crate::world::vibrations::Cause,
+    ) {
+        self.apply_effects([Effect::Event {
+            except: None,
+            event: LevelEvent {
+                event: SPAWN_PARTICLES,
+                pos,
+                data: 0,
+                global: false,
+            },
+        }]);
+        let at = at.map(|axis| axis.floor() + 0.5);
+        self.world
+            .caused_event(&self.rules, game_event::ENTITY_PLACE, at, false, cause);
+    }
+
+    /// How many of a kind are near a spawner.
+    fn spawner_crowd(&self, pos: BlockPos, settings: &Settings, kind: EntityTypeId) -> i32 {
+        let spread = f64::from(settings.spawn_range);
+        let near = Aabb {
+            min: [pos.x, pos.y, pos.z].map(|axis| f64::from(axis) - spread),
+            max: [pos.x, pos.y, pos.z].map(|axis| f64::from(axis) + 1.0 + spread),
+        };
+        let mut nearby = 0;
+        self.entities.visit_sections(&near, |slot| {
+            let same = if slot.is_mob() {
+                self.entities.mob(slot).type_id == kind
+            } else {
+                self.entities.description(slot).0 == kind.name()
+            };
+            let inside = same
+                && self
+                    .entities
+                    .bounds(slot)
+                    .is_some_and(|area| intersects(&near, &area));
+            nearby += i32::from(inside);
+        });
+        nearby
+    }
+
+    /// One try at placing something that isn't a mob, such as primed TNT.
+    fn spawner_thing(
+        &mut self,
+        pos: BlockPos,
+        settings: &Settings,
+        entity: &Compound,
+        kind: EntityTypeId,
+        crowd: &mut Option<i32>,
+    ) -> Attempt {
+        let Some(name) = self.summonable_name(kind.name()) else {
             return Attempt::Crowded;
         };
-        let spread = f64::from(settings.spawn_range);
+        let Some(at) = self.spawner_point(pos, f64::from(settings.spawn_range), entity) else {
+            return Attempt::Blocked;
+        };
+        let mut random = self.spawning.random.clone();
+        let yaw = random.next_f32() * 360.;
+        let mut entity = entity.clone();
+        entity.insert("Rotation", vec![Tag::Float(yaw), Tag::Float(0.)]);
+        drop_strangers(&mut entity);
+        // Counted before it and its riders join the ones that are near.
+        let crowd = *crowd.get_or_insert_with(|| self.spawner_crowd(pos, settings, kind));
+        let mut placed = self.summon_command(name, at, Some(entity.clone()));
+        let twin = matches!(placed, Err(SummonError::DuplicateUuid));
+        if placed.is_err() {
+            // A twin still has to fit before anybody asks who it is, and what
+            // can't carry its riders here goes without them.
+            entity.remove("UUID");
+            entity.remove("Passengers");
+            placed = self.summon_command(name, at, Some(entity));
+        }
+        // Nothing is left of an item without a stack, though it still counts.
+        let area = placed.as_ref().map_or_else(
+            |_| {
+                let [x, y, z] = at;
+                Some(Aabb {
+                    min: [x - 0.125, y, z - 0.125],
+                    max: [x + 0.125, y + 0.25, z + 0.125],
+                })
+            },
+            |&slot| self.entities.bounds(slot),
+        );
+        let refused = if area.is_some_and(|area| physics::is_stuck(&self.world, &area)) {
+            Some(Attempt::Blocked)
+        } else if crowd >= settings.max_nearby {
+            Some(Attempt::Crowded)
+        } else if twin {
+            self.spawning.random = random.clone();
+            Some(Attempt::Crowded)
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
+            if let Ok(slot) = placed {
+                self.entities
+                    .remove_where(|entities, other| entities.root(other) == slot);
+            }
+            return refused;
+        }
+        self.spawning.random = random;
+        self.spawner_flames(pos, at, Default::default());
+        Attempt::Spawned
+    }
+
+    /// Where a spawner tries next: a spot drawn around the block, unless the
+    /// mob's data names one.
+    pub(super) fn spawner_point(
+        &mut self,
+        pos: BlockPos,
+        spread: f64,
+        entity: &Compound,
+    ) -> Option<[f64; 3]> {
         let named = entity.list("Pos").and_then(|list| match list {
             [x, y, z] => Some([x.as_double()?, y.as_double()?, z.as_double()?]),
             _ => None,
         });
-        let at = named.unwrap_or_else(|| {
+        let point = named.unwrap_or_else(|| {
             let x = f64::from(pos.x)
                 + (self.spawning.random.next_f64() - self.spawning.random.next_f64()) * spread
                 + 0.5;
@@ -265,59 +605,66 @@ impl Game {
                 + 0.5;
             [x, y, z]
         });
-        let (width, height) = ty.dimensions();
-        let radius = f64::from(width) * 0.5;
-        let area = Aabb {
-            min: [at[0] - radius, at[1], at[2] - radius],
-            max: [at[0] + radius, at[1] + f64::from(height), at[2] + radius],
-        };
-        if physics::is_stuck(&self.world, &area)
-            || !self.spawner_allows(ty, at, data.compound("custom_spawn_rules"))
-        {
-            return Attempt::Blocked;
-        }
+        // Keep invalid positions away from collision and section arithmetic.
+        point
+            .iter()
+            .all(|v| v.abs() <= 30_000_000.)
+            .then_some(point)
+    }
 
-        let near = Aabb {
-            min: [pos.x, pos.y, pos.z].map(|axis| f64::from(axis) - spread),
-            max: [pos.x, pos.y, pos.z].map(|axis| f64::from(axis) + 1.0 + spread),
-        };
-        let mut nearby = 0;
-        self.entities.visit_sections(&near, |slot| {
-            if slot.is_mob() {
-                let mob = self.entities.mob(slot);
-                nearby += i32::from(mob.type_id == type_id && intersects(&near, &mob.bbox()));
-            }
-        });
-        if nearby >= settings.max_nearby {
-            return Attempt::Crowded;
-        }
-
+    /// Places the mob a spawner's `data` describes and dresses it from the
+    /// equipment table, if the data names one. Trial spawners let any mob be.
+    pub(super) fn spawner_mob(
+        &mut self,
+        ty: RegisteredMob,
+        at: [f64; 3],
+        entity: &Compound,
+        data: &Compound,
+        trial: bool,
+    ) -> Result<crate::entity::Slot, Attempt> {
         let yaw = self.spawning.random.next_f32() * 360.0;
+        let mut entity = entity.clone();
+        if trial {
+            // Riders each face their own way.
+            turn_riders(&mut entity, &mut || self.spawning.random.next_f32() * 360.0);
+        } else if light_rules(data).is_none()
+            && !comforts(
+                &self.world,
+                block_at(at),
+                ty.comfort(),
+                current_shade(&self.world),
+            )
+        {
+            return Err(Attempt::Blocked);
+        }
         let area = ty.initial_box(at);
-        if super::spawning::mob_obstructs(&self.entities, &area)
+        if !ty.hooks().elbows_in && super::spawning::mob_obstructs(&self.entities, &area)
             || self.players.iter().any(|player| {
                 player.game_mode != GameMode::Spectator
                     && !player.vitals.is_dead()
                     && intersects(&area, &player.hitbox())
             })
         {
-            return Attempt::Blocked;
+            return Err(Attempt::Blocked);
         }
         let slot = if entity.len() == 1 {
-            self.spawn_from_id(ty, at, yaw)
+            self.spawn_from_spawner(ty, at, yaw)
         } else {
-            let mut entity = entity.clone();
             entity.insert("Rotation", vec![Tag::Float(yaw), Tag::Float(0.0)]);
-            let Ok(slot) = self.summon(type_id.name(), at, entity) else {
-                return Attempt::Crowded;
+            drop_strangers(&mut entity);
+            let Ok(slot) = self.summon_command(ty.id().name(), at, Some(entity)) else {
+                return Err(Attempt::Crowded);
             };
             slot
         };
         if let Some(gear) = data.compound("equipment")
             && let Some(table) = gear.str("loot_table")
         {
+            let stage = Stage::mob(&self.players, &self.entities, slot);
+            let mob = self.entities.mob(slot);
+            let stacks = crate::loot::entity_roll(&mut self.world, table, mob, stage);
             let mob = self.entities.mob_mut(slot);
-            for stack in crate::loot::entity_roll(&mut self.world, table, mob) {
+            for stack in stacks {
                 use glowberry_data::EquipmentSlot;
                 let name = match crate::inventory::equipment_slot(&stack) {
                     Some(EquipmentSlot::Head) => "head",
@@ -335,24 +682,7 @@ impl Game {
                 mob.set_equipment(name, &stack, chance);
             }
         }
-        let id = self.entities.mob(slot).id;
-        self.apply_effects([Effect::Event {
-            except: None,
-            event: LevelEvent {
-                event: SPAWN_PARTICLES,
-                pos,
-                data: 0,
-                global: false,
-            },
-        }]);
-        self.broadcast_entity(
-            id,
-            encode(&play::EntityEvent {
-                entity_id: id,
-                event: SPAWN_POOF,
-            }),
-        );
-        Attempt::Spawned
+        Ok(slot)
     }
 
     /// Whether the mob may appear at `at` for a spawner: no hostile mobs on
@@ -363,9 +693,9 @@ impl Game {
         &mut self,
         ty: RegisteredMob,
         at: [f64; 3],
-        rules: Option<&Compound>,
+        rules: Option<LightRules>,
     ) -> bool {
-        if ty.despawns_on_peaceful()
+        if spawns::category(ty.id()) == Some(Category::Monster)
             && self.world.difficulty() == glowberry_anvil::Difficulty::Peaceful
         {
             return false;
@@ -375,11 +705,11 @@ impl Game {
             at[1].floor() as i32,
             at[2].floor() as i32,
         );
-        if let Some(rules) = rules {
+        if let Some((block, sky)) = rules {
             let Some(chunk) = self.world.loaded(ChunkPos::of_block(pos)) else {
                 return false;
             };
-            let accepts = |key, channel| {
+            let accepts = |(min, max): (i32, i32), channel| {
                 let level = i32::from(chunk.light().level(
                     channel,
                     (pos.x & 15) as usize,
@@ -391,17 +721,9 @@ impl Game {
                 } else {
                     level
                 };
-                if let Some(limit) = rules.int(key) {
-                    return level == limit;
-                }
-                rules.compound(key).is_none_or(|range| {
-                    let min = range.int("min_inclusive").unwrap_or(0);
-                    let max = range.int("max_inclusive").unwrap_or(15);
-                    (min..=max).contains(&level)
-                })
+                (min..=max).contains(&level)
             };
-            return accepts("block_light_limit", Channel::Block)
-                && accepts("sky_light_limit", Channel::Sky);
+            return accepts(block, Channel::Block) && accepts(sky, Channel::Sky);
         }
         match ty.natural_spawn() {
             Some(NaturalSpawn::NetherMonster { .. }) => {
@@ -424,6 +746,8 @@ impl Game {
                         pos.z,
                     )));
             }
+            // `comforts` looks at the ground.
+            Some(NaturalSpawn::Ocelot) => return self.spawning.random.below(3) != 0,
             Some(NaturalSpawn::LavaCreature) => {
                 return crate::entity::mob::vanilla::strider::has_open_column(
                     &self.world,
@@ -431,11 +755,45 @@ impl Game {
                     self.world.max_y(),
                 );
             }
+            Some(NaturalSpawn::Animal { ground_tag }) => {
+                if ty.hooks().beach && !super::spawning::on_beach(pos.y, self.world.sea_level()) {
+                    return false;
+                }
+                let below = self.world.block(BlockPos::new(pos.x, pos.y - 1, pos.z));
+                let Some(chunk) = self.world.loaded(ChunkPos::of_block(pos)) else {
+                    return false;
+                };
+                let light = chunk.light();
+                let (lx, lz) = ((pos.x & 15) as usize, (pos.z & 15) as usize);
+                return super::spawning::animal_allows(
+                    ground_tag,
+                    below,
+                    light.level(Channel::Sky, lx, pos.y, lz),
+                    light.level(Channel::Block, lx, pos.y, lz),
+                );
+            }
             Some(
                 NaturalSpawn::Monster { .. }
                 | NaturalSpawn::Exposed { .. }
                 | NaturalSpawn::Submerged { .. },
             ) => {}
+            Some(NaturalSpawn::Water(species)) => {
+                let column =
+                    [-1, 0, 1].map(|dy| self.world.block(BlockPos::new(pos.x, pos.y + dy, pos.z)));
+                return super::spawning::water_spawn(
+                    species,
+                    pos.y - self.world.sea_level(),
+                    column,
+                    || self.world.brightness(pos),
+                    || self.world.biome([pos.x, pos.y, pos.z]),
+                );
+            }
+            Some(NaturalSpawn::Guardian) => {
+                return (self.spawning.random.below(20) == 0 || !self.world.sees_sky(pos))
+                    && self.world.block(pos).data().fluid.is_water();
+            }
+            None if ty.hooks().dark_spawner
+                || ty.despawns_on_peaceful() && !ty.hooks().lit_spawner => {}
             _ => return true,
         }
         let shade = current_shade(&self.world);
@@ -448,13 +806,18 @@ impl Game {
                 .light()
                 .level(channel, (pos.x & 15) as usize, pos.y, (pos.z & 15) as usize)
         };
-        monster_light(
+        let dark = monster_light(
             level(Channel::Sky),
             || level(Channel::Block),
             shade,
             &mut self.spawning.random,
             rule,
-        )
+        );
+        if !dark && matches!(ty.natural_spawn(), Some(NaturalSpawn::Submerged { .. })) {
+            // Its biome roll, which a spawner makes nothing of.
+            self.spawning.random.below(1);
+        }
+        dark
     }
 
     /// Starts the wait for the next spawn: a random time between the
@@ -463,7 +826,7 @@ impl Game {
     fn restart_spawner(&mut self, pos: BlockPos, cart: Option<crate::entity::Slot>) -> i32 {
         let nbt = match cart {
             Some(slot) => Some(self.entities.cart_mut(slot).data_mut()),
-            None => self.world.spawner_nbt_mut(pos),
+            None => self.world.ticker_nbt_mut(pos, TickerKind::Spawner),
         };
         let Some(nbt) = nbt else {
             return 0;
@@ -473,36 +836,18 @@ impl Game {
         let delay = if settings.max_delay <= settings.min_delay {
             settings.min_delay
         } else {
-            settings.min_delay
-                + self
-                    .spawning
-                    .random
-                    .below(settings.max_delay - settings.min_delay)
+            let span = settings.max_delay.saturating_sub(settings.min_delay);
+            settings.min_delay + self.spawning.random.below(span)
         };
+        // A wait too long to save is as long as one can be.
+        let delay = delay.clamp(i16::MIN.into(), i16::MAX.into());
         nbt.insert("Delay", delay as i16);
-        let potentials = nbt.list("SpawnPotentials").unwrap_or_default();
-        let mut weights = potentials.iter().map(|entry| {
-            entry
-                .as_compound()
-                .and_then(|entry| entry.int("weight"))
-                .unwrap_or(1)
-                .max(0)
-        });
-        // Keep the current spawn data if the list has no valid draw.
-        if let Some(total) = weights.clone().try_fold(0, i32::checked_add)
-            && total > 0
-        {
-            let mut roll = self.spawning.random.below(total);
-            if let Some(chosen) = weights.position(|weight| {
-                roll -= weight;
-                roll < 0
-            }) && let Some(data) = potentials[chosen]
-                .as_compound()
-                .and_then(|entry| entry.get("data"))
-                .cloned()
-            {
-                nbt.insert("SpawnData", data);
-            }
+        // Keep the current spawn data if the list has nothing to draw.
+        let next = draw_next(nbt, &mut |total| self.spawning.random.below(total));
+        if let Some(data) = next {
+            nbt.insert("SpawnData", data);
+        } else if chosen(nbt).is_none() {
+            nbt.insert("SpawnData", nobody());
         }
         if let Some(slot) = cart {
             let id = self.entities.cart(slot).id;
@@ -520,7 +865,7 @@ impl Game {
     }
 }
 
-enum Attempt {
+pub(super) enum Attempt {
     Spawned,
     /// Nothing there: no room, or the light or difficulty is wrong.
     Blocked,
@@ -590,7 +935,12 @@ mod tests {
                 .set_block_entity(pos, BlockEntityData::from_nbt(Box::new(nbt)));
             game.spawning.random.reseed(f[2].parse().unwrap());
             game.tick_spawners();
-            let delay = game.world.spawner_nbt(pos).unwrap().int("Delay").unwrap();
+            let delay = game
+                .world
+                .ticker_nbt(pos, TickerKind::Spawner)
+                .unwrap()
+                .int("Delay")
+                .unwrap();
             let next = game.spawning.random.next_i32();
             let actual = game
                 .entities
@@ -718,7 +1068,10 @@ mod tests {
                 "{row}"
             );
             assert_eq!(
-                game.world.spawner_nbt(pos).unwrap().int("Delay"),
+                game.world
+                    .ticker_nbt(pos, TickerKind::Spawner)
+                    .unwrap()
+                    .int("Delay"),
                 fields[3].parse().ok(),
                 "{row}"
             );
@@ -726,6 +1079,462 @@ mod tests {
             cases += 1;
         }
         assert!(cases > 0);
+    }
+
+    /// Enough light keeps a monster away, unless the spawner
+    /// has light rules of its own, and a wolf off the grass wants the light.
+    #[test]
+    fn endermen_accept_open_end_sky_but_still_need_dark_blocks() {
+        use crate::game::{
+            commands::probe_tag,
+            dragon_fight::tests::{stand, test_world, visit},
+            entity_chunks::tests::load,
+        };
+        let dir = test_world();
+        let (mut game, _rx) = visit(&dir, 3);
+        game.enter(crate::world::Dimension::End);
+        stand(&mut game, [512.5, 70., 3.5]);
+        load(&mut game, ChunkPos { x: 32, z: 0 });
+        game.world
+            .set_difficulty(glowberry_anvil::Difficulty::Normal);
+        let pos = BlockPos::new(514, 70, 3);
+        game.world
+            .set_block(BlockPos::new(517, 69, 3), block::STONE);
+        for (light, count) in [(block::SEA_LANTERN, 0), (block::AIR, 1)] {
+            game.world.set_block(BlockPos::new(517, 74, 3), light);
+            game.world.set_block(pos, block::SPAWNER);
+            let tag = probe_tag(
+                "{id:'minecraft:mob_spawner',Delay:0s,SpawnCount:64s,SpawnData:{entity:{id:'minecraft:enderman',Pos:[517.5d,70d,3.5d],NoAI:1b}}}",
+            );
+            game.world.set_block_entity(
+                pos,
+                crate::block_entity::BlockEntityData::from_nbt(Box::new(tag)),
+            );
+            game.world.settle_test_light();
+            game.tick_spawners();
+            assert_eq!(game.entities.mob_slots().count(), count);
+        }
+    }
+
+    #[test]
+    fn a_spawner_minds_the_light_its_mob_likes() {
+        use crate::{
+            block_entity::BlockEntityData,
+            game::{
+                commands::{console, probe_tag},
+                entity_chunks::tests::{TestWorld, join_probe, load, open_game},
+            },
+        };
+        let dir = TestWorld(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let mut game = open_game(&dir.0);
+        let pos = BlockPos::new(8, 160, 8);
+        for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
+            load(&mut game, ChunkPos { x, z });
+        }
+        join_probe(&mut game, [8.5, 160., 5.]);
+        game.world
+            .set_difficulty(glowberry_anvil::Difficulty::Normal);
+        for rule in ["spawn_mobs", "advance_time"] {
+            console(&mut game, &format!("gamerule {rule} false"));
+        }
+        console(&mut game, "fill 3 159 3 13 163 13 stone hollow");
+        let anything = "custom_spawn_rules:{},";
+        for (light, rules, mob, floor, spawns) in [
+            (11, "", "blaze", "stone", true),
+            (12, "", "blaze", "stone", false),
+            (12, anything, "blaze", "stone", true),
+            (11, "", "wolf", "snow_block", false),
+            (12, "", "wolf", "snow_block", true),
+            (9, "", "wolf", "grass_block", true),
+        ] {
+            console(&mut game, &format!("fill 4 159 4 12 159 12 {floor}"));
+            console(
+                &mut game,
+                &format!("fill 4 160 4 12 162 12 light[level={light}]"),
+            );
+            game.world.set_block(pos, block::SPAWNER);
+            game.world.settle_test_light();
+            let nbt = format!(
+                "{{id:\"minecraft:mob_spawner\",Delay:0s,SpawnCount:200s,SpawnRange:3s,SpawnData:{{{rules}entity:{{id:{mob}}}}}}}"
+            );
+            game.world
+                .set_block_entity(pos, BlockEntityData::from_nbt(Box::new(probe_tag(&nbt))));
+            game.tick_spawners();
+            let any = game.entities.mob_slots().next().is_some();
+            assert_eq!(any, spawns, "{mob} on {floor} in light {light} {rules}");
+            game.entities.remove_where(|_, slot| slot.is_mob());
+        }
+    }
+
+    /// Every number as large or small as it can be, one key at a time and all
+    /// at once. A turn has to end, and soon.
+    #[test]
+    fn a_spawner_gets_through_any_number() {
+        use crate::{
+            block_entity::BlockEntityData,
+            game::entity_chunks::tests::{TestWorld, join_probe, load, open_game},
+        };
+        let dir = TestWorld(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let mut game = open_game(&dir.0);
+        let pos = BlockPos::new(8, 160, 8);
+        for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
+            load(&mut game, ChunkPos { x, z });
+        }
+        join_probe(&mut game, [8.5, 160., 5.]);
+        game.world.set_block(pos, block::SPAWNER);
+        let pig = || Compound::new().with("entity", Compound::new().with("id", "minecraft:pig"));
+        let sets = DEFAULTS
+            .map(|(key, _)| vec![key])
+            .into_iter()
+            .chain([DEFAULTS.map(|(key, _)| key).to_vec()]);
+        for keys in sets {
+            for value in [
+                Tag::Int(i32::MAX),
+                Tag::Int(i32::MIN),
+                Tag::Long(i64::MAX),
+                Tag::Double(f64::NAN),
+                Tag::Double(1e300),
+            ] {
+                let mut nbt = Compound::new()
+                    .with("id", "minecraft:mob_spawner")
+                    .with("Delay", 0_i16)
+                    .with("SpawnData", pig());
+                for key in &keys {
+                    nbt.insert(*key, value.clone());
+                }
+                game.world
+                    .set_block_entity(pos, BlockEntityData::from_nbt(Box::new(nbt)));
+                for _ in 0..3 {
+                    game.tick_spawners();
+                }
+                let settings =
+                    Settings::read(game.world.ticker_nbt(pos, TickerKind::Spawner).unwrap());
+                assert!(settings.count <= i32::from(i16::MAX), "{keys:?} {value:?}");
+                game.entities.remove_where(|_, _| true);
+            }
+        }
+    }
+
+    /// The riders of a cart that isn't let in go with it.
+    #[test]
+    fn a_refused_cart_takes_its_riders_along() {
+        use crate::{
+            block_entity::BlockEntityData,
+            game::{
+                commands::probe_tag,
+                entity_chunks::tests::{TestWorld, join_probe, load, open_game},
+            },
+        };
+        let dir = TestWorld(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let mut game = open_game(&dir.0);
+        let pos = BlockPos::new(8, 160, 8);
+        for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
+            load(&mut game, ChunkPos { x, z });
+        }
+        join_probe(&mut game, [8.5, 160., 5.]);
+        game.world.set_block(pos, block::SPAWNER);
+        for (extra, entity, stay) in [
+            // The spawner itself is in the way.
+            ("", "Pos:[8.5d,160d,8.5d]", 0),
+            ("MaxNearbyEntities:0s", "Pos:[8.5d,162d,8.5d]", 0),
+            // The first is in the next one's way only by name.
+            ("", "Pos:[8.5d,162d,8.5d],UUID:[I;1,2,3,4]", 2),
+        ] {
+            let nbt = format!(
+                "{{id:\"minecraft:mob_spawner\",Delay:0s,SpawnCount:3s,{extra}{}SpawnData:{{entity:{{id:minecart,{entity},Passengers:[{{id:cow}}]}}}}}}",
+                if extra.is_empty() { "" } else { "," },
+            );
+            game.world
+                .set_block_entity(pos, BlockEntityData::from_nbt(Box::new(probe_tag(&nbt))));
+            game.tick_spawners();
+            assert_eq!(game.entities.all_slots().count(), stay, "{extra} {entity}");
+            game.entities.remove_where(|_, _| true);
+        }
+    }
+
+    #[test]
+    fn a_spawner_seats_a_pig_on_primed_tnt_and_leaves_a_tagged_skeleton_unarmed() {
+        use crate::block_entity::BlockEntityData;
+        use crate::game::{
+            commands::{console, probe_tag},
+            entity_chunks::tests::{TestWorld, join_probe, load, open_game},
+        };
+        let dir = TestWorld(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let mut game = open_game(&dir.0);
+        let pos = BlockPos::new(8, 160, 8);
+        load(&mut game, ChunkPos::of_block(pos));
+        join_probe(&mut game, [8.5, 160., 5.]);
+        console(&mut game, "gamerule spawn_mobs false");
+        game.world
+            .set_difficulty(glowberry_anvil::Difficulty::Normal);
+        game.world.set_block(pos, block::SPAWNER);
+        for kind in [
+            "tnt,fuse:80s,Passengers:[{id:pig,NoAI:1b}]",
+            "skeleton,NoAI:1b",
+        ] {
+            let nbt = format!(
+                r#"{{id:"minecraft:mob_spawner",Delay:0s,SpawnCount:1s,SpawnData:{{custom_spawn_rules:{{}},entity:{{id:{kind},Pos:[8.5d,162d,8.5d]}}}}}}"#
+            );
+            game.world
+                .set_block_entity(pos, BlockEntityData::from_nbt(Box::new(probe_tag(&nbt))));
+            game.tick_spawners();
+            let slot = game.entities.mob_slots().next().expect("spawned mob");
+            if kind.starts_with("tnt") {
+                let root = game.entities.root(slot);
+                assert_eq!(root.pool(), crate::entity::TNT);
+                assert_eq!(
+                    game.entities.snapshot_tree(root).unwrap().passengers.len(),
+                    1
+                );
+                game.tick_entities();
+                assert_eq!(
+                    game.entities.mob(slot).pos[1],
+                    game.entities.tnt(root).bounds().max[1]
+                );
+            } else {
+                assert!(game.entities.mob(slot).equipment("mainhand").is_empty());
+            }
+            game.entities.remove_where(|_, _| true);
+        }
+    }
+
+    /// Ordinary spawners with settings of every sort, a tick at a time.
+    #[test]
+    fn odd_spawners_match_vanilla() {
+        use crate::{
+            block_entity::BlockEntityData,
+            game::{
+                commands::{console, probe_tag},
+                entity_chunks::tests::{TestWorld, join_probe, load, open_game},
+                trials::tests::canonical,
+            },
+        };
+        let Some(path) = std::env::var_os("GLOWBERRY_SPAWNER_TRACE") else {
+            return;
+        };
+        let trace = std::fs::read_to_string(path).unwrap();
+        let only = std::env::var("GLOWBERRY_SPAWNER_CASE").unwrap_or_default();
+        let dir = TestWorld(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let mut game = open_game(&dir.0);
+        console(&mut game, "gamerule spawn_mobs false");
+        let pos = BlockPos::new(8, 160, 8);
+        for (x, z) in (-1..=1).flat_map(|x| (-1..=1).map(move |z| (x, z))) {
+            load(&mut game, ChunkPos { x, z });
+        }
+        join_probe(&mut game, [8.5, 160., 5.]);
+        console(&mut game, "fill 4 159 4 12 159 12 grass_block");
+        let text = |nbt: &Compound| canonical(&Tag::compound(nbt.clone()));
+        // `spawner_trials_match_vanilla` covers what is in the slots.
+        let worn = |name: &str, gear: &Compound| {
+            let slots: std::collections::BTreeSet<_> = gear.iter().map(|(slot, _)| slot).collect();
+            // Loot has a random of its own, which nothing here seeds.
+            let rolled = name.contains("loot_table");
+            if rolled {
+                String::new()
+            } else {
+                format!("{slots:?}")
+            }
+        };
+        // Nor which slots it gives a chance to.
+        let left = |name: &str, chances: &Compound| {
+            let rolled = name.contains("slot_drop_chances");
+            if rolled { String::new() } else { text(chances) }
+        };
+        // A slime looks another way at once, and the rest don't say.
+        let facing = |kind: &str, yaw: f32| {
+            let turns = ["slime", "magma_cube", "sulfur_cube"];
+            let still = [
+                "arrow",
+                "armor_stand",
+                "item",
+                "minecart",
+                "tnt",
+                "experience_orb",
+            ];
+            let kind = kind.trim_start_matches("minecraft:");
+            if turns.contains(&kind) || still.contains(&kind) {
+                0.
+            } else {
+                yaw
+            }
+        };
+        let (mut ticks, mut wrong) = (0, Vec::new());
+        for plot in trace.split("case ").skip(1) {
+            let (head, body) = plot.split_once("\nseed ").unwrap();
+            let name = head.lines().next().unwrap();
+            // Glowberry has none of these to spawn.
+            let missing = [
+                "entity:{}",
+                "player",
+                "dragon",
+                " creaking",
+                // Vanilla makes an item of nothing, which is gone at once.
+                "{id:item}",
+            ];
+            if !name.contains(&*only) || missing.iter().any(|kind| name.contains(kind)) {
+                continue;
+            }
+            game.world
+                .set_difficulty(glowberry_anvil::Difficulty::Normal);
+            game.world.set_day_time(6000);
+            let mut crowd = None;
+            let mut nbt = Compound::new();
+            for line in head.lines().skip(1) {
+                if let Some(rest) = line.strip_prefix("do crowd ") {
+                    crowd = rest.split_once(' ');
+                } else if let Some(rest) = line.strip_prefix("do ") {
+                    console(&mut game, rest);
+                } else {
+                    nbt = probe_tag(line.strip_prefix("nbt ").unwrap());
+                }
+            }
+            game.world.set_block(pos, block::SPAWNER);
+            game.world.step_time_and_weather();
+            game.world.settle_test_light();
+            for run in body.split("\nseed ") {
+                let mut lines = run.lines().peekable();
+                let seed: i64 = lines.next().unwrap().parse().unwrap();
+                game.entities.remove_where(|_, _| true);
+                if let Some((count, kind)) = crowd {
+                    for i in 0..count.parse().unwrap() {
+                        let at = [8.5 + f64::from(i), 163., 8.5];
+                        let still = probe_tag("{NoAI:1b,NoGravity:1b}");
+                        game.summon(&format!("minecraft:{kind}"), at, still)
+                            .unwrap();
+                    }
+                }
+                let mut seen: Vec<_> = game.entities.all_slots().collect();
+                game.world
+                    .set_block_entity(pos, BlockEntityData::from_nbt(Box::new(nbt.clone())));
+                let mut tick = 0;
+                while let Some(row) = lines.next() {
+                    let (next, saved) = row.strip_prefix("t ").unwrap().split_once(' ').unwrap();
+                    game.spawning
+                        .random
+                        .reseed((seed * 64 + tick) * 104_729 + 31);
+                    game.world.trace = Some(Vec::new());
+                    game.tick_spawners();
+                    let felt: Vec<_> = game
+                        .world
+                        .trace
+                        .take()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|traced| match traced {
+                            crate::world::Traced::Heard(event, at) => {
+                                let events =
+                                    glowberry_data::StaticRegistry::get("minecraft:game_event");
+                                let name = events.unwrap().entries[usize::from(event)];
+                                Some(format!("event {name} {at:?}"))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let draw = game.spawning.random.next_i32();
+                    let mut want = vec![format!("draw {next}"), next_up(&probe_tag(saved))];
+                    while let Some(event) = lines.next_if(|line| line.starts_with("event ")) {
+                        let f = event.split(' ').collect::<Vec<_>>();
+                        let at = [f[2], f[3], f[4]].map(|n| n.parse::<f64>().unwrap());
+                        want.push(format!("event {} {at:?}", f[1]));
+                    }
+                    while let Some(mob) =
+                        lines.next_if(|line| line.starts_with("mob ") || line.starts_with("rider "))
+                    {
+                        let f = mob.splitn(7, ' ').collect::<Vec<_>>();
+                        let at = [f[2], f[3], f[4]].map(|n| n.parse::<f64>().unwrap());
+                        let yaw = f[5].parse::<f32>().unwrap();
+                        // Two compounds, the first of them often empty.
+                        let (gear, drops) = f[6].split_at(split_tags(f[6]));
+                        want.push(format!(
+                            "{} {at:?} {} {} {}",
+                            f[1],
+                            facing(f[1], yaw),
+                            worn(name, &probe_tag(gear)),
+                            left(name, &probe_tag(drops.trim()))
+                        ));
+                    }
+                    let saved = game.world.ticker_nbt(pos, TickerKind::Spawner).unwrap();
+                    let mut got = vec![format!("draw {draw}"), next_up(saved)];
+                    got.extend(felt);
+                    let slots: Vec<_> = game.entities.all_slots().collect();
+                    for slot in slots {
+                        if seen.contains(&slot) {
+                            continue;
+                        }
+                        seen.push(slot);
+                        let (kind, _) = game.entities.description(slot);
+                        // Vanilla seats a rider on its first turn.
+                        let root = game.entities.root(slot);
+                        let (_, _, at) = game.entities.identity(root);
+                        let (yaw, extra) = if slot.is_mob() {
+                            let mob = game.entities.mob(slot);
+                            (mob.yaw, mob.extra.clone())
+                        } else {
+                            (0., None)
+                        };
+                        let data = |key: &str| extra.as_deref().and_then(|nbt| nbt.compound(key));
+                        let empty = Compound::new();
+                        got.push(format!(
+                            "{kind} {at:?} {} {} {}",
+                            facing(kind, yaw),
+                            worn(name, data("equipment").unwrap_or(&empty)),
+                            left(name, data("drop_chances").unwrap_or(&empty))
+                        ));
+                    }
+                    got.sort();
+                    want.sort();
+                    if got != want {
+                        wrong.push(format!(
+                            "{name} seed {seed} tick {tick}\n  got  {}\n  want {}",
+                            got.join("\n       "),
+                            want.join("\n       ")
+                        ));
+                    }
+                    ticks += 1;
+                    tick += 1;
+                }
+            }
+        }
+        assert!(ticks > 0);
+        let cases: std::collections::BTreeSet<_> = wrong
+            .iter()
+            .map(|line| line.split_inclusive(" seed ").next().unwrap())
+            .collect();
+        let shown = wrong
+            .iter()
+            .take(12)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            wrong.is_empty(),
+            "{} of {ticks}: {cases:#?}\n{shown}",
+            wrong.len()
+        );
+    }
+
+    /// How long a spawner has to wait and what for.
+    fn next_up(nbt: &Compound) -> String {
+        let delay = nbt.get("Delay").map(|_| Settings::read(nbt).delay);
+        let next = chosen(nbt).map(|data| {
+            let id = data.compound("entity").unwrap().str("id");
+            let id = id.unwrap_or("nothing").trim_start_matches("minecraft:");
+            // Vanilla drops an id it can't read when it saves.
+            if id.contains('!') { "nothing" } else { id }
+        });
+        format!("{delay:?} then {next:?}")
+    }
+
+    /// Where the first of two compounds in a line ends.
+    fn split_tags(text: &str) -> usize {
+        let mut depth = 0;
+        for (at, c) in text.char_indices() {
+            depth += i32::from(c == '{') - i32::from(c == '}');
+            if depth == 0 {
+                return at + 1;
+            }
+        }
+        text.len()
     }
 
     #[test]
@@ -796,7 +1605,7 @@ mod tests {
         };
         for _ in 0..50 {
             game.world
-                .spawner_nbt_mut(pos)
+                .ticker_nbt_mut(pos, TickerKind::Spawner)
                 .unwrap()
                 .insert("Delay", 0_i16);
             game.tick_spawners();
@@ -901,7 +1710,7 @@ mod tests {
         let mut game = open_game(&dir.0);
         load(&mut game, origin);
         assert_eq!(
-            Settings::read(game.world.spawner_nbt(pos).unwrap()).delay,
+            Settings::read(game.world.ticker_nbt(pos, TickerKind::Spawner).unwrap()).delay,
             100
         );
         game.tick_spawners();
@@ -936,7 +1745,7 @@ mod tests {
                 .is_unsaved(game.world.game_time())
         );
         assert_eq!(
-            Settings::read(game.world.spawner_nbt(pos).unwrap()).delay,
+            Settings::read(game.world.ticker_nbt(pos, TickerKind::Spawner).unwrap()).delay,
             95
         );
         game.shutdown();
@@ -945,9 +1754,134 @@ mod tests {
         let mut reopened = open_game(&dir.0);
         load(&mut reopened, origin);
         assert_eq!(
-            Settings::read(reopened.world.spawner_nbt(pos).unwrap()).delay,
+            Settings::read(reopened.world.ticker_nbt(pos, TickerKind::Spawner).unwrap()).delay,
             95
         );
         reopened.shutdown();
+    }
+
+    #[test]
+    fn animal_spawner_light_matches_vanilla() {
+        use crate::{
+            block_entity::BlockEntityData,
+            game::entity_chunks::tests::{TestWorld, join_probe, load, open_game},
+        };
+        let Some(path) = std::env::var_os("GLOWBERRY_ANIMAL_LIGHT_TRACE") else {
+            return;
+        };
+        let trace = std::fs::read_to_string(path).unwrap();
+        let dir = TestWorld(
+            std::env::temp_dir().join(format!("glowberry-animal-spawner-{}", uuid::Uuid::new_v4())),
+        );
+        let mut game = open_game(&dir.0);
+        for cx in -1..=1 {
+            for cz in -1..=1 {
+                load(&mut game, ChunkPos { x: cx, z: cz });
+            }
+        }
+        game.world
+            .set_difficulty(glowberry_anvil::Difficulty::Normal);
+        join_probe(&mut game, [8.5, 160., 5.]);
+        let pos = BlockPos::new(8, 160, 8);
+        let target = BlockPos::new(10, 160, 8);
+        game.world.set_block(pos, block::SPAWNER);
+        let mut prev_sky = None;
+        let mut prev_block = None;
+        let mut cases = 0;
+        for row in trace
+            .lines()
+            .filter_map(|line| line.strip_prefix("spawner "))
+        {
+            let [animal, floor, time, sky, block_light, darken, expected] = row
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let sky: u8 = sky.parse().unwrap();
+            let block_light: u8 = block_light.parse().unwrap();
+            let darken: u8 = darken.parse().unwrap();
+            let expected: usize = expected.parse().unwrap();
+            game.world
+                .set_day_time(if time == "night" { 18000 } else { 6000 });
+            game.world.step_time_and_weather();
+            assert_eq!(game.world.sky_darken(), darken, "{row}");
+            if prev_sky != Some(sky) {
+                let leaf_y = if sky == 15 {
+                    -1
+                } else {
+                    target.y + 14 - i32::from(sky)
+                };
+                for y in [target.y + 5, target.y + 6, target.y + 14] {
+                    let state = if y == leaf_y {
+                        block::OAK_LEAVES
+                    } else {
+                        block::AIR
+                    };
+                    for x in -8..=28 {
+                        for z in -8..=28 {
+                            game.world.set_block(BlockPos::new(x, y, z), state);
+                        }
+                    }
+                }
+                prev_sky = Some(sky);
+            }
+            if prev_block != Some(block_light) {
+                let at_target = if block_light == 15 {
+                    block::LIGHT.with_str("level", "15").unwrap()
+                } else {
+                    block::AIR
+                };
+                let above = if block_light == 8 || block_light == 9 {
+                    block::LIGHT
+                        .with_str("level", &(block_light + 2).to_string())
+                        .unwrap()
+                } else {
+                    block::AIR
+                };
+                game.world.set_block(target, at_target);
+                game.world
+                    .set_block(BlockPos::new(target.x, target.y + 2, target.z), above);
+                prev_block = Some(block_light);
+            }
+            let floor_state = glowberry_data::BlockId::from_name(floor)
+                .unwrap()
+                .default_state();
+            game.world
+                .set_block(BlockPos::new(target.x, target.y - 1, target.z), floor_state);
+            game.world.settle_test_light();
+            assert_eq!(game.world.sky_light(target), sky, "{row}");
+            assert_eq!(game.world.block_light(target), block_light, "{row}");
+            let nbt = Compound::new()
+                .with("id", "minecraft:mob_spawner")
+                .with("Delay", 0_i16)
+                .with("SpawnCount", 1_i16)
+                .with("MaxNearbyEntities", 1_i16)
+                .with("MinSpawnDelay", 3_i16)
+                .with("MaxSpawnDelay", 3_i16)
+                .with(
+                    "SpawnData",
+                    Compound::new().with(
+                        "entity",
+                        Compound::new().with("id", animal).with(
+                            "Pos",
+                            vec![Tag::Double(10.5), Tag::Double(160.0), Tag::Double(8.5)],
+                        ),
+                    ),
+                );
+            game.world
+                .set_block_entity(pos, BlockEntityData::from_nbt(Box::new(nbt)));
+            game.tick_spawners();
+            let actual = game
+                .entities
+                .mob_slots()
+                .map(|slot| game.entities.mob(slot))
+                .filter(|mob| mob.pos == [10.5, 160.0, 8.5])
+                .count();
+            assert_eq!(actual, expected, "{row}");
+            game.entities.remove_where(|_, slot| slot.is_mob());
+            cases += 1;
+        }
+        assert!(cases > 0);
+        game.world.shutdown();
     }
 }

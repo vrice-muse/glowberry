@@ -15,16 +15,19 @@ use glowberry_protocol::{encode, packets::block::BlockPos, packets::play};
 
 use super::super::Game;
 use crate::{
-    block::{BlockWorld, flags, set_door_open},
+    block::{flags, set_door_open},
     entity::{
         Slot,
         mob::{
             Pursuit, Target,
-            villager::{Place, RESTOCK_LIMIT, job_sites, profession_at},
+            villager::{Place, Places, RESTOCK_LIMIT, job_sites, profession_at},
         },
     },
     world::{Dimension, chunk::ChunkPos},
 };
+
+mod alarms;
+mod gifts;
 
 /// How far a villager looks for a bed, job site or bell.
 const SCAN_RANGE: i32 = 48;
@@ -168,16 +171,23 @@ impl Game {
             self.wake_villager(slot, now);
             return None;
         }
+        if let Some(target) = self.shelter_goal(slot, here, now) {
+            return Some(target);
+        }
+        let villager = self.entities.mob(slot).villager()?;
         if let Some(bed) = villager.sleeping {
             let state = self.world.block(bed);
-            if activity == Activity::Rest
-                && Kind::Bed.matches(state)
-                && state.get(OCCUPIED) == Some(true)
-            {
+            let resting = activity == Activity::Rest && Kind::Bed.matches(state);
+            let here = crate::entity::mob::block_at(pos) == bed;
+            if resting && here && state.get(OCCUPIED) == Some(true) {
                 self.end_courtship(slot);
                 return Some(hold);
             }
-            self.wake_villager(slot, now);
+            // A loaded sleeper can take a free bed below, or walk back
+            // still asleep if the bed was already occupied.
+            if !resting || villager.brain.went_to_bed {
+                self.wake_villager(slot, now);
+            }
         }
         if now >= self.entities.mob(slot).villager()?.brain.next_search {
             self.villager_search(slot, here, now);
@@ -190,6 +200,11 @@ impl Game {
             Activity::Meet if villager.memories.meeting_point.is_none() => Activity::Idle,
             activity => activity,
         };
+        if self.world.raids.has_hero
+            && let Some(target) = self.gift_goal(slot)
+        {
+            return Some(target);
+        }
         if let Some(target) = self.villager_social_goal(slot, activity, now) {
             return Some(target);
         }
@@ -389,31 +404,40 @@ impl Game {
     }
 
     fn places_near(&self, origin: BlockPos, kind: Kind) -> Vec<(i64, BlockPos)> {
-        let mut found: Vec<(i64, BlockPos)> = Vec::new();
-        let y_range = origin.y - SCAN_RANGE..=origin.y + SCAN_RANGE;
-        for cx in (origin.x - SCAN_RANGE) >> 4..=(origin.x + SCAN_RANGE) >> 4 {
-            for cz in (origin.z - SCAN_RANGE) >> 4..=(origin.z + SCAN_RANGE) >> 4 {
+        let mut found = Vec::new();
+        self.visit_places(origin, origin, SCAN_RANGE, kind, |pos| {
+            let distance = crate::world::raids::block_distance(pos, origin);
+            if distance <= i64::from(SCAN_RANGE * SCAN_RANGE) {
+                found.push((distance, pos));
+            }
+        });
+        found.sort_by_key(|&(distance, _)| distance);
+        found
+    }
+
+    /// Visit each loaded section once, including when the listeners of
+    /// a single bell have overlapping search areas.
+    fn visit_places(
+        &self,
+        low: BlockPos,
+        high: BlockPos,
+        range: i32,
+        kind: Kind,
+        mut visit: impl FnMut(BlockPos),
+    ) {
+        let y_range = low.y - range..=high.y + range;
+        for cx in (low.x - range) >> 4..=(high.x + range) >> 4 {
+            for cz in (low.z - range) >> 4..=(high.z + range) >> 4 {
                 let Some(chunk) = self.world.loaded(ChunkPos { x: cx, z: cz }) else {
                     continue;
                 };
                 chunk.find_blocks(
                     y_range.clone(),
                     |state| kind.matches(state),
-                    |x, y, z| {
-                        let pos = BlockPos::new(cx * 16 + x as i32, y, cz * 16 + z as i32);
-                        let distance = [pos.x - origin.x, pos.y - origin.y, pos.z - origin.z]
-                            .map(|d| i64::from(d) * i64::from(d))
-                            .iter()
-                            .sum::<i64>();
-                        if distance <= i64::from(SCAN_RANGE * SCAN_RANGE) {
-                            found.push((distance, pos));
-                        }
-                    },
+                    |x, y, z| visit(BlockPos::new(cx * 16 + x as i32, y, cz * 16 + z as i32)),
                 );
             }
         }
-        found.sort_by_key(|&(distance, _)| distance);
-        found
     }
 
     pub(super) fn bed_for_child(&mut self, slot: Slot) -> Option<Place> {
@@ -477,6 +501,34 @@ impl Game {
             }
         }
         v.brain.chose_job_site = self.world.game_time();
+    }
+
+    /// Has a villager let go of a place an edit gave it that somebody else
+    /// already has.
+    pub(in crate::game) fn check_villager_places(&mut self, slot: Slot, before: Places) {
+        let here = dimension_index(self.world.dimension());
+        let kinds = [
+            Kind::Bed,
+            Kind::JobSite(None),
+            Kind::JobSite(None),
+            Kind::Bell,
+        ];
+        let Some(after) = self.entities.villager_places(slot) else {
+            return;
+        };
+        let taken: [bool; 4] = std::array::from_fn(|i| {
+            after[i] != before[i]
+                && after[i].is_some_and(|place| {
+                    place.dimension == here && self.claimed(Some(slot), place.pos, kinds[i])
+                })
+        });
+        if let Some(villager) = self.entities.mob_mut(slot).villager_mut() {
+            for (site, taken) in villager.memories.places_mut().into_iter().zip(taken) {
+                if taken {
+                    *site = None;
+                }
+            }
+        }
     }
 
     /// Forgets remembered blocks that have gone, and a profession that
@@ -562,6 +614,7 @@ impl Game {
         if now < villager.brain.next_work.max(WORK_INTERVAL) || self.rng.below(2) != 0 {
             return;
         }
+        let subject = self.entities.mob(slot).trade_subject(false);
         let villager = self
             .entities
             .mob_mut(slot)
@@ -578,6 +631,7 @@ impl Game {
                 trader,
                 origin,
                 v.level,
+                subject.as_deref(),
             )
         });
         if offers_updated
@@ -609,7 +663,7 @@ impl Game {
     fn sleep_in(&mut self, slot: Slot, bed: BlockPos, now: i64) {
         let state = self.world.block(bed);
         if let Some(occupied) = state.with(OCCUPIED, true) {
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             level.set_block(bed, occupied, flags::DEFAULT);
         }
         let mob = self.entities.mob_mut(slot);
@@ -624,6 +678,7 @@ impl Game {
         let mob = self.entities.mob_mut(slot);
         if let Some(villager) = mob.villager_mut() {
             villager.sleeping = Some(bed);
+            villager.brain.went_to_bed = true;
             villager.memories.last_slept = Some(now);
         }
     }
@@ -637,21 +692,16 @@ impl Game {
         let Some(bed) = villager.sleeping.take() else {
             return;
         };
+        villager.brain.went_to_bed = false;
         villager.memories.last_woken = Some(now);
         let before = mob.pos;
-        mob.pos = [
-            f64::from(bed.x) + 0.5,
-            f64::from(bed.y) + 1.0,
-            f64::from(bed.z) + 0.5,
-        ];
-        mob.sync.dirty = true;
-        self.entities.refile(slot, before);
-        let state = self.world.block(bed);
-        if Kind::Bed.matches(state)
-            && let Some(free) = state.with(OCCUPIED, false)
-        {
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
-            level.set_block(bed, free, flags::DEFAULT);
+        let facing = [mob.yaw, mob.pitch];
+        // It gets up beside the bed even if it was moved while asleep.
+        if let Some((pos, [yaw, pitch])) = self.free_bed(bed, facing) {
+            let mob = self.entities.mob_mut(slot);
+            (mob.pos, mob.yaw, mob.pitch) = (pos, yaw, pitch);
+            mob.sync.dirty = true;
+            self.entities.refile(slot, before);
         }
     }
 
@@ -678,7 +728,7 @@ impl Game {
         }
         brain.door_node = Some(to);
         let mut doors = std::mem::take(&mut brain.doors);
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         for (door, always) in [(from, true), (to, false)] {
             if !tags::block::MOB_INTERACTABLE_DOORS.contains(level.block(door).block().0) {
                 continue;

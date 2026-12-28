@@ -130,7 +130,7 @@ impl Tree {
             );
         }
         for decorator in &self.decorators {
-            decorator.place(&mut growth, random, origin);
+            decorator.place(&mut growth, random);
         }
         growth.set_distances();
         true
@@ -477,8 +477,8 @@ impl TreeFootprint {
     fn refresh_edge(level: &mut impl FeatureWorld, pos: [i32; 3], from: Direction) {
         use glowberry_data::block::{
             AIR, BROWN_MUSHROOM, COCOA, FERN, LAVA, MANGROVE_LEAVES, MANGROVE_PROPAGULE,
-            MELON_STEM, PALE_HANGING_MOSS, PUMPKIN_STEM, RED_MUSHROOM, SHORT_GRASS,
-            SWEET_BERRY_BUSH, VINE, WATER,
+            MELON_STEM, PALE_HANGING_MOSS, PALE_MOSS_CARPET, PUMPKIN_STEM, RED_MUSHROOM,
+            SHORT_GRASS, SWEET_BERRY_BUSH, VINE, WATER,
         };
         use glowberry_data::property::{self, TallHalf};
         let state = level.block(pos[0], pos[1], pos[2]);
@@ -492,12 +492,19 @@ impl TreeFootprint {
         let updated = if let Some(distance) = state.get(property::DISTANCE)
             && state.get(property::PERSISTENT).is_some()
         {
-            if !is_log(neighbour()) || distance != 1 {
+            if !crate::block::supports_leaf_distance(neighbour(), distance) {
                 level.schedule_block_tick(x, y, z, block);
             }
             if state.get(property::WATERLOGGED) == Some(true) {
                 level.schedule_fluid_tick(x, y, z, state.data().fluid.kind());
             }
+            state
+        } else if crate::block::falling(block)
+            || (block == glowberry_data::block::DIRT_PATH.block()
+                && from == Direction::Up
+                && neighbour().data().is_solid())
+        {
+            level.schedule_block_tick(x, y, z, block);
             state
         } else if block == WATER.block() || block == LAVA.block() {
             let fluid = state.data().fluid;
@@ -529,6 +536,17 @@ impl TreeFootprint {
                 }
             } else if from == Direction::Down && !crate::predicate::survives(state, level, pos) {
                 AIR
+            } else {
+                state
+            }
+        } else if block == PALE_MOSS_CARPET.block() {
+            // A tree growing against an existing carpet adds a low side.
+            // Only the original placement rolls for an upper layer.
+            if state.get(property::BOTTOM) == Some(true)
+                && state.get_str(from.name()) == Some("none")
+                && crate::block::supports_climber(neighbour(), from.opposite())
+            {
+                state.with_str(from.name(), "low").unwrap()
             } else {
                 state
             }
@@ -624,11 +642,6 @@ fn is_crop(state: BlockState) -> bool {
     tags::CROPS.contains(state.block().0)
 }
 
-fn vine_supports(state: BlockState, face: Direction) -> bool {
-    crate::block::supports_on(state, face)
-        || crate::block::covers_face(state.data().collision.boxes(), face)
-}
-
 fn update_vine(
     level: &impl FeatureWorld,
     [x, y, z]: [i32; 3],
@@ -654,7 +667,7 @@ fn update_vine(
         }
         let [dx, dy, dz] = side.offset();
         let neighbour = level.block(x + dx, y + dy, z + dz);
-        let supported = vine_supports(neighbour, side.opposite())
+        let supported = crate::block::supports_climber(neighbour, side.opposite())
             || (above_vine && above.get(prop) == Some(true));
         if supported {
             any = true;
@@ -663,7 +676,7 @@ fn update_vine(
         }
     }
     let had_up = state.get(property::UP) == Some(true);
-    let up = had_up && vine_supports(above, Direction::Down);
+    let up = had_up && crate::block::supports_climber(above, Direction::Down);
     if had_up && !up {
         updated = updated.with(property::UP, false).unwrap();
     }
@@ -1459,12 +1472,7 @@ impl Decorator {
         }
     }
 
-    fn place<L: FeatureWorld>(
-        &self,
-        growth: &mut Growth<'_, L>,
-        random: &mut FeatureRandom,
-        [x, y, z]: [i32; 3],
-    ) {
+    fn place<L: FeatureWorld>(&self, growth: &mut Growth<'_, L>, random: &mut FeatureRandom) {
         match self {
             Self::Beehive(chance) => {
                 if random.next_f32() >= *chance {
@@ -1603,7 +1611,7 @@ impl Decorator {
                     }
                 }
             }
-            Self::Extra(extra) => extra.place(growth, random, [x, y, z]),
+            Self::Extra(extra) => extra.place(growth, random),
             Self::Unsupported => {}
         }
     }
@@ -1673,7 +1681,7 @@ impl Fallen {
         growth.fallen = true;
         growth.record_trunk(origin);
         for decorator in &self.stump {
-            decorator.place(&mut growth, random, origin);
+            decorator.place(&mut growth, random);
         }
         let direction = Direction::HORIZONTAL[random.below(4) as usize];
         let length = self.length.sample(random);
@@ -1721,7 +1729,7 @@ impl Fallen {
             }
         }
         for decorator in &self.log {
-            decorator.place(&mut growth, random, origin);
+            decorator.place(&mut growth, random);
         }
         true
     }

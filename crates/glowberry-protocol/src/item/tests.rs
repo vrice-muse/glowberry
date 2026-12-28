@@ -12,6 +12,8 @@ use crate::{
     },
 };
 
+const _: () = assert!(size_of::<ItemStack>() <= 16);
+
 fn hex(value: &str) -> Vec<u8> {
     value
         .as_bytes()
@@ -151,7 +153,6 @@ fn stack_stream_codecs_match_vanilla_26_4() {
             assert_eq!(out, hex(wire), "{name} {codec:?}");
         }
     }
-    assert_eq!(std::mem::size_of::<ItemStack>(), 16);
 
     let mut out = Vec::new();
     assert!(
@@ -428,6 +429,43 @@ fn constructed_patch_shares_storage_with_vanilla_stack() {
     assert_eq!(captured.max_stack_size(), 1);
 }
 
+/// As in vanilla, how a stack was written down doesn't make it another.
+#[test]
+fn stacks_compare_by_what_they_say_and_not_by_its_order() {
+    let of = |entries: &[(&str, Tag)], count: i32| {
+        let saved = Compound::new()
+            .with("id", "minecraft:iron_helmet")
+            .with("count", count)
+            .with("components", compound(entries));
+        ItemStack::from_nbt(&saved).unwrap()
+    };
+    let enchanted = |names: [(&str, i32); 2]| {
+        let levels = compound(&names.map(|(name, level)| (name, level.into())));
+        of(&[("minecraft:enchantments", levels.into())], 1)
+    };
+    let (cost, damage) = ("minecraft:repair_cost", "minecraft:damage");
+    let worn = of(&[(cost, 3.into()), (damage, 2.into())], 1);
+    let turned = of(&[(damage, 2.into()), (cost, 3.into())], 1);
+    assert!(!Arc::ptr_eq(worn.patch().unwrap(), turned.patch().unwrap()));
+    assert_eq!(worn, turned);
+    let a = enchanted([("minecraft:sharpness", 1), ("minecraft:unbreaking", 2)]);
+    let b = enchanted([("minecraft:unbreaking", 2), ("minecraft:sharpness", 1)]);
+    let c = enchanted([("minecraft:unbreaking", 1), ("minecraft:sharpness", 2)]);
+    assert_eq!(a, b);
+    assert_ne!(a, c);
+    let more = of(&[(cost, 3.into()), (damage, 2.into())], 2);
+    assert!(worn.same_kind(&more));
+    assert_ne!(worn, more);
+    for other in [
+        of(&[(cost, 3.into()), (damage, 4.into())], 1),
+        of(&[(cost, 3.into())], 1),
+        of(&[], 1),
+        ItemStack::EMPTY,
+    ] {
+        assert!(!worn.same_kind(&other) && !other.same_kind(&worn));
+    }
+}
+
 /// Every captured vanilla stack survives a trip through its saved form, and
 /// the components Glowberry models come back as the same protocol values.
 #[test]
@@ -584,11 +622,43 @@ fn reads_items_vanilla_saved() {
 
     for broken in [
         compound(&[("id", "minecraft:air".into())]),
-        compound(&[("id", "minecraft:stone".into()), ("count", 100.into())]),
         compound(&[("id", "glowberry:unknown".into())]),
     ] {
         assert!(ItemStack::from_nbt(&broken).is_err(), "{broken:?}");
     }
+    // Vanilla takes a count it can't use for one.
+    for count in [Tag::Int(0), Tag::Int(100), Tag::string("x")] {
+        let stone = compound(&[("id", "minecraft:stone".into()), ("count", count)]);
+        assert_eq!(ItemStack::from_nbt(&stone).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn identical_container_previews_retain_distinct_saved_data() {
+    let saved = |text: &str| {
+        let book = Compound::new().with("id", "minecraft:written_book").with(
+            "components",
+            Compound::new().with(
+                "minecraft:written_book_content",
+                Compound::new()
+                    .with("title", "Notes")
+                    .with("author", "Bob")
+                    .with("pages", Tag::list([Tag::string(text)])),
+            ),
+        );
+        let slot = Compound::new().with("slot", 0).with("item", book);
+        Compound::new()
+            .with("id", "minecraft:shulker_box")
+            .with("count", 1)
+            .with(
+                "components",
+                Compound::new().with("minecraft:container", Tag::list([Tag::compound(slot)])),
+            )
+    };
+    let first = ItemStack::from_nbt(&saved("first")).unwrap();
+    let second = ItemStack::from_nbt(&saved("second")).unwrap();
+    assert_eq!(first.to_nbt(|_| panic!()), Some(saved("first")));
+    assert_eq!(second.to_nbt(|_| panic!()), Some(saved("second")));
 }
 
 #[test]
@@ -612,4 +682,115 @@ fn identical_bundle_previews_retain_distinct_saved_data() {
     let second = ItemStack::from_nbt(&saved("second")).unwrap();
     assert_eq!(first.to_nbt(|_| panic!()), Some(saved("first")));
     assert_eq!(second.to_nbt(|_| panic!()), Some(saved("second")));
+}
+
+#[test]
+fn editing_an_unresolved_component_replaces_only_its_saved_value() {
+    use persistent::Persistent::{Map, String as Key};
+    let name = "minecraft:enchantments";
+    let kind = ComponentType::from_name(name).unwrap();
+    let missing = Compound::new().with("pack:missing", 1);
+    let kept = Compound::new().with("minecraft:stored_enchantments", missing.clone());
+    let saved = |components| {
+        Compound::new()
+            .with("id", "minecraft:book")
+            .with("count", 1)
+            .with("components", components)
+    };
+    let original = ItemStack::from_nbt(&saved(
+        kept.clone()
+            .with(name, missing.clone())
+            .with("!minecraft:enchantments", 1)
+            .with("enchantments", missing)
+            .with("!enchantments", 1),
+    ))
+    .unwrap();
+    let replacement = Component::Enchantments(Box::new([Enchantment { id: 0, level: 2 }]));
+    let edited = original.with_component(kind, Some(replacement));
+    let first = registry_entries("minecraft:enchantment").unwrap()[0];
+    let expected = saved(kept.clone().with(name, Compound::new().with(first, 2)));
+    assert_eq!(edited.to_nbt(|_| panic!()).unwrap(), expected);
+    let Map(fields) = persistent::stack_template(&edited).unwrap() else {
+        panic!()
+    };
+    let (_, Map(entries)) = fields
+        .iter()
+        .find(|(key, _)| *key == Key("components".into()))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|(key, _)| *key == Key(name.into()))
+            .count(),
+        1
+    );
+    let cleared = original.with_component(kind, None);
+    assert_eq!(cleared.to_nbt(|_| panic!()).unwrap(), saved(kept));
+}
+
+#[test]
+fn others_never_see_commands_wherever_an_item_keeps_them() {
+    let click = || {
+        let event = Compound::new()
+            .with("action", "run_command")
+            .with("command", "/say secret");
+        Tag::compound(
+            Compound::new()
+                .with("text", "Run")
+                .with("click_event", Tag::compound(event)),
+        )
+    };
+    let item = |key: &str, value: Tag| {
+        let saved = Compound::new()
+            .with("id", "minecraft:written_book")
+            .with("count", 1)
+            .with(
+                "components",
+                Tag::compound(Compound::new().with(key, value)),
+            );
+        ItemStack::from_nbt(&saved).unwrap()
+    };
+    let data = Compound::new().with("Command", "say secret");
+    // The last one has no protocol value and is only kept for saving.
+    for (key, value) in [
+        ("minecraft:custom_name", click()),
+        ("minecraft:lore", Tag::List(vec![click()].into())),
+        ("minecraft:custom_data", Tag::compound(data)),
+        ("minecraft:not_a_component", click()),
+    ] {
+        let stack = item(key, value);
+        let saved = |stack: &ItemStack| format!("{:?}", stack.to_nbt(|_| {}));
+        assert!(saved(&stack).contains("secret"), "{key}");
+        assert!(!saved(&stack.public()).contains("secret"), "{key}");
+    }
+}
+
+#[test]
+fn saved_blocking_rules_reach_the_client() {
+    let rule = Compound::new()
+        .with("type", "#minecraft:is_projectile")
+        .with("base", 0.0f32)
+        .with("factor", 0.5f32);
+    for rules in [
+        Compound::new(),
+        Compound::new().with("damage_reductions", Tag::list(vec![])),
+        Compound::new()
+            .with("damage_reductions", Tag::list(vec![rule.into()]))
+            .with("block_sound", "minecraft:item.shield.block")
+            .with("block_delay_seconds", 0.25f32),
+    ] {
+        let saved = Compound::new()
+            .with("id", "minecraft:stick")
+            .with("count", 1)
+            .with(
+                "components",
+                Compound::new().with("minecraft:blocks_attacks", rules),
+            );
+        let stack = ItemStack::from_nbt(&saved).unwrap();
+        assert!(stack.patch().unwrap().kept().is_empty());
+        assert_eq!(stack.to_nbt(|_| panic!()), Some(saved));
+    }
 }

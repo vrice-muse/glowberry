@@ -4,29 +4,77 @@
 mod admin;
 mod advancement;
 mod arguments;
+mod attribute;
+mod biomes;
 mod border;
 mod chain;
-mod data;
+mod client;
+mod compute;
+mod damage;
+pub(super) mod data;
+pub(super) mod datapacks;
+mod definitions;
+pub(super) mod diagnostics;
+mod edit;
 mod effects;
+mod enchant;
+#[cfg(test)]
+mod entity_replay;
+#[cfg(test)]
+mod entity_tests;
 mod experience;
 mod feedback;
+mod filters;
+mod forceload;
+pub(super) mod functions;
+mod item_test;
+mod items;
+pub(super) mod later;
+mod locate;
 mod loot;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod management;
 mod names;
+pub(super) mod path;
+pub(super) mod place;
 pub(super) mod profiles;
+mod random;
 mod recipe;
-mod scoreboard;
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(super) mod remote;
+#[cfg(test)]
+mod replay;
+mod ride;
+mod rotate;
+mod run;
+pub(super) mod scoreboard;
+pub(super) mod slots;
+pub(super) mod snbt;
+mod spread;
+mod stopwatch;
+pub(super) mod structures;
 mod summon;
+pub(super) mod swing;
 mod tags;
+mod teleport;
+pub(super) mod tick;
 mod vanilla;
+mod version;
+pub(super) mod voice;
 mod world;
 mod writing;
 pub(super) use arguments::Origin;
-pub(crate) use arguments::json_to_nbt;
-pub(super) use writing::resolve_book;
+pub(crate) use arguments::{json_to_nbt, normalise_id};
+pub(super) use place::draw;
+pub(super) use vanilla::change_game_mode;
+pub(crate) use writing::tidy_text;
+pub(super) use writing::{decorate, resolve_book, resolve_words};
 
-use std::borrow::Cow;
+use std::{borrow::Cow, rc::Rc, sync::Arc};
 
+#[cfg(test)]
 use glowberry_data::BlockState;
+use glowberry_data::definitions::Kind;
 use glowberry_protocol::{
     Text, encode,
     item::ItemStack,
@@ -38,20 +86,27 @@ use glowberry_protocol::{
 };
 use uuid::Uuid;
 
-use super::{ConnId, Game, Player, play};
+use super::{ConnId, Game, Player, play, tables};
 use crate::{Shared, world::Dimension};
 
 #[cfg(feature = "plugins")]
-pub(super) use vanilla::teleport_location_response;
-pub(super) use vanilla::valid_teleport_position;
+pub(super) use teleport::teleport_location_response;
+pub(super) use teleport::valid_teleport_position;
 
 use arguments::{BlockPredicate, Coordinates, Cursor, SELECTORS, Selector};
-pub(super) use names::entity_display_name;
+pub(super) use names::{entity_display_name, item_display_name};
 
 pub(super) fn saved_compound(snbt: &str) -> Option<glowberry_nbt::Compound> {
     let mut reader = Cursor::new(snbt, 0);
-    let value = arguments::parse_compound(&mut reader).ok()?;
+    let value = snbt::parse_compound(&mut reader).ok()?;
     reader.rest().trim().is_empty().then_some(value)
+}
+
+/// An NBT path with nothing after it.
+pub(super) fn whole_path(text: &str) -> Option<std::rc::Rc<path::Path>> {
+    let mut reader = Cursor::new(text, 0);
+    let path = path::Path::parse(&mut reader).ok()?;
+    reader.rest().is_empty().then_some(path)
 }
 
 #[cfg(test)]
@@ -62,15 +117,82 @@ pub(super) fn probe_item(input: &str) -> glowberry_protocol::item::ItemStack {
 
 #[cfg(test)]
 pub(super) fn probe_tag(snbt: &str) -> glowberry_nbt::Compound {
-    arguments::parse_compound(&mut Cursor::new(snbt, 0))
+    snbt::parse_compound(&mut Cursor::new(snbt, 0))
         .unwrap_or_else(|e| panic!("{} in {snbt}", e.key))
 }
 
-/// Carts can only dispatch world commands. The console has no player identity.
+#[cfg(test)]
+pub(super) fn probe_block(text: &str) -> BlockState {
+    arguments::parse_block_state(&mut Cursor::new(text, 0))
+        .unwrap_or_else(|e| panic!("{} in {text}", e.key))
+        .state
+}
+
+#[cfg(test)]
+pub(super) fn probe_stack(text: &str) -> glowberry_protocol::item::ItemStack {
+    // The count is an argument of its own.
+    let (item, count) = text
+        .rsplit_once(' ')
+        .and_then(|(item, count)| Some((item, count.parse().ok()?)))
+        .unwrap_or((text, 1));
+    arguments::parse_item_stack(&mut Cursor::new(item, 0))
+        .unwrap_or_else(|e| panic!("{} in {text}", e.key))
+        .with_count(count)
+}
+
+/// Runs a line as the console and gives what each branch of it came to.
+#[cfg(test)]
+pub(super) fn probe_run(game: &mut Game, line: &str) -> Vec<Option<i32>> {
+    let parsed = game.commands.dispatcher.parse(line, 0, 4);
+    let Some(execute) = parsed.execute.filter(|_| parsed.cursor == line.len()) else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    run::line(
+        game,
+        Sender::Console,
+        line,
+        &parsed.context,
+        execute,
+        |result| results.push(result),
+    );
+    results
+}
+
+/// Who a selector finds from `pos` as `actor`, by name or entity id, or the key
+/// and arguments of what is wrong with it.
+#[cfg(test)]
+pub(super) fn probe_select(
+    game: &Game,
+    actor: Option<i32>,
+    pos: [f64; 3],
+    selector: &str,
+) -> Result<Vec<Result<String, i32>>, String> {
+    let mut reader = arguments::Cursor::new(selector, 0);
+    let found = arguments::Selector::parse(&mut reader, true, false, false)
+        .map_err(|error| {
+            let args = error.args.iter().map(|arg| match arg {
+                TranslationArg::String(text) => text.to_string(),
+                other => format!("{other:?}"),
+            });
+            format!("{} [{}]", error.key, args.collect::<Vec<_>>().join(", "))
+        })?
+        .select_entities(game, Origin::Branch(pos, actor));
+    assert_eq!(reader.rest(), "", "{selector}");
+    let named = found.into_iter().map(|target| match target {
+        arguments::Target::Player(conn) => {
+            let player = game.all_players().find(|player| player.conn == conn);
+            Ok(player.unwrap().name.clone())
+        }
+        arguments::Target::Entity(_, slot) => Err(game.entities.identity(slot).0),
+    });
+    Ok(named.collect())
+}
+
+/// The console has no player identity. Command blocks and carts are branches.
 #[derive(Clone, Copy)]
 pub(super) enum Sender {
     Player(usize),
-    Cart([f64; 3]),
     Branch(chain::Source),
     Console,
 }
@@ -94,19 +216,14 @@ impl Sender {
         match self {
             Self::Branch(branch) => Origin::Branch(branch.pos, branch.actor),
             Self::Player(i) => Origin::Player(&game.players[i]),
-            Self::Cart(pos) => Origin::Position(pos),
             Self::Console => Origin::Position(game.world.spawn().pos.map(f64::from)),
         }
     }
 
-    /// A cross-dimension command can move the sender or renumber player slots.
-    fn restore(game: &mut Game, conn: Option<ConnId>) -> Self {
-        if let Some(conn) = conn {
-            Self::Player(game.locate(conn).expect("command sender online"))
-        } else {
-            game.enter(Dimension::Overworld);
-            Self::Console
-        }
+    /// The same sender by its ids. A command that moves or removes players
+    /// renumbers their slots.
+    fn pinned(self, game: &Game) -> Self {
+        Self::Branch(chain::Source::new(game, self))
     }
 
     fn conn(self, game: &Game) -> Option<ConnId> {
@@ -129,8 +246,13 @@ impl Sender {
                 }
             }
         }
+        if let Self::Branch(chain::Source { post: true, .. }) = self
+            && let Some(voice) = &game.voice
+        {
+            return voice.name().clone();
+        }
         self.player().map_or_else(
-            |_| Text::plain("Server"),
+            |_| Text::plain(remote::console_name(game)),
             |i| display_name(game.world.board(), &game.players[i]),
         )
     }
@@ -139,24 +261,31 @@ impl Sender {
         match self {
             Self::Branch(branch) => branch.reply(game, text),
             Self::Player(i) => system(&game.players[i], text),
-            Self::Console => log_message(&text),
-            Self::Cart(_) => {}
+            Self::Console => remote::console_reply(game, &text),
         }
     }
 
-    fn location(self, game: &Game, context: &Context<'_>) -> ([f64; 3], f32, f32) {
+    /// Whether anybody is told what a command did.
+    fn is_heard(self) -> bool {
+        !matches!(self, Self::Branch(branch) if branch.silent)
+    }
+
+    /// Says why a command failed.
+    fn complain(self, game: &Game, text: Text) {
+        match self {
+            Self::Branch(branch) => branch.complain(game, text),
+            _ => self.reply(game, text),
+        }
+    }
+
+    fn location(self, game: &Game) -> ([f64; 3], f32, f32) {
         match self {
             Self::Branch(branch) => (branch.pos, branch.rot[0], branch.rot[1]),
             Self::Player(i) => {
                 let player = &game.players[i];
-                (
-                    context.origin.unwrap_or(player.position),
-                    player.yaw,
-                    player.pitch,
-                )
+                (player.position, player.yaw, player.pitch)
             }
             Self::Console => (self.origin(game).position(), 0., 0.),
-            Self::Cart(pos) => (pos, 0., 0.),
         }
     }
 }
@@ -166,8 +295,11 @@ type NativeExecute = fn(&mut Game, Sender, &Context<'_>) -> Result<(), CommandEr
 #[derive(Clone, Copy)]
 enum Execute {
     Native(NativeExecute),
-    World(NativeExecute),
     Condition,
+    /// `/function`
+    Function,
+    /// `/return` with a value or `fail`
+    Return,
     #[cfg(feature = "plugins")]
     Plugin {
         slot: usize,
@@ -181,6 +313,7 @@ type NodeId = usize;
 /// The node every command hangs off, for a redirect that starts over.
 const ROOT: NodeId = 0;
 
+#[derive(Clone)]
 struct CommandError {
     key: &'static str,
     args: Vec<TranslationArg>,
@@ -208,28 +341,37 @@ impl CommandError {
         }
     }
 
+    /// The message on one line of English, as in a log.
+    fn explain(self, input: &str) -> String {
+        let message = names::plain(&Text::translate(self.key, self.args));
+        let Some(cursor) = self.cursor else {
+            return message;
+        };
+        let before = &input[..cursor];
+        let start = tail(before);
+        let dots = if start > 0 { "..." } else { "" };
+        format!(
+            "{message} at position {}: {dots}{}<--[HERE]",
+            before.encode_utf16().count(),
+            &before[start..]
+        )
+    }
+
     fn send(self, game: &Game, source: Sender, input: &str) {
         let message = Text::translate(self.key, self.args);
-        source.reply(game, Text::default().color("red").append(message));
+        source.complain(game, Text::default().color("red").append(message));
         if let Some(cursor) = self.cursor {
             let before = &input[..cursor];
-            // Java counts UTF-16 units. Keep code points intact at the boundary.
-            let mut units = 0;
-            let start = before
-                .char_indices()
-                .rev()
-                .find_map(|(index, ch)| {
-                    units += ch.len_utf16();
-                    (units > 10).then_some(index + ch.len_utf8())
-                })
-                .unwrap_or(0);
+            let start = tail(before);
             let mut context = Text::default()
                 .color("gray")
                 .suggest_command(format!("/{input}"));
             if start > 0 {
                 context = context.append(Text::plain("..."));
             }
-            context = context.append(Text::plain(before[start..].to_owned()));
+            if start < cursor {
+                context = context.append(Text::plain(before[start..].to_owned()));
+            }
             if cursor < input.len() {
                 context = context.append(
                     Text::plain(input[cursor..].to_owned())
@@ -242,23 +384,45 @@ impl CommandError {
                     .color("red")
                     .italic(),
             );
-            source.reply(game, Text::default().color("red").append(context));
+            source.complain(game, Text::default().color("red").append(context));
         }
     }
 }
 
+/// Where the last ten characters start. Java counts UTF-16 units. Keep code
+/// points intact at the boundary.
+fn tail(text: &str) -> usize {
+    let mut units = 0;
+    text.char_indices()
+        .rev()
+        .find_map(|(index, ch)| {
+            units += ch.len_utf16();
+            (units > 10).then_some(index + ch.len_utf8())
+        })
+        .unwrap_or(0)
+}
+
 pub(super) struct Commands {
-    dispatcher: Dispatcher,
+    /// Shared with the thread that checks a reload's functions.
+    dispatcher: Arc<Dispatcher>,
     #[cfg(feature = "plugins")]
     native_nodes: usize,
     guest_roots: Vec<NodeId>,
 }
 
 impl Commands {
-    pub(super) fn load() -> Self {
+    pub(super) fn load(has_feature: impl Fn(&str) -> bool) -> Self {
         let mut dispatcher = Dispatcher::new();
-        vanilla::register(&mut dispatcher);
+        vanilla::register(&mut dispatcher, &has_feature);
         loot::register(&mut dispatcher);
+        items::register(&mut dispatcher);
+        attribute::register(&mut dispatcher);
+        damage::register(&mut dispatcher);
+        ride::register(&mut dispatcher);
+        rotate::register(&mut dispatcher);
+        enchant::register(&mut dispatcher);
+        swing::register(&mut dispatcher);
+        compute::register(&mut dispatcher);
         #[cfg(feature = "plugins")]
         if !crate::host::embedded() {
             dispatcher.register(Builder::literal("glowberry").requires(4).then(
@@ -274,7 +438,7 @@ impl Commands {
         Self {
             #[cfg(feature = "plugins")]
             native_nodes: dispatcher.nodes.len(),
-            dispatcher,
+            dispatcher: Arc::new(dispatcher),
             guest_roots: Vec::new(),
         }
     }
@@ -371,7 +535,8 @@ impl Commands {
             }) {
                 return Err(format!("command /{name} is already registered"));
             }
-            self.guest_roots.push(self.dispatcher.register(builder));
+            let dispatcher = Arc::make_mut(&mut self.dispatcher);
+            self.guest_roots.push(dispatcher.register(builder));
         }
         // Reloading a plugin replaces just the commands registered after these.
         #[cfg(feature = "plugins")]
@@ -395,7 +560,7 @@ impl Commands {
         &mut self,
         commands: impl Iterator<Item = (usize, String, u8, i32)>,
     ) {
-        let dispatcher = &mut self.dispatcher;
+        let dispatcher = Arc::make_mut(&mut self.dispatcher);
         dispatcher.nodes.truncate(self.native_nodes);
         dispatcher.nodes[0]
             .children
@@ -462,46 +627,27 @@ pub(super) fn execute(game: &mut Game, source: usize, input: &str) {
         game.guest_execute_command(source, level, input);
         return;
     }
-    dispatch(game, source.into(), input, level, None);
+    dispatch(game, source.into(), input, level);
 }
 
-/// The permission belongs to the trusted sign, even for an operator clicking it.
+/// Saved text as a player reads it.
+#[cfg(test)]
+pub(super) fn plain(tag: &glowberry_nbt::Tag) -> String {
+    names::plain(&Text::from_nbt(tag.clone()))
+}
+
+/// The permission belongs to the trusted sign, even for an operator clicking
+/// it. Nothing is said about how the command went.
 pub(super) fn sign_command(
     game: &mut Game,
     source: usize,
     pos: glowberry_protocol::packets::block::BlockPos,
     input: &str,
 ) {
-    let origin = [pos.x, pos.y, pos.z].map(|n| f64::from(n) + 0.5);
-    dispatch(
-        game,
-        source.into(),
-        input.strip_prefix('/').unwrap_or(input),
-        2,
-        Some(origin),
-    );
-}
-
-pub(super) fn cart_command(game: &mut Game, pos: [f64; 3], input: &str) -> bool {
+    let pos = [pos.x, pos.y, pos.z].map(|n| f64::from(n) + 0.5);
+    let sign = chain::Source::at_sign(game, source, pos);
     let input = input.strip_prefix('/').unwrap_or(input);
-    let parsed = game.commands.dispatcher.parse(input, 0, 2);
-    if parsed.cursor != input.len() {
-        return false;
-    }
-    let sender = Sender::Cart(pos);
-    match parsed.execute {
-        Some(Execute::World(run)) if parsed.context.next.is_none() => {
-            run(game, sender, &parsed.context).is_ok()
-        }
-        Some(run @ (Execute::World(_) | Execute::Condition)) => {
-            let mut success = false;
-            chain::run(game, sender, input, &parsed.context, run, |outcome| {
-                success |= outcome.is_some()
-            });
-            success
-        }
-        _ => false,
-    }
+    dispatch(game, Sender::Branch(sign), input, 2);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -510,28 +656,20 @@ pub(super) fn console(game: &mut Game, line: &str) {
     if input.is_empty() {
         return;
     }
+    game.note_command();
     game.enter(Dimension::Overworld);
     dispatch(
         game,
         Sender::Console,
         input.strip_prefix('/').unwrap_or(input),
         4,
-        None,
     );
 }
 
-fn dispatch(game: &mut Game, source: Sender, input: &str, level: u8, origin: Option<[f64; 3]>) {
-    let mut parsed = game.commands.dispatcher.parse(input, 0, level);
-    if let Some(origin) = origin {
-        parsed.context.origin = Some(origin);
-        for (_, arg) in &mut parsed.context.args {
-            if let Argument::Entity(selector, _) = arg {
-                selector.set_origin(origin);
-            }
-        }
-    }
+fn dispatch(game: &mut Game, source: Sender, input: &str, level: u8) {
+    let parsed = game.commands.dispatcher.parse(input, 0, level);
     #[cfg(not(target_arch = "wasm32"))]
-    if origin.is_none()
+    if !matches!(source, Sender::Branch(_))
         && parsed.cursor == input.len()
         && matches!(parsed.execute, Some(Execute::Native(_)))
         && profiles::defer(game, source, input, &parsed.context)
@@ -539,15 +677,23 @@ fn dispatch(game: &mut Game, source: Sender, input: &str, level: u8, origin: Opt
         return;
     }
     if parsed.cursor == input.len()
-        && parsed.context.has_literal("execute")
-        && let Some(run) = parsed.execute
+        && let Some(execute) = parsed.execute
+        && (parsed.context.next.is_some()
+            || matches!(
+                execute,
+                Execute::Condition | Execute::Function | Execute::Return
+            ))
     {
-        chain::run(game, source, input, &parsed.context, run, |_| {});
+        run::line(game, source, input, &parsed.context, execute, |_| {});
         return;
     }
     let result = match parsed.execute {
-        Some(Execute::World(run) | Execute::Native(run)) if parsed.cursor == input.len() => {
-            run(game, source, &parsed.context)
+        Some(Execute::Native(run)) if parsed.cursor == input.len() => {
+            // Taken now, since the command can renumber players.
+            let sender = chain::Source::new(game, source);
+            let result = run(game, source, &parsed.context);
+            later::queue(game, sender, &parsed.context, input);
+            result
         }
         #[cfg(feature = "plugins")]
         Some(Execute::Plugin { slot, handler }) if parsed.cursor == input.len() => source
@@ -557,18 +703,12 @@ fn dispatch(game: &mut Game, source: Sender, input: &str, level: u8, origin: Opt
         Some(Execute::Guest) => Err(CommandError::new(
             "Fabric commands cannot run through execute",
         )),
-        _ => Err(parsed.error.unwrap_or_else(|| {
-            let key = if parsed.cursor != input.len() && parsed.node != 0 {
-                "command.unknown.argument"
-            } else {
-                "command.unknown.command"
-            };
-            CommandError::at(key, parsed.cursor)
-        })),
+        _ => Err(parsed.error(input)),
     };
     if let Err(error) = result {
         error.send(game, source, input);
     }
+    functions::run_rewards(game);
 }
 
 #[cfg(feature = "plugins")]
@@ -595,15 +735,22 @@ pub(super) fn complete(game: &mut Game, source: usize, id: i32, input: &str) {
     let start = usize::from(input.starts_with('/'));
     let dispatcher = &game.commands.dispatcher;
     let parsed = dispatcher.parse(input, start, level);
-    let (node, start) = parsed.completion;
+    let (node, mut start) = parsed.completion;
     let prefix = &input[start..];
     let lowercase = prefix.to_ascii_lowercase();
     let mut suggestions = Vec::new();
+    let mut templates = false;
     for &child in &dispatcher.nodes[node].children {
         if !dispatcher.allowed(child, level) {
             continue;
         }
         let child = &dispatcher.nodes[child];
+        if let Hints::Fixed(words) = child.hints {
+            let words = words.iter().filter(|word| word.starts_with(&lowercase));
+            suggestions.extend(words.map(|word| suggestion(word)));
+            continue;
+        }
+        templates |= matches!(child.hints, Hints::Templates);
         match &child.kind {
             NodeKind::Literal(name) if name.starts_with(&lowercase) => {
                 suggestions.push(suggestion(name));
@@ -631,6 +778,12 @@ pub(super) fn complete(game: &mut Game, source: usize, id: i32, input: &str) {
                         .map(|key| suggestion(&key)),
                 );
             }
+            NodeKind::Argument(_, CommandArgument::Time { .. })
+                if prefix.parse().is_ok_and(f32::is_finite) =>
+            {
+                start = input.len();
+                suggestions.extend(["d", "s", "t"].map(suggestion));
+            }
             NodeKind::Argument(_, CommandArgument::Dimension) => {
                 suggestions.extend(
                     Dimension::ALL
@@ -646,6 +799,55 @@ pub(super) fn complete(game: &mut Game, source: usize, id: i32, input: &str) {
                         .map(suggestion),
                 );
             }
+            NodeKind::Argument(_, CommandArgument::ResourceOrTag(registry)) => {
+                locate::suggest(registry, &lowercase, &mut suggestions);
+            }
+            NodeKind::Argument(
+                _,
+                CommandArgument::Resource(
+                    registry @ (biomes::REGISTRY | place::POOLS | locate::STRUCTURES),
+                ),
+            ) => locate::suggest_ids(registry, &lowercase, &mut suggestions),
+            NodeKind::Argument(_, CommandArgument::Feature) => {
+                locate::suggest_ids(place::FEATURES, &lowercase, &mut suggestions);
+            }
+            NodeKind::Argument(_, CommandArgument::TemplateRotation) => {
+                let names = place::ROTATIONS.iter().map(|&(name, _)| name);
+                suggestions.extend(names.filter(|n| n.starts_with(&lowercase)).map(suggestion));
+            }
+            NodeKind::Argument(_, CommandArgument::TemplateMirror) => {
+                let names = place::MIRRORS.iter().map(|&(name, _)| name);
+                suggestions.extend(names.filter(|n| n.starts_with(&lowercase)).map(suggestion));
+            }
+            // The words still to come, after those already there.
+            NodeKind::Argument(_, CommandArgument::BlockPos)
+                if prefix.is_empty() || prefix.ends_with(' ') =>
+            {
+                let typed = prefix.split_whitespace().count();
+                let left = (1..=3 - typed.min(3)).map(|n| vec!["~"; n].join(" "));
+                suggestions.extend(left.map(|rest| suggestion(&format!("{prefix}{rest}"))));
+            }
+            NodeKind::Argument(
+                _,
+                kind @ (CommandArgument::BlockState | CommandArgument::BlockPredicate),
+            ) => {
+                let tags = matches!(kind, CommandArgument::BlockPredicate);
+                start += arguments::suggest_block(&lowercase, tags, &mut suggestions);
+            }
+            NodeKind::Argument(_, CommandArgument::ColumnPos) if prefix.is_empty() => {
+                suggestions.extend(["~", "~ ~"].map(suggestion));
+            }
+            NodeKind::Argument(_, CommandArgument::Vec3 { .. }) if prefix.is_empty() => {
+                suggestions.extend(["~", "~ ~", "~ ~ ~"].map(suggestion));
+            }
+            NodeKind::Argument(_, CommandArgument::SwingAnimation) => {
+                suggestions.extend(
+                    swing::ANIMATIONS
+                        .into_iter()
+                        .filter(|name| name.starts_with(&lowercase))
+                        .map(suggestion),
+                );
+            }
             NodeKind::Argument(_, CommandArgument::EntityAnchor) => {
                 suggestions.extend(
                     ["eyes", "feet"]
@@ -653,6 +855,83 @@ pub(super) fn complete(game: &mut Game, source: usize, id: i32, input: &str) {
                         .filter(|name| name.starts_with(&lowercase))
                         .map(suggestion),
                 );
+            }
+            NodeKind::Argument(_, CommandArgument::Resource("minecraft:world_clock")) => {
+                suggestions.extend(
+                    glowberry_data::world_clocks()
+                        .iter()
+                        .copied()
+                        .filter(|key| {
+                            key.starts_with(&lowercase)
+                                || key
+                                    .strip_prefix("minecraft:")
+                                    .is_some_and(|p| p.starts_with(&lowercase))
+                        })
+                        .map(suggestion),
+                );
+            }
+            NodeKind::Argument(_, CommandArgument::LootTable(_)) => {
+                suggestions.extend(definitions::suggest(Kind::LootTable, prefix));
+            }
+            NodeKind::Argument(_, CommandArgument::LootModifier) => {
+                suggestions.extend(definitions::suggest(Kind::ItemModifier, prefix));
+            }
+            NodeKind::Argument(_, CommandArgument::LootPredicate) => {
+                suggestions.extend(definitions::suggest(Kind::Predicate, prefix));
+            }
+            NodeKind::Argument(_, CommandArgument::Provider { float, .. }) => {
+                let kind = if *float {
+                    Kind::FloatProvider
+                } else {
+                    Kind::IntProvider
+                };
+                suggestions.extend(definitions::suggest(kind, prefix));
+            }
+            NodeKind::Argument(name, CommandArgument::ResourceId)
+                if name == "id" && parsed.context.get("attribute").is_some() =>
+            {
+                if !parsed.context.has_literal("add") {
+                    let context = &parsed.context;
+                    suggestions.extend(attribute::suggest_modifiers(game, source, context, prefix));
+                }
+            }
+            NodeKind::Argument(name, CommandArgument::ResourceId) if name == "timemarker" => {
+                let clock_id = match parsed.context.get("clock") {
+                    Some(Argument::String(id)) => glowberry_data::world_clock_id(id),
+                    _ => game.dimension().default_clock_id(),
+                };
+                if let Some(clock_id) = clock_id {
+                    suggestions.extend(
+                        glowberry_data::command_time_markers(clock_id)
+                            .filter(|key| {
+                                key.starts_with(&lowercase)
+                                    || key
+                                        .strip_prefix("minecraft:")
+                                        .is_some_and(|p| p.starts_with(&lowercase))
+                            })
+                            .map(suggestion),
+                    );
+                }
+            }
+            NodeKind::Argument(name, CommandArgument::Resource("minecraft:timeline"))
+                if name == "timeline" =>
+            {
+                let clock_id = match parsed.context.get("clock") {
+                    Some(Argument::String(id)) => glowberry_data::world_clock_id(id),
+                    _ => game.dimension().default_clock_id(),
+                };
+                if let Some(clock_id) = clock_id {
+                    suggestions.extend(
+                        glowberry_data::clock_timelines(clock_id)
+                            .filter(|key| {
+                                key.starts_with(&lowercase)
+                                    || key
+                                        .strip_prefix("minecraft:")
+                                        .is_some_and(|p| p.starts_with(&lowercase))
+                            })
+                            .map(suggestion),
+                    );
+                }
             }
             NodeKind::Argument(_, kind) => {
                 if child.suggest.is_none() {
@@ -665,24 +944,78 @@ pub(super) fn complete(game: &mut Game, source: usize, id: i32, input: &str) {
             _ => {}
         }
     }
-    suggestions.retain(|entry| entry.text != prefix);
-    suggestions.sort_by_cached_key(|entry| entry.text.to_ascii_lowercase());
-    suggestions.dedup_by(|a, b| a.text == b.text);
-    suggestions.truncate(1000);
-    let (start, length) = if suggestions.is_empty() {
-        (0, 0)
-    } else {
-        (
-            input[..start].encode_utf16().count() as i32,
-            prefix.encode_utf16().count() as i32,
-        )
-    };
-    game.players[source].send(&CommandSuggestions {
+    let completion = Completion {
+        to: game.players[source].conn,
         id,
-        start,
-        length,
-        suggestions: &suggestions,
-    });
+        start: input[..start].encode_utf16().count() as i32,
+        length: input[start..].encode_utf16().count() as i32,
+        prefix: prefix.to_owned(),
+        suggestions,
+    };
+    if templates {
+        structures::complete(game, source, completion);
+    } else {
+        completion.send(game);
+    }
+}
+
+/// Entries one answer holds at most.
+const SUGGESTIONS: usize = 1000;
+
+/// What a player who is typing a command will be offered.
+struct Completion {
+    to: ConnId,
+    id: i32,
+    /// What an answer replaces, in UTF-16 code units.
+    start: i32,
+    length: i32,
+    /// The word being typed.
+    prefix: String,
+    suggestions: Vec<Suggestion>,
+}
+
+impl Completion {
+    fn send(mut self, game: &Game) {
+        let suggestions = &mut self.suggestions;
+        suggestions.retain(|entry| entry.text != self.prefix);
+        suggestions.sort_by_cached_key(|entry| entry.text.to_ascii_lowercase());
+        suggestions.dedup_by(|a, b| a.text == b.text);
+        suggestions.truncate(SUGGESTIONS);
+        let (start, length) = if suggestions.is_empty() {
+            (0, 0)
+        } else {
+            (self.start, self.length)
+        };
+        if let Some(player) = game.all_players().find(|player| player.conn == self.to) {
+            player.send(&CommandSuggestions {
+                id: self.id,
+                start,
+                length,
+                suggestions,
+            });
+        }
+    }
+}
+
+/// Ids that match what has been typed, with or without their namespace.
+fn suggest_ids<'a>(ids: impl IntoIterator<Item = &'a str>, prefix: &str) -> Vec<Suggestion> {
+    // A word further on will do, as in `out` for `dry_out`.
+    let starts = |text: &str| {
+        text.starts_with(prefix)
+            || text
+                .match_indices(['_', '/', '.'])
+                .any(|(at, _)| text[at + 1..].starts_with(prefix))
+    };
+    ids.into_iter()
+        .filter(|id| match id.split_once(':') {
+            _ if prefix.contains(':') => id.starts_with(prefix),
+            Some((namespace, path)) => {
+                starts(namespace) || namespace == "minecraft" && starts(path)
+            }
+            None => starts(id),
+        })
+        .map(suggestion)
+        .collect()
 }
 
 fn suggestion(text: &str) -> Suggestion {
@@ -720,13 +1053,31 @@ fn suggest_entities(game: &Game, source: usize, prefix: &str) -> Vec<Suggestion>
     suggestions
 }
 
+/// Where a client gets an argument's completions.
+#[derive(Clone, Copy)]
+enum Hints {
+    /// From the server, if the node has any.
+    Ask,
+    Summonable,
+    PostEffects,
+    Sounds,
+    /// From the registry, which it has. The server still answers others.
+    Registry,
+    /// Templates, some of which the server may have to look for on disk.
+    Templates,
+    /// These, which it is sent with the command tree. The reference to a
+    /// reference keeps a node small.
+    Fixed(&'static &'static [&'static str]),
+}
+
+#[derive(Clone)]
 struct Node {
     kind: NodeKind<Cow<'static, str>>,
     execute: Option<Execute>,
     level: u8,
     suggest: Option<Suggest>,
     guest_suggest: bool,
-    summonable: bool,
+    hints: Hints,
     redirect: Option<NodeId>,
     children: Vec<NodeId>,
 }
@@ -739,7 +1090,7 @@ impl Node {
             level: 0,
             suggest: None,
             guest_suggest: false,
-            summonable: false,
+            hints: Hints::Ask,
             redirect: None,
             children: Vec::new(),
         }
@@ -777,11 +1128,6 @@ impl Builder {
         self
     }
 
-    fn executes_world(mut self, execute: NativeExecute) -> Self {
-        self.node.execute = Some(Execute::World(execute));
-        self
-    }
-
     fn executes(mut self, execute: NativeExecute) -> Self {
         self.node.execute = Some(Execute::Native(execute));
         self
@@ -797,6 +1143,23 @@ impl Builder {
         self
     }
 
+    /// Completes the jar's templates from `suggest` and adds the world's own.
+    fn lists_templates(mut self, suggest: Suggest) -> Self {
+        self.node.hints = Hints::Templates;
+        self.suggests(suggest)
+    }
+
+    /// Completes the entries of a registry that clients know.
+    fn lists_registry(mut self, suggest: Suggest) -> Self {
+        self.node.hints = Hints::Registry;
+        self.suggests(suggest)
+    }
+
+    fn hints(mut self, words: &'static &'static [&'static str]) -> Self {
+        self.node.hints = Hints::Fixed(words);
+        self
+    }
+
     fn redirect(mut self, target: NodeId) -> Self {
         assert!(self.children.is_empty(), "a redirect cannot have children");
         self.node.redirect = Some(target);
@@ -804,6 +1167,7 @@ impl Builder {
     }
 }
 
+#[derive(Clone)]
 struct Dispatcher {
     nodes: Vec<Node>,
 }
@@ -874,12 +1238,16 @@ impl Dispatcher {
                 redirect,
                 executable: node.execute.is_some(),
                 restricted: node.level > 0,
-                suggestions: if node.summonable {
-                    Some(SuggestionProvider::SummonableEntities)
-                } else if node.suggest.is_some() || node.guest_suggest {
-                    Some(SuggestionProvider::AskServer)
-                } else {
-                    None
+                suggestions: match node.hints {
+                    Hints::Sounds => Some(SuggestionProvider::AvailableSounds),
+                    Hints::PostEffects => Some(SuggestionProvider::PostEffects),
+                    Hints::Summonable => Some(SuggestionProvider::SummonableEntities),
+                    Hints::Fixed(words) => Some(SuggestionProvider::Literal(words)),
+                    Hints::Templates => Some(SuggestionProvider::AskServer),
+                    Hints::Ask if node.suggest.is_some() || node.guest_suggest => {
+                        Some(SuggestionProvider::AskServer)
+                    }
+                    Hints::Ask | Hints::Registry => None,
                 },
             });
         }
@@ -897,6 +1265,15 @@ impl Dispatcher {
             ctx = inner;
         }
         parsed
+    }
+
+    /// Why a line of a function can't run at `level`, in English.
+    fn check(&self, input: &str, level: u8) -> Result<(), String> {
+        let parsed = self.parse(input, 0, level);
+        if parsed.cursor == input.len() && parsed.execute.is_some() {
+            return Ok(());
+        }
+        Err(parsed.error(input).explain(input))
     }
 
     fn parse_children<'a>(
@@ -1097,14 +1474,29 @@ struct Parsed<'a> {
     had_errors: bool,
 }
 
+impl Parsed<'_> {
+    /// Why `input` can't run.
+    fn error(self, input: &str) -> CommandError {
+        self.error.unwrap_or_else(|| {
+            let key = if self.cursor != input.len() && self.node != ROOT {
+                "command.unknown.argument"
+            } else {
+                "command.unknown.command"
+            };
+            CommandError::at(key, self.cursor)
+        })
+    }
+}
+
 #[derive(Default)]
 struct Context<'a> {
     next: Option<Box<Context<'a>>>,
     /// The terminal runs once per branch. Unit commands default to one.
     result: std::cell::Cell<Option<i32>>,
+    /// What a command that returned early still has to do.
+    later: std::cell::Cell<Option<later::Job>>,
     permission: u8,
     raw_args: &'a str,
-    origin: Option<[f64; 3]>,
     args: Vec<(&'static str, Argument<'a>)>,
     /// Matched literal node names, innermost first.
     literals: Vec<&'a str>,
@@ -1117,6 +1509,18 @@ impl<'a> Context<'a> {
             .find_map(|(key, value)| (*key == name).then_some(value))
     }
 
+    fn dimension(&self, name: &str) -> Result<Option<Dimension>, CommandError> {
+        match self.get(name) {
+            Some(Argument::Dimension(Ok(dimension))) => Ok(Some(*dimension)),
+            Some(Argument::Dimension(Err(unknown))) => Err(CommandError::with_args(
+                "argument.dimension.invalid",
+                [unknown.clone().into()],
+                None,
+            )),
+            _ => Ok(None),
+        }
+    }
+
     fn has_literal(&self, name: &str) -> bool {
         self.literals.contains(&name)
     }
@@ -1126,6 +1530,7 @@ enum Argument<'a> {
     Bool(bool),
     Int(i32),
     Range(std::ops::RangeInclusive<i32>),
+    DoubleRange(Option<f64>, Option<f64>),
     Float(f32),
     Double(f64),
     String(Cow<'a, str>),
@@ -1137,16 +1542,31 @@ enum Argument<'a> {
     Position(Coordinates<3>),
     Rotation(Coordinates<2>),
     Horizontal(Coordinates<2>),
-    BlockState(BlockState, Option<Box<glowberry_nbt::Compound>>),
+    /// A block column. The height is always relative.
+    Column(Coordinates<3>),
+    BlockState(arguments::BlockInput),
     BlockPredicate(BlockPredicate),
-    Particle(i32, String),
+    Particle(Box<arguments::Particle>),
     Eyes(bool),
     GameMode(play::GameMode),
     ItemStack(ItemStack),
-    ItemPredicate(chain::slots::Predicate),
-    NbtPath(std::rc::Rc<chain::nbt::Path>),
+    ItemPredicate(item_test::ItemTest),
+    /// The name of some slots, and their numbers.
+    Slots(&'a str, Vec<usize>),
+    Table(definitions::Given<tables::Table>),
+    Predicate(Rc<tables::Test>),
+    Modifier(Rc<tables::Changes>),
+    /// Numbers to work out.
+    IntProvider(definitions::Given<tables::Number<i32>>),
+    FloatProvider(definitions::Given<tables::Number<f32>>),
+    NbtPath(std::rc::Rc<path::Path>),
     NbtCompound(glowberry_nbt::Compound),
-    Dimension(Dimension),
+    NbtTag(glowberry_nbt::Tag),
+    InlineDialog(Box<[u8]>),
+    /// One the server doesn't have is only refused once the command runs.
+    Dimension(Result<Dimension, String>),
+    Turn(glowberry_structures::transform::Rotation),
+    Flip(glowberry_structures::transform::Mirror),
 }
 
 enum GameProfileTarget {
@@ -1225,6 +1645,15 @@ fn parse_arg<'a>(
     level: u8,
 ) -> Result<Argument<'a>, CommandError> {
     Ok(match kind {
+        CommandArgument::ResourceSelector(_) => {
+            let start = reader.pos;
+            while reader.peek().is_some_and(|ch| {
+                ch.is_ascii_lowercase() || ch.is_ascii_digit() || "-_.:/*?".contains(ch)
+            }) {
+                reader.read();
+            }
+            Argument::String(reader.input[start..reader.pos].into())
+        }
         CommandArgument::Bool => Argument::Bool(arguments::parse_bool(reader)?),
         CommandArgument::Float { min, max } => {
             Argument::Float(arguments::parse_float(reader, min, max)?)
@@ -1239,6 +1668,10 @@ fn parse_arg<'a>(
             )
         }
         CommandArgument::IntRange => Argument::Range(arguments::int_range(reader.word(), reader)?),
+        CommandArgument::FloatRange => {
+            let (min, max) = arguments::double_range(reader)?;
+            Argument::DoubleRange(min, max)
+        }
         CommandArgument::Swizzle => {
             let start = reader.pos;
             let axes = reader.word();
@@ -1252,7 +1685,22 @@ fn parse_arg<'a>(
             }
             Argument::String(Cow::Borrowed(axes))
         }
-        CommandArgument::Double => Argument::Double(reader.number()?),
+        CommandArgument::Double => {
+            let start = reader.pos;
+            let n = reader.number()?;
+            if n.is_infinite() {
+                let low = n < 0.;
+                let key = ["argument.double.big", "argument.double.low"][usize::from(low)];
+                let limit = if low { f64::MIN } else { f64::MAX };
+                return Err(CommandError::with_args(
+                    key,
+                    [limit.into(), n.into()],
+                    Some(start),
+                ));
+            }
+            Argument::Double(n)
+        }
+        CommandArgument::ColumnPos => Argument::Column(Coordinates::parse_column(reader)?),
         CommandArgument::Vec2 => Argument::Horizontal(Coordinates::parse(reader, true)?),
         CommandArgument::BoundedDouble { min, max } => {
             let start = reader.pos;
@@ -1271,48 +1719,36 @@ fn parse_arg<'a>(
             }
             Argument::Double(n)
         }
-        CommandArgument::NbtPath => Argument::NbtPath(chain::nbt::Path::parse(reader)?),
-        CommandArgument::LootPredicate if reader.peek() == Some('{') => {
-            Argument::NbtCompound(arguments::parse_compound(reader)?)
+        CommandArgument::NbtPath => Argument::NbtPath(path::Path::parse(reader)?),
+        CommandArgument::LootTable(context) => {
+            Argument::Table(definitions::Given::parse(reader, context)?)
+        }
+        CommandArgument::LootModifier => {
+            let given = definitions::Given::parse(reader, "minecraft:command_modifier")?;
+            Argument::Modifier(given.whole())
         }
         CommandArgument::LootPredicate => {
-            let id = arguments::normalise_id(arguments::parse_resource_location(reader)?);
-            if !matches!(
-                id.as_ref(),
-                "minecraft:block/fast_cooking"
-                    | "minecraft:tool/can_shear"
-                    | "minecraft:tool/can_silk_touch"
-            ) {
-                return Err(CommandError::with_args(
-                    "argument.resource_or_id.no_such_element",
-                    [
-                        id.into_owned().into(),
-                        "minecraft:predicate".to_owned().into(),
-                    ],
-                    Some(reader.pos),
-                ));
-            }
-            Argument::String(id)
+            let given = definitions::Given::parse(reader, "minecraft:command_predicate")?;
+            Argument::Predicate(given.whole())
         }
-        CommandArgument::Heightmap
-        | CommandArgument::Biome
-        | CommandArgument::Function
-        | CommandArgument::FloatRange
-        | CommandArgument::SlotSource
-        | CommandArgument::ItemPredicate => {
+        CommandArgument::Function => Argument::String(arguments::parse_function(reader)?.into()),
+        CommandArgument::Heightmap => {
             let text = reader.rest().split(' ').next().unwrap_or_default();
             if text.is_empty() {
                 return Err(reader.error("parsing.string.expected"));
             }
             reader.pos += text.len();
-            if matches!(kind, CommandArgument::ItemPredicate) {
-                return Ok(Argument::ItemPredicate(chain::slots::Predicate::parse(
-                    text,
-                )?));
-            }
             Argument::String(Cow::Borrowed(text))
         }
-        CommandArgument::Style => Argument::NbtCompound(arguments::parse_compound(reader)?),
+        CommandArgument::ItemPredicate => {
+            Argument::ItemPredicate(item_test::ItemTest::parse(reader)?)
+        }
+        CommandArgument::Provider { float, context } => match float {
+            true => Argument::FloatProvider(definitions::Given::parse(reader, context)?),
+            false => Argument::IntProvider(definitions::Given::parse(reader, context)?),
+        },
+        CommandArgument::SlotSource => slots::parse(reader)?,
+        CommandArgument::Style => Argument::NbtCompound(snbt::parse_compound(reader)?),
         CommandArgument::ScoreHolder { .. }
         | CommandArgument::Criteria
         | CommandArgument::Operation
@@ -1373,42 +1809,116 @@ fn parse_arg<'a>(
                 Argument::GameProfile(GameProfileTarget::Name(name))
             }
         }
-        CommandArgument::Component if reader.peek() == Some('\'') => {
-            Argument::Component(Text::plain(reader.string()?))
-        }
-        CommandArgument::Component => {
-            let start = reader.pos;
-            let component = arguments::parse_component(reader).or_else(|error| {
-                reader.pos = start;
-                if reader.peek() == Some('{') {
-                    Ok(Text::from_nbt(glowberry_nbt::Tag::compound(
-                        arguments::parse_compound(reader)?,
-                    )))
-                } else {
-                    Err(error)
-                }
-            })?;
-            Argument::Component(component)
-        }
+        CommandArgument::Component => Argument::Component(arguments::parse_component(reader)?),
         CommandArgument::Message => Argument::Message(Message::parse(reader, level >= 2)?),
         CommandArgument::Particle => {
-            let (id, name) = arguments::parse_particle(reader)?;
-            Argument::Particle(id, name)
+            Argument::Particle(Box::new(arguments::parse_particle(reader)?))
         }
         CommandArgument::BlockPos => Argument::Position(Coordinates::parse_block_pos(reader)?),
         CommandArgument::Vec3 { auto_center } => {
             Argument::Position(Coordinates::parse(reader, auto_center)?)
         }
         CommandArgument::Rotation => Argument::Rotation(Coordinates::parse(reader, false)?),
-        CommandArgument::BlockState => {
-            let (state, nbt) = arguments::parse_block_state(reader)?;
-            Argument::BlockState(state, nbt)
-        }
+        CommandArgument::BlockState => Argument::BlockState(arguments::parse_block_state(reader)?),
         CommandArgument::BlockPredicate => Argument::BlockPredicate(BlockPredicate::parse(reader)?),
+        CommandArgument::ResourceOrTag(registry) => {
+            let tag = reader.eat('#');
+            let id = arguments::normalise_id(arguments::parse_resource_location(reader)?);
+            let key = if tag {
+                Cow::Owned(format!("#{id}"))
+            } else {
+                id.clone()
+            };
+            if !locate::known(registry, &key) {
+                return Err(CommandError::with_args(
+                    if tag {
+                        "argument.resource_tag.not_found"
+                    } else {
+                        "argument.resource.not_found"
+                    },
+                    [id.into_owned().into(), registry.into()],
+                    Some(reader.pos),
+                ));
+            }
+            Argument::String(key)
+        }
+        CommandArgument::Resource(
+            registry @ ("minecraft:world_clock"
+            | "minecraft:timeline"
+            | "minecraft:attribute"
+            | "minecraft:damage_type"
+            | "minecraft:enchantment"),
+        ) => {
+            let raw = arguments::parse_resource_location(reader)?;
+            let full = arguments::normalise_id(raw);
+            let known = match glowberry_data::SyncedRegistry::get(registry) {
+                Some(registry) => registry.id_of(&full).is_some(),
+                None => glowberry_data::StaticRegistry::get(registry)
+                    .is_some_and(|r| r.id_of(&full).is_some()),
+            };
+            if !known {
+                return Err(CommandError::with_args(
+                    "argument.resource.not_found",
+                    [full.into_owned().into(), registry.into()],
+                    Some(reader.pos),
+                ));
+            }
+            Argument::String(full)
+        }
+        CommandArgument::Resource(registry @ ("minecraft:recipe" | "minecraft:advancement")) => {
+            let id = arguments::normalise_id(arguments::parse_resource_location(reader)?);
+            let known = match registry {
+                "minecraft:recipe" => glowberry_data::recipe_book::recipe_exists(&id),
+                _ => glowberry_data::advancements::find(&id).is_some(),
+            };
+            if !known {
+                return Err(CommandError::with_args(
+                    "argument.resource.not_found",
+                    [id.into_owned().into(), registry.into()],
+                    Some(reader.pos),
+                ));
+            }
+            Argument::String(id)
+        }
+        CommandArgument::Resource(
+            registry @ (biomes::REGISTRY | place::POOLS | locate::STRUCTURES),
+        ) => {
+            let id = arguments::normalise_id(arguments::read_id(reader)?);
+            if !locate::known(registry, &id) {
+                return Err(CommandError::with_args(
+                    "argument.resource.not_found",
+                    [id.into_owned().into(), registry.into()],
+                    Some(reader.pos),
+                ));
+            }
+            Argument::String(id)
+        }
+        CommandArgument::Feature => place::parse_feature(reader)?,
+        CommandArgument::TemplateRotation => {
+            Argument::Turn(place::parse_named(reader, &place::ROTATIONS)?)
+        }
+        CommandArgument::TemplateMirror => {
+            Argument::Flip(place::parse_named(reader, &place::MIRRORS)?)
+        }
+        // Vanilla reads an empty id and then trips over what follows it.
+        CommandArgument::ResourceId if reader.peek().is_some_and(|ch| !ch.is_ascii_lowercase()) => {
+            let start = reader.pos;
+            Argument::String(
+                arguments::parse_resource_location(reader)
+                    .map_err(|mut error| {
+                        if reader.pos == start {
+                            error.key = "command.expected.separator";
+                        }
+                        error
+                    })?
+                    .into(),
+            )
+        }
         CommandArgument::ResourceId | CommandArgument::Resource(_) => {
             Argument::String(arguments::parse_resource_location(reader)?.into())
         }
-        CommandArgument::NbtCompound => Argument::NbtCompound(arguments::parse_compound(reader)?),
+        CommandArgument::NbtTag => Argument::NbtTag(snbt::parse(reader)?),
+        CommandArgument::NbtCompound => Argument::NbtCompound(snbt::parse_compound(reader)?),
         CommandArgument::Time { min } => Argument::Int(arguments::parse_time(reader, min)?),
         CommandArgument::GameMode => {
             let start = reader.pos;
@@ -1424,25 +1934,25 @@ fn parse_arg<'a>(
                 }
             }
         }
-        CommandArgument::ItemStack => Argument::ItemStack(arguments::parse_item_stack(reader)?),
-        CommandArgument::Dimension => {
+        CommandArgument::Dialog => client::parse_dialog(reader)?,
+        CommandArgument::SwingAnimation => {
             let start = reader.pos;
-            let id = arguments::parse_resource_location(reader)?;
-            let full = if id.contains(':') {
-                id.to_owned()
-            } else {
-                format!("minecraft:{id}")
-            };
-            match Dimension::from_id(&full) {
-                Some(dimension) => Argument::Dimension(dimension),
+            let name = reader.word();
+            match swing::ANIMATIONS.iter().position(|known| *known == name) {
+                Some(animation) => Argument::Int(animation as i32),
                 None => {
                     return Err(CommandError::with_args(
-                        "argument.dimension.invalid",
-                        [full.into()],
+                        "argument.swing_animation.invalid",
+                        [name.to_owned().into()],
                         Some(start),
                     ));
                 }
             }
+        }
+        CommandArgument::ItemStack => Argument::ItemStack(arguments::parse_item_stack(reader)?),
+        CommandArgument::Dimension => {
+            let id = arguments::normalise_id(arguments::read_id(reader)?);
+            Argument::Dimension(Dimension::from_id(&id).ok_or_else(|| id.into_owned()))
         }
         CommandArgument::EntityAnchor => {
             let start = reader.pos;
@@ -1527,16 +2037,54 @@ pub(super) fn system(player: &Player, text: Text) {
     });
 }
 
-pub(super) fn feedback(game: &Game, source: impl Into<Sender>, text: Text) {
-    let source = source.into();
-    if !matches!(source, Sender::Cart(_))
-        && !matches!(source, Sender::Branch(branch) if branch.silent)
-    {
-        send_feedback(game, source.conn(game), &source.name(game), text);
+#[derive(Clone, Copy)]
+enum FeedbackSource {
+    Console,
+    Player(ConnId),
+    CommandBlock,
+}
+
+impl From<Option<ConnId>> for FeedbackSource {
+    fn from(conn: Option<ConnId>) -> Self {
+        conn.map_or(Self::Console, Self::Player)
     }
 }
 
-fn log_message(text: &Text) {
+pub(super) fn feedback(game: &Game, source: impl Into<Sender>, text: Text) {
+    let source = source.into();
+    if matches!(source, Sender::Branch(branch) if branch.silent) {
+        return;
+    }
+    feedback_from(game, source, &source.name(game), text);
+}
+
+/// [`feedback`] for a command that waited, whose sender may have gone.
+fn feedback_from(game: &Game, source: Sender, name: &Text, text: Text) {
+    let kind = match source {
+        Sender::Branch(branch) if branch.silent => return,
+        Sender::Branch(branch) if branch.post => {
+            if !game.voice.as_ref().is_some_and(|voice| voice.is_tracked()) {
+                return;
+            }
+            branch.reply(game, text.clone());
+            FeedbackSource::CommandBlock
+        }
+        Sender::Branch(branch) => branch.reply.into(),
+        Sender::Player(i) => FeedbackSource::Player(game.players[i].conn),
+        Sender::Console => FeedbackSource::Console,
+    };
+    if matches!(kind, FeedbackSource::CommandBlock)
+        && !game
+            .world
+            .game_rules()
+            .get_bool("minecraft:command_block_output", true)
+    {
+        return;
+    }
+    send_feedback(game, kind, name, text);
+}
+
+pub(super) fn log_message(text: &Text) {
     log_chat("System chat:", text);
 }
 
@@ -1544,11 +2092,18 @@ fn log_chat(prefix: &str, text: &Text) {
     tracing::info!("{prefix} {}", names::plain(text));
 }
 
-fn send_feedback(game: &Game, source: Option<ConnId>, sender: &Text, text: Text) {
+fn send_feedback(game: &Game, source: FeedbackSource, sender: &Text, text: Text) {
     let rules = game.world.game_rules();
-    if source.is_none() {
-        log_message(&text);
-        if !game.shared.config.broadcast_console_to_ops {
+    let console = matches!(source, FeedbackSource::Console);
+    let rcon = console && game.capture.borrow().is_some();
+    if console {
+        remote::console_reply(game, &text);
+        let config = &game.shared.config;
+        if !(if rcon {
+            config.broadcast_rcon_to_ops
+        } else {
+            config.broadcast_console_to_ops
+        }) {
             return;
         }
     }
@@ -1558,18 +2113,22 @@ fn send_feedback(game: &Game, source: Option<ConnId>, sender: &Text, text: Text)
     )
     .color("gray")
     .italic();
-    if source.is_some() && rules.get_bool("minecraft:log_admin_commands", true) {
+    if (!console || rcon) && rules.get_bool("minecraft:log_admin_commands", true) {
         log_message(&admin);
     }
     if !rules.send_command_feedback() {
         return;
     }
+    let direct = match source {
+        FeedbackSource::Player(conn) => Some(conn),
+        FeedbackSource::Console | FeedbackSource::CommandBlock => None,
+    };
     let packet = encode(&play::SystemChat {
         text: &admin,
         overlay: false,
     });
     for player in game.all_players() {
-        if Some(player.conn) == source {
+        if Some(player.conn) == direct {
             system(player, text.clone());
         } else if game
             .shared
@@ -1602,7 +2161,7 @@ mod tests {
 
     #[test]
     fn level_two_command_tree_matches_vanilla_vec3_payloads() {
-        let commands = Commands::load();
+        let commands = Commands::load(|_| false);
         let nodes = commands.dispatcher.visible_nodes(2);
         let packet = encode(&DeclareCommands {
             nodes: &nodes,
@@ -1626,7 +2185,7 @@ mod tests {
 
     #[test]
     fn guest_commands_obey_permissions_and_reject_cycles() {
-        let mut commands = Commands::load();
+        let mut commands = Commands::load(|_| false);
         commands
             .register_guest_tree(
                 r#"{"nodes":[
@@ -1647,7 +2206,7 @@ mod tests {
 
     #[test]
     fn guest_command_tree_exports_literals_arguments_and_ask_server_suggestions() {
-        let mut commands = Commands::load();
+        let mut commands = Commands::load(|_| false);
         let tree_json = r#"{
             "nodes": [
                 {

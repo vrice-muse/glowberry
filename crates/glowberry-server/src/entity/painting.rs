@@ -29,6 +29,19 @@ impl Variant {
             size: *painting_sizes().get(usize::from(id))?,
         })
     }
+
+    /// The one that takes the place of any there is no knowing.
+    pub fn first() -> Self {
+        Self::get(0).expect("a registry with paintings")
+    }
+
+    pub fn named(name: &str) -> Option<Self> {
+        let id = match name.contains(':') {
+            true => variants().id_of(name),
+            false => variants().id_of(&format!("minecraft:{name}")),
+        }?;
+        Self::get(id.try_into().ok()?)
+    }
 }
 
 #[derive(Clone)]
@@ -39,6 +52,10 @@ pub struct Painting {
     pub face: Direction,
     pub variant: Variant,
     pub support_ticks: u8,
+    pub on_ground: bool,
+    pub rotation: [f32; 2],
+    /// Saved after a pull, without moving the anchor.
+    pub velocity: [f64; 3],
     pub removed: bool,
     pub saved: SavedFields,
 }

@@ -11,8 +11,10 @@ use glowberry_protocol::{
     item::{Component, ComponentValue, ItemStack},
     packets::block::{BlockHit, BlockPos, Hand, LevelEvent, Sound},
 };
+use smallvec::SmallVec;
 
 use super::{Actor, Behaviour, BlockWorld, ItemPlacement, UseResult, flags, has, relative, set};
+use crate::game::tables::Stage;
 use crate::{
     block::{DirectionExt, Effect, HeldItemChange, horizontal_facing},
     block_entity::BlockEntityData,
@@ -52,6 +54,11 @@ pub(super) fn cake(
         );
         actor.used(level, item);
         level.set_block(pos, cake.default_state(), flags::DEFAULT);
+        level.emit_game_event(
+            pos,
+            glowberry_data::game_event::BLOCK_CHANGE,
+            cake.default_state(),
+        );
         consume(level, actor, hand, item);
         return true;
     }
@@ -62,7 +69,11 @@ pub(super) fn cake(
         ) {
             return false;
         }
-        if item.is_empty() && actor.may_build && hit.cursor[1] > 0.5 && snuff(level, pos, state) {
+        if item.is_empty()
+            && actor.may_build
+            && hit.cursor[1] > 0.5
+            && snuff(level, pos, state, true)
+        {
             return true;
         }
     }
@@ -76,7 +87,11 @@ pub(super) fn cake(
         Some(6) => block::AIR,
         n => set(block::CAKE, BITES, n.unwrap_or(0) + 1),
     };
+    level.emit_game_event(pos, glowberry_data::game_event::EAT, state);
     level.set_block(pos, next, flags::DEFAULT);
+    if next == block::AIR {
+        level.emit_game_event(pos, glowberry_data::game_event::BLOCK_DESTROY, state);
+    }
     if bites.is_none() {
         level.effects.push(Effect::Drops { pos, state });
     }
@@ -93,19 +108,25 @@ pub(crate) fn lightable(state: BlockState) -> bool {
 }
 
 /// A splash or a shovel puts out a fire without filling the block.
-pub(crate) fn douse(level: &mut BlockWorld<'_>, pos: BlockPos, state: BlockState) {
-    if has(tags::block::CAMPFIRES, state) {
-        level.level_event(None, 1009, pos, 0);
-        level.set_block(pos, set(state, LIT, false), flags::DEFAULT);
+pub(crate) fn douse(level: &mut BlockWorld<'_>, pos: BlockPos, state: BlockState, by_hand: bool) {
+    if !has(tags::block::CAMPFIRES, state) {
+        snuff(level, pos, state, by_hand);
+        return;
+    }
+    level.level_event(None, 1009, pos, 0);
+    level.set_block(pos, set(state, LIT, false), flags::DEFAULT);
+    let event = glowberry_data::game_event::BLOCK_CHANGE;
+    if by_hand {
+        level.emit_game_event(pos, event, state);
     } else {
-        snuff(level, pos, state);
+        level.emit_machine_event(pos, event);
     }
 }
 
 pub(super) fn cook(
     level: &mut BlockWorld<'_>,
     hit: BlockHit,
-    _: BlockState,
+    state: BlockState,
     actor: &Actor<'_>,
     hand: Hand,
     item: &ItemStack,
@@ -136,6 +157,7 @@ pub(super) fn cook(
         };
         fire.insert(slot, item, recipe);
         actor.award(level, glowberry_data::custom_stat::INTERACT_WITH_CAMPFIRE);
+        level.emit_game_event(pos, glowberry_data::game_event::BLOCK_CHANGE, state);
         level.sync_block_entity(pos);
         consume(level, actor, hand, item);
     }
@@ -169,6 +191,11 @@ pub(super) static POT: Behaviour = Behaviour {
                 actor.award(level, glowberry_data::custom_stat::POT_FLOWER);
                 level.set_block(hit.pos, plant.default_state(), flags::DEFAULT);
                 consume(level, actor, hand, item);
+                level.emit_game_event(
+                    hit.pos,
+                    glowberry_data::game_event::BLOCK_CHANGE,
+                    plant.default_state(),
+                );
             }
         } else if !empty
             && hand == Hand::Main
@@ -176,6 +203,11 @@ pub(super) static POT: Behaviour = Behaviour {
             && let Some(plant) = ItemId::from_name(plant_name(name))
         {
             level.set_block(hit.pos, block::FLOWER_POT, flags::DEFAULT);
+            level.emit_game_event(
+                hit.pos,
+                glowberry_data::game_event::BLOCK_CHANGE,
+                block::FLOWER_POT,
+            );
             level.effects.push(Effect::ChangeHeldItem {
                 entity_id: actor.entity_id,
                 hand,
@@ -231,9 +263,16 @@ pub(super) fn transform_block(
         action.state
     };
     if !action.loot.is_empty() {
-        harvest(level, pos, item, action.loot, relative(pos, hit.face));
+        for stack in harvested(level, pos, item, action.loot) {
+            level.effects.push(Effect::FaceDrop {
+                pos,
+                facing: hit.face,
+                stack,
+            });
+        }
     }
     level.set_block(pos, next, flags::DEFAULT);
+    level.emit_game_event(pos, glowberry_data::game_event::BLOCK_CHANGE, next);
     let except = actor.map(|a| a.entity_id);
     if !honeycomb {
         level.play_sound(except, pos, action.sound.name(), 1.0, 1.0);
@@ -287,6 +326,7 @@ pub(super) fn tool(
     level: &mut BlockWorld<'_>,
     actor: &Actor<'_>,
     item: &ItemStack,
+    hand: Hand,
     hit: BlockHit,
     state: BlockState,
 ) -> Option<UseResult> {
@@ -297,7 +337,7 @@ pub(super) fn tool(
             && has(tags::block::CAMPFIRES, state)
             && tags::item::SHOVELS.contains(item.item().0)
         {
-            douse(level, pos, state);
+            douse(level, pos, state, true);
             return Some(UseResult::BlockWear(1));
         }
         if state.block() == block::COPPER_GOLEM_STATUE.block()
@@ -308,6 +348,10 @@ pub(super) fn tool(
         }
     }
     if let Some((id, honeycomb)) = transformer(item)
+        && (honeycomb
+            || hand == Hand::Off
+            || actor.sneaking
+            || !crate::game::can_block(actor.off_hand))
         && let Some(result) = transform_block(level, Some(actor), item, hit, state, id, honeycomb)
     {
         return Some(result);
@@ -319,25 +363,18 @@ pub(super) fn tool(
             } else {
                 horizontal_facing(actor.yaw).opposite()
             };
-            level.play_sound(
-                Some(actor.entity_id),
-                pos,
-                "minecraft:block.pumpkin.carve",
-                1.0,
-                1.0,
-            );
-            harvest(
-                level,
-                pos,
-                item,
-                "minecraft:carve/pumpkin",
-                relative(pos, facing),
-            );
+            level.play_sound(None, pos, "minecraft:block.pumpkin.carve", 1.0, 1.0);
+            for stack in harvested(level, pos, item, "minecraft:carve/pumpkin") {
+                level
+                    .effects
+                    .push(Effect::CarvedDrop { pos, facing, stack });
+            }
             level.set_block(
                 pos,
                 set(block::CARVED_PUMPKIN, FACING, facing),
                 flags::DEFAULT,
             );
+            level.emit_game_event(pos, glowberry_data::game_event::SHEAR, state);
         } else if matches!(
             state.block().name(),
             "minecraft:kelp"
@@ -353,7 +390,9 @@ pub(super) fn tool(
                 1.0,
                 1.0,
             );
-            level.set_block(pos, set(state, AGE, 25), flags::DEFAULT);
+            let cut = set(state, AGE, 25);
+            level.set_block(pos, cut, flags::DEFAULT);
+            level.emit_game_event(pos, glowberry_data::game_event::BLOCK_CHANGE, cut);
         } else {
             return None;
         }
@@ -364,19 +403,28 @@ pub(super) fn tool(
 
 /// Roll the interaction table against the original block, before the
 /// harvested state replaces it. Keep the two berry pools separate.
-pub(super) fn harvest(
+pub(super) fn harvest(level: &mut BlockWorld<'_>, pos: BlockPos, tool: &ItemStack, table: &str) {
+    let stacks = harvested(level, pos, tool, table);
+    level.effects.extend(
+        stacks
+            .into_iter()
+            .map(|stack| Effect::DropItem { pos, stack }),
+    );
+}
+
+/// The same roll, for whoever has a use for it other than dropping it.
+pub(super) fn harvested(
     level: &mut BlockWorld<'_>,
     pos: BlockPos,
     tool: &ItemStack,
     table: &str,
-    drop_at: BlockPos,
-) {
+) -> SmallVec<[ItemStack; 2]> {
     let state = level.block(pos);
     let Some(world) = level.world_mut() else {
-        return;
+        return SmallVec::new();
     };
     if !world.game_rules().get_bool("minecraft:block_drops", true) {
-        return;
+        return SmallVec::new();
     }
     let mut rng = crate::loot::Draw::new(world, table);
     let stacks = crate::loot::interaction_drops(
@@ -390,16 +438,12 @@ pub(super) fn harvest(
             luck: 0.0,
             explosion_radius: None,
             block_at: &|at| world.block(at),
+            stage: Stage::block(world, None),
         },
         &mut rng,
     );
     rng.commit(world, table);
-    level
-        .effects
-        .extend(stacks.into_iter().map(|stack| Effect::DropItem {
-            pos: drop_at,
-            stack,
-        }));
+    stacks
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -470,6 +514,23 @@ pub(crate) fn pour_at(
     except: Option<i32>,
 ) -> Option<BlockPos> {
     const NEUTRAL: i32 = 6;
+    if let Bucket::Animal(kind) = bucket
+        && !kind.wet
+    {
+        if level.block(pos) == block::VOID_AIR {
+            return None;
+        }
+        level.emit_game_event(
+            pos,
+            glowberry_data::game_event::ENTITY_PLACE,
+            level.block(pos),
+        );
+        if let Some(sound) = SoundEventId::from_name(kind.empty) {
+            let centre = [pos.x, pos.y, pos.z].map(|v| f64::from(v) + 0.5);
+            level.play_sound_at(except, centre, sound, NEUTRAL, 1., 1.);
+        }
+        return Some(pos);
+    }
     let (source, empty) = match bucket {
         Bucket::Water => (block::WATER, "minecraft:item.bucket.empty"),
         Bucket::Lava => (block::LAVA, "minecraft:item.bucket.empty_lava"),

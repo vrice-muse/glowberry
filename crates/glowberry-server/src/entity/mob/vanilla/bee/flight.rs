@@ -1,16 +1,16 @@
 //! A bee fits in one air cell. A diagonal needs every adjoining cell
 //! clear so a turn cannot cut through the frame of an opening.
 
-use super::{Flight, Mob, Rng, Terrain, block_at, flower, home};
+use super::{ATTACKING, Flight, FlightGoal, Mob, Rng, Terrain, block_at, flower, has, home};
 use crate::block::{DirectionExt, relative};
 use crate::entity::mob::navigation::{Destinations, Edges, Navigation, View};
-use glowberry_data::{block, tags};
+use glowberry_data::{block, property::Direction, tags};
 use glowberry_protocol::packets::block::{BlockPos, DIRECTIONS_3D};
 use smallvec::smallvec;
 
 pub(in crate::entity::mob::vanilla) struct Air;
 
-fn open(view: &View<'_>, at: BlockPos) -> bool {
+pub(in crate::entity::mob::vanilla) fn open(view: &View<'_>, at: BlockPos) -> bool {
     if !view.loaded(at) {
         return false;
     }
@@ -21,13 +21,33 @@ fn open(view: &View<'_>, at: BlockPos) -> bool {
         && !tags::block::FIRE.contains(state.block().0)
 }
 
+// Parrots and allays also use these edges. Only a worker's attack uses
+// the nearest height and a route into the player's carpet.
+fn attacking(mob: &Mob) -> bool {
+    mob.ty.hooks.flight == Some(FlightGoal::Pollinate) && has(mob, ATTACKING)
+}
+
 impl Navigation for Air {
     fn can_plan(&self, _: &dyn Terrain, _: &Mob) -> bool {
         true
     }
 
+    fn keep_route_distance(&self, mob: &Mob) -> bool {
+        mob.ty.hooks.flight == Some(FlightGoal::Pollinate)
+    }
+
+    fn stop_on_contact(&self, mob: &Mob) -> bool {
+        attacking(mob)
+    }
+
     fn start(&self, view: &mut View<'_>, mob: &Mob) -> Option<BlockPos> {
         let origin = block_at(mob.pos);
+        if attacking(mob) && mob.pos[1] - f64::from(origin.y) >= 0.5 {
+            let above = relative(origin, Direction::Up);
+            if open(view, above) {
+                return Some(above);
+            }
+        }
         view.loaded(origin).then_some(origin)
     }
 
@@ -35,27 +55,48 @@ impl Navigation for Air {
         open(view, target).then_some(target)
     }
 
-    fn edges(&self, view: &mut View<'_>, _: &Mob, from: BlockPos) -> Edges {
+    fn edges(&self, view: &mut View<'_>, mob: &Mob, from: BlockPos) -> Edges {
         let mut edges = Edges::new();
+        let attack = attacking(mob);
         // Prefer open air to skimming the floor. The last step onto a
         // flower can still descend to ground level.
+        let clear = |at| {
+            if open(view, at) {
+                return true;
+            }
+            if !attack || !view.loaded(at) {
+                return false;
+            }
+            let id = view.terrain.block(at).block();
+            tags::block::WOOL_CARPETS.contains(id.0)
+                || id == block::MOSS_CARPET.block()
+                || id == block::PALE_MOSS_CARPET.block()
+        };
         let mut add = |at| {
-            if !open(view, at) {
+            if !clear(at) {
                 return false;
             }
             let below = BlockPos::new(at.x, at.y - 1, at.z);
-            edges.push((at, if open(view, below) { 0.0 } else { 1.0 }));
+            edges.push((at, if clear(below) { 0.0 } else { 1.0 }));
             true
         };
         let mut free = [false; 6];
         let mut diagonal = [[false; 6]; 6];
-        for (i, face) in DIRECTIONS_3D.into_iter().enumerate() {
+        // Where two cells are equally close to a blocked target, an
+        // attacking worker tries the level approach before dropping.
+        let directions = if attack {
+            use Direction::*;
+            [North, South, West, East, Down, Up]
+        } else {
+            DIRECTIONS_3D
+        };
+        for (i, face) in directions.into_iter().enumerate() {
             let side = relative(from, face);
             if !add(side) {
                 continue;
             }
             free[i] = true;
-            for (j, &other) in DIRECTIONS_3D[..i].iter().enumerate() {
+            for (j, &other) in directions[..i].iter().enumerate() {
                 if !free[j] || face.opposite() == other {
                     continue;
                 }
@@ -65,7 +106,7 @@ impl Navigation for Air {
                 }
                 diagonal[i][j] = true;
                 // A climb across a diagonal needs all three edges clear.
-                for (k, &third) in DIRECTIONS_3D[..j].iter().enumerate() {
+                for (k, &third) in directions[..j].iter().enumerate() {
                     if diagonal[i][k] && diagonal[j][k] {
                         add(relative(corner, third));
                     }
@@ -108,8 +149,10 @@ impl Navigation for Air {
         if let Some(plant) = remembered {
             forward = [f64::from(plant.x - start.x), f64::from(plant.z - start.z)];
         }
-        let mut fallback = None;
-        let mut near_surface = None;
+        let worker = mob.ty.hooks.flight == Some(FlightGoal::Pollinate);
+        let depth = if worker { 4 } else { 5 };
+        let mut first = None;
+        let mut landing = None;
         for _ in 0..10 {
             let dx = rng.between(-8, 7) as i32;
             let dz = rng.between(-8, 7) as i32;
@@ -144,14 +187,19 @@ impl Navigation for Air {
             if raised {
                 return smallvec![at];
             }
-            fallback.get_or_insert(at);
-            if near_surface.is_none()
-                && (1..=5).any(|depth| !open(view, BlockPos::new(at.x, at.y - depth, at.z)))
-            {
-                near_surface = Some(at);
+            // At five blocks above grass, about one worker in five
+            // chooses open sky. Prefer a low landing on the first two
+            // candidates, without forcing a descent from a high nest.
+            if landing.is_none() {
+                if (1..=depth).any(|dy| !open(view, BlockPos::new(at.x, at.y - dy, at.z))) {
+                    landing = Some(at);
+                } else if worker {
+                    landing = first;
+                }
+                first.get_or_insert(at);
             }
         }
-        near_surface.or(fallback).into_iter().collect()
+        landing.or(first).into_iter().collect()
     }
 
     fn step_height(&self) -> f64 {

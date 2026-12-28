@@ -9,7 +9,7 @@ use glowberry_data::{
 };
 use glowberry_protocol::packets::block::BlockPos;
 
-use crate::block::{Behaviour, BlockWorld, DirectionExt, flags, relative};
+use crate::block::{Behaviour, BlockWorld, DirectionExt, Felt, flags, relative};
 
 /// How far a hook looks for its partner, in blocks.
 const REACH: usize = 42;
@@ -99,7 +99,7 @@ fn reach(pos: BlockPos, state: BlockState) -> Aabb {
 }
 
 fn check<W: Host>(level: &mut BlockWorld<'_, W>, pos: BlockPos, state: BlockState) {
-    let pressed = level.entities_in(&reach(pos, state), false) > 0;
+    let pressed = level.entities_in(&reach(pos, state), Felt::Anything) > 0;
     if pressed != is(state, POWERED) {
         let next = state.with(POWERED, pressed).unwrap_or(state);
         level.set_block(pos, next, flags::DEFAULT);
@@ -145,15 +145,17 @@ fn click<W: Host>(
     was: (bool, bool),
     now: (bool, bool),
 ) {
-    let (sound, pitch) = match (was, now) {
-        ((_, false), (_, true)) => ("click_on", 0.6),
-        ((_, true), (_, false)) => ("click_off", 0.5),
-        ((false, _), (true, _)) => ("attach", 0.7),
-        ((true, _), (false, _)) => ("detach", 1.2 / level.varied(pos, 0.9, 0.2)),
+    use glowberry_data::game_event::*;
+    let (sound, pitch, event) = match (was, now) {
+        ((_, false), (_, true)) => ("click_on", 0.6, BLOCK_ACTIVATE),
+        ((_, true), (_, false)) => ("click_off", 0.5, BLOCK_DEACTIVATE),
+        ((false, _), (true, _)) => ("attach", 0.7, BLOCK_ATTACH),
+        ((true, _), (false, _)) => ("detach", 1.2 / level.varied(pos, 0.9, 0.2), BLOCK_DETACH),
         _ => return,
     };
     let sound = format!("minecraft:block.tripwire.{sound}");
     level.play_sound(None, pos, &sound, 0.4, pitch);
+    level.emit_game_event(pos, event, level.block(pos));
 }
 
 /// Works out the line a hook at `pos` looks along and writes what follows:

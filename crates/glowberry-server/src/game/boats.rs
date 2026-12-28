@@ -1,6 +1,6 @@
 //! A boat takes its turn before its passengers. The first player can send
 //! vehicle positions, or drive from input until the first report arrives.
-use super::{Game, GameMode, Hand, play, riding::PositionUpdate};
+use super::{Game, GameMode, Hand, Player, play, riding::PositionUpdate};
 use crate::{
     entity::{
         BOATS, CARTS, Slot,
@@ -10,11 +10,11 @@ use crate::{
         physics,
         riding::Vehicle,
     },
-    world::chunk::ChunkPos,
+    world::{chunk::ChunkPos, vibrations::Cause},
 };
 use bytes::Bytes;
-use glowberry_data::{Aabb, EntityTypeId, tags};
-use glowberry_protocol::{Text, encode, item::Component, packets::play::EntityData};
+use glowberry_data::{Aabb, EntityTypeId, game_event, tags};
+use glowberry_protocol::{encode, item::Component, packets::play::EntityData};
 use smallvec::SmallVec;
 use uuid::Uuid;
 
@@ -63,10 +63,20 @@ impl Game {
         }
         boat.id = self.next_entity_id;
         self.next_entity_id += 1;
+        self.world.game_event(
+            &self.rules,
+            glowberry_data::game_event::ENTITY_PLACE,
+            boat.pos,
+            false,
+            None,
+        );
         self.entities.add_boat(boat);
     }
 
-    pub(super) fn interact_boat(&mut self, index: usize, slot: Slot) {
+    pub(super) fn interact_boat(&mut self, index: usize, slot: Slot, hand: Hand) {
+        if self.lead_interaction(index, slot, hand) {
+            return;
+        }
         let boat = self.entities.boat(slot);
         let id = boat.id;
         let player = &self.players[index];
@@ -76,15 +86,7 @@ impl Game {
                 self.open_vehicle(index, slot);
             }
         } else if player.controls.vehicle != id && player.sleep.bed.is_none() {
-            if player.controls.vehicle != 0 {
-                self.unseat(player.entity_id);
-            }
-            self.board_player(index, id);
-            self.send_seats(id);
-            let player = &mut self.players[index];
-            player.last_tick_position = player.position;
-            player.known_movement = [0.; 3];
-            player.vitals.fall_distance = 0.;
+            self.board_vehicle(index, slot, hand);
         }
     }
 
@@ -148,22 +150,29 @@ impl Game {
             });
             return;
         }
-        self.players[index].controls.reported = true;
+        self.players[index].reported_vehicle(delta);
         let boat = self.entities.boat_mut(slot);
         boat.pos = report.position;
         boat.rotation = report.rotation;
         boat.on_ground = ground;
-        boat.report(&self.world, delta[1]);
+        let stride = boat.report(&self.world, delta);
         self.entities.refile(slot, before);
         self.position_player(index, Vehicle::Boat(slot));
+        if let Some(event) = stride {
+            let cause = super::shriekers::cause(&self.entities, &self.players, slot);
+            let driver = self.world.blame(cause);
+            let pos = self.entities.boat(slot).pos;
+            self.hull_strides(slot, event, before, pos);
+            self.world.blame(driver);
+        }
     }
 
-    pub(super) fn hurt_boat(&mut self, slot: Slot, damage: f32, creative: bool) {
+    pub(super) fn hurt_boat(&mut self, slot: Slot, damage: f32, creative: bool) -> bool {
         let boat = self.entities.boat_mut(slot);
         if boat.removed
             || !creative && boat.cargo.data().and_then(|n| n.bool("Invulnerable")) == Some(true)
         {
-            return;
+            return false;
         }
         boat.hurt += damage * 10.;
         boat.hurt_ticks = 10;
@@ -172,6 +181,7 @@ impl Game {
         if creative || boat.hurt > 40. {
             self.destroy_vehicle(slot, !creative);
         }
+        true
     }
 
     fn boat_obstacles(&self, slot: Slot, velocity: [f64; 3]) -> SmallVec<[Aabb; 2]> {
@@ -206,6 +216,9 @@ impl Game {
     }
 
     pub(super) fn tick_boat(&mut self, slot: Slot) {
+        if !self.entities.links.leads.is_empty() {
+            self.tick_lead(slot);
+        }
         let boat = self.entities.boat(slot);
         let (id, before) = (boat.id, boat.pos);
         if boat.removed
@@ -240,6 +253,7 @@ impl Game {
             }
             None => Pilot::Free,
         };
+        let driver = driver.map_or_else(Cause::default, Player::cause);
         let obstacles = self.boat_obstacles(slot, boat.velocity);
         let boat = self.entities.boat_mut(slot);
         boat.age = boat.age.wrapping_add(1);
@@ -249,14 +263,53 @@ impl Game {
         if boat.hurt > 0. {
             boat.hurt -= 1.;
         }
-        let eject = boat.advance(&self.world, pilot, &obstacles);
+        let path = boat.advance(&self.world, pilot, &obstacles);
+        // One that starts in water makes no splash.
+        let splashed = boat.soaked.enters(path.wet) && boat.age != 1;
         let gone = boat.pos[1] < f64::from(self.world.min_y()) - 64.;
         boat.removed = gone;
+        if splashed && self.world.listening() {
+            self.world
+                .game_event(&self.rules, game_event::SPLASH, before, false, None);
+        }
         self.entities.refile(slot, before);
-        if eject || gone {
+        if path.bubbling > 0 && self.world.listening() {
+            self.bubbles_break(slot, driver, path.bubbling);
+        }
+        if let Some(event) = path.stride {
+            let pos = self.entities.boat(slot).pos;
+            self.hull_strides(slot, event, before, pos);
+        }
+        if path.eject || gone {
             self.eject_vehicle(id);
         } else {
             self.boat_contacts(slot, matches!(pilot, Pilot::Free));
+        }
+    }
+
+    /// A boat or a cart has gone far enough to be felt again.
+    pub(super) fn hull_strides(&mut self, slot: Slot, event: u16, before: [f64; 3], pos: [f64; 3]) {
+        if event == game_event::STEP {
+            let half = self
+                .entities
+                .bounds(slot)
+                .map_or(0., |b| (b.max[0] - b.min[0]) * 0.5);
+            self.world
+                .foot_event(&self.rules, event, pos, before, half, false);
+        } else {
+            self.world.game_event(&self.rules, event, pos, false, None);
+        }
+    }
+
+    /// Each cell of bubbles under a hull splashes on one tick in fifty, which is
+    /// the driver's doing if it has one.
+    fn bubbles_break(&mut self, slot: Slot, driver: Cause, cells: u8) {
+        let pos = self.entities.boat(slot).pos;
+        for _ in 0..cells {
+            if self.rng.below(50) == 0 {
+                self.world
+                    .caused_event(&self.rules, game_event::SPLASH, pos, false, driver);
+            }
         }
     }
 
@@ -270,7 +323,7 @@ impl Game {
         }
         // Hulls push only where their sides overlap. The measured inset
         // still allows contact at a rise of 0.5525 blocks.
-        let inset = 0.01;
+        let inset = f64::from(0.01_f32);
         area.min[1] += inset;
         area.max[1] -= inset;
         let mut contacts = SmallVec::<[Slot; 4]>::new();
@@ -296,9 +349,14 @@ impl Game {
                 && self.entities.mob(other).dimensions()[0] < WIDTH
                 && !tags::entity_type::CANNOT_BE_PUSHED_ONTO_BOATS
                     .contains(self.entities.mob(other).type_id.0)
+                && self.entities.stacks(slot, other)
             {
+                self.mob_event(other, glowberry_data::game_event::ENTITY_MOUNT, pos);
                 self.entities.mount(slot, other);
                 self.send_seats(id);
+                continue;
+            }
+            if !self.is_pushable_entity(other) || !self.entities_may_push(slot, other) {
                 continue;
             }
             let at = self.entities.identity(other).2;
@@ -322,20 +380,32 @@ impl Game {
                 .next()
                 .is_none()
             {
-                let velocity = match other.pool() {
-                    BOATS => &mut self.entities.boat_mut(other).velocity,
-                    CARTS => &mut self.entities.cart_mut(other).velocity,
-                    _ => &mut self.entities.mob_mut(other).vel,
-                };
-                velocity[0] += x;
-                velocity[2] += z;
+                match other.pool() {
+                    BOATS => {
+                        let velocity = &mut self.entities.boat_mut(other).velocity;
+                        velocity[0] += x;
+                        velocity[2] += z;
+                    }
+                    CARTS => {
+                        let velocity = &mut self.entities.cart_mut(other).velocity;
+                        velocity[0] += x;
+                        velocity[2] += z;
+                    }
+                    _ => {
+                        let mob = self.entities.mob_mut(other);
+                        mob.vel[0] += x;
+                        mob.vel[2] += z;
+                    }
+                }
             }
         }
         if self.entities.links.riders(id).next().is_none() {
-            for player in &self.players {
-                if player.game_mode != GameMode::Spectator
-                    && !player.vitals.is_dead()
-                    && player.position[1] <= pos[1]
+            for index in 0..self.players.len() {
+                if !self.is_pushable_player(index) || !self.entity_player_may_push(slot, index) {
+                    continue;
+                }
+                let player = &self.players[index];
+                if player.position[1] <= pos[1]
                     && intersects(&area, &player.hitbox())
                     && let Some([x, z]) = super::riding::contact_push(pos, player.position)
                 {
@@ -350,22 +420,7 @@ impl Game {
 }
 
 fn metadata(boat: &Boat) -> Bytes {
-    let data = boat.cargo.data();
-    let name = data
-        .and_then(|n| n.get("CustomName"))
-        .cloned()
-        .map(Text::from_nbt);
-    let mut values = SmallVec::<[_; 8]>::new();
-    if let Some(name) = &name {
-        values.push((
-            play::ENTITY_CUSTOM_NAME,
-            EntityData::OptionalText(Some(name)),
-        ));
-        let visible = data
-            .and_then(|n| n.bool("CustomNameVisible"))
-            .unwrap_or(false);
-        values.push((play::ENTITY_CUSTOM_NAME_VISIBLE, EntityData::Bool(visible)));
-    }
+    let mut values = SmallVec::<[_; 6]>::new();
     values.extend([
         (8, EntityData::VarInt(i32::from(boat.hurt_ticks))),
         (
@@ -396,11 +451,7 @@ pub(super) fn pairing(boat: &Boat) -> SmallVec<[Bytes; 2]> {
         head_yaw: 0.,
         data: 0,
     }));
-    if boat.hurt > 0.
-        || boat.paddles != [false; 2]
-        || boat.bubbles > 0
-        || boat.cargo.data().is_some_and(|n| n.contains("CustomName"))
-    {
+    if boat.hurt > 0. || boat.paddles != [false; 2] || boat.bubbles > 0 {
         out.push(metadata(boat));
     }
     out

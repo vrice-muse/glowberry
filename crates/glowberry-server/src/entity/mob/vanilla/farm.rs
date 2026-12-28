@@ -4,24 +4,36 @@ use crate::{effects::EffectId, loot::farm_stack};
 use glowberry_protocol::item::{Component, ComponentType, ComponentValue as V};
 
 pub enum Action {
-    Milk,
+    /// With the sound it makes.
+    Milk(&'static str),
     Dye,
     Stew(ItemStack),
     Feed,
     Full,
+    /// Heard, though nothing comes of it.
+    Vain,
 }
 
-pub(super) fn milk(mob: &mut Mob, held: &ItemStack) -> Option<Action> {
-    (mob.age >= 0 && held.item().name() == "minecraft:bucket").then_some(Action::Milk)
+const MILKING: &str = "minecraft:entity.cow.milk";
+
+pub(super) fn milk_cow(mob: &mut Mob, held: &ItemStack) -> Option<Action> {
+    milk(mob, held, MILKING)
+}
+
+pub(super) fn milk(mob: &Mob, held: &ItemStack, sound: &'static str) -> Option<Action> {
+    (mob.age >= 0 && held.item().name() == "minecraft:bucket").then_some(Action::Milk(sound))
 }
 
 pub(super) fn dye(mob: &mut Mob, held: &ItemStack) -> Option<Action> {
+    if held.item().name() == "minecraft:shears" && (sheared(mob) || mob.age < 0) {
+        return Some(Action::Vain);
+    }
     if sheared(mob) || !tags::item::SHEEP_WOOL_DYES.contains(held.item().0) {
         return None;
     }
     let colour = crate::dyes::colour(held)? as u8;
     if mob.state[0] == colour {
-        return None;
+        return Some(Action::Vain);
     }
     mob.state[0] = colour;
     mob.sync.dirty = true;
@@ -93,7 +105,7 @@ pub(super) fn mooshroom(mob: &mut Mob, held: &ItemStack) -> Option<Action> {
         return Some(Action::Stew(stack));
     }
     if mob.variant == 0 || !tags::item::SMALL_FLOWERS.contains(held.item().0) {
-        return milk(mob, held);
+        return milk_cow(mob, held);
     }
     if stored(mob).is_some() {
         return Some(Action::Full);

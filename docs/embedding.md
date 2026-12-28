@@ -44,13 +44,20 @@ for body in server.drain(player)? {
 }
 ```
 
+For `LevelType::Flat`, set `settings.generator_settings` to the same JSON
+object as `generator-settings` in `server.properties`. An empty string
+selects classic flat. Set `settings.bonus_chest = true` to place supplies
+at the first spawn in a new non-debug world. Restoring a world keeps both
+saved choices, even if the spawn chunk has yet to generate.
+
 `Settings::max_world_size` limits each horizontal axis in every dimension,
 including on restore. It uses the same range and default as
 [`max-world-size`](running.md).
 
 The first seed controls terrain. Supply a fresh `u64` entropy seed on each
 start for gameplay randomness and UUIDs. The clock is a non-decreasing
-`Fn() -> Duration` since the Unix epoch. Call `tick()` 20 times a second.
+`Fn() -> Duration` since the Unix epoch. Call `tick()` 20 times a second, or
+every `tick_interval()` to follow `/tick rate` and `/tick sprint`.
 Each call handles queued events and runs one full tick across the open
 dimensions. A return value of `false` means `/stop` requested shutdown.
 By default, generation and lighting run inline and can take longer than a tick.
@@ -112,15 +119,18 @@ The queues belong to the host. Use `WorldgenJob::into_bytes` and
 range out of Wasm memory and transfer its own `ArrayBuffer` with
 `postMessage`. These messages are trusted and private to one build. Keep
 them away from clients and persistent storage. Give every server a fresh
-random entropy seed, including on restore. It distinguishes jobs from
-separate Wasm instances whose local counters can start at the same value.
+random entropy seed, including on restore. The server mixes in per-instance
+entropy and the start clock where available, but bare Wasm instances with a
+deterministic clock still rely on a distinct seed to separate each other's
+replies.
 
 Keep one job per worker. To recover from a worker crash, retain the job
 until its reply is accepted. Send a clone or copy from `job.as_ref()` and
 resend the same input to a replacement worker if necessary. The job already
-contains its random input. Only the first valid reply counts. A damaged
-reply fails decoding and a mismatched or duplicate reply fails completion.
-Neither releases an outstanding loan. The scheduler keeps no backup of the
+contains its random input. Only the first valid reply counts. Both directions
+check the length and checksum, including the server and loan ids. If
+`from_bytes` fails, resend the retained job. Mismatched and duplicate
+replies fail completion. These errors leave outstanding loans intact. The scheduler keeps no backup of the
 lent sections, so losing both the job and its reply prevents a save.
 
 Stop dispatching and drain replies until `server.worldgen_in_flight()`

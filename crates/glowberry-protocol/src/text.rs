@@ -27,11 +27,20 @@ pub enum TranslationArg {
     Text(Text),
     String(Cow<'static, str>),
     Number(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
 }
 
 impl From<Text> for TranslationArg {
     fn from(text: Text) -> Self {
         Self::Text(text)
+    }
+}
+
+impl From<&'static str> for TranslationArg {
+    fn from(text: &'static str) -> Self {
+        Self::String(Cow::Borrowed(text))
     }
 }
 
@@ -44,6 +53,24 @@ impl From<String> for TranslationArg {
 impl From<i32> for TranslationArg {
     fn from(number: i32) -> Self {
         Self::Number(number)
+    }
+}
+
+impl From<i64> for TranslationArg {
+    fn from(number: i64) -> Self {
+        Self::Long(number)
+    }
+}
+
+impl From<f32> for TranslationArg {
+    fn from(number: f32) -> Self {
+        Self::Float(number)
+    }
+}
+
+impl From<f64> for TranslationArg {
+    fn from(number: f64) -> Self {
+        Self::Double(number)
     }
 }
 
@@ -61,6 +88,8 @@ enum HoverEvent {
         name: Text,
     },
     Text(Text),
+    /// A saved stack.
+    Item(Compound),
 }
 
 /// Named colours stay as written. Hexadecimal input may have leading
@@ -148,6 +177,11 @@ impl Text {
         self
     }
 
+    pub fn hover_item(mut self, saved: Compound) -> Self {
+        self.hover_event = Some(Box::new(HoverEvent::Item(saved)));
+        self
+    }
+
     pub fn hover_text(mut self, text: Text) -> Self {
         self.hover_event = Some(Box::new(HoverEvent::Text(text)));
         self
@@ -174,6 +208,9 @@ impl Text {
                         TranslationArg::Text(text) => text.to_nbt(),
                         TranslationArg::String(text) => Tag::string(text.as_ref()),
                         TranslationArg::Number(number) => Tag::Int(*number),
+                        TranslationArg::Long(number) => Tag::Long(*number),
+                        TranslationArg::Float(number) => Tag::Float(*number),
+                        TranslationArg::Double(number) => Tag::Double(*number),
                     })
                     .collect();
                 fields.insert("with", with);
@@ -227,6 +264,13 @@ impl Text {
                 HoverEvent::Text(text) => Compound::new()
                     .with("action", "show_text")
                     .with("value", text.to_nbt()),
+                HoverEvent::Item(saved) => {
+                    let mut shown = saved.clone();
+                    if shown.int("count") == Some(1) {
+                        shown.remove("count");
+                    }
+                    shown.with("action", "show_item")
+                }
             };
             fields.insert("hover_event", compound);
         }

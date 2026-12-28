@@ -29,6 +29,16 @@ pub enum RuleValue {
     Int(i32),
 }
 
+impl RuleValue {
+    /// Numeric result returned by `/gamerule` for `execute store result`.
+    pub fn as_result(self) -> i32 {
+        match self {
+            Self::Bool(v) => i32::from(v),
+            Self::Int(v) => v,
+        }
+    }
+}
+
 impl std::fmt::Display for RuleValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
@@ -45,6 +55,36 @@ pub struct RuleDef {
     /// Namespaced key stored in `game_rules.dat`, e.g. `"minecraft:advance_time"`.
     pub id: &'static str,
     pub kind: RuleKind,
+    /// Feature flag that must be enabled for this rule to be active, if any.
+    pub feature: Option<&'static str>,
+}
+
+impl RuleDef {
+    /// Whether this rule is active when `has_feature` reports enabled features.
+    pub fn enabled(&self, has_feature: impl Fn(&str) -> bool) -> bool {
+        self.feature.is_none_or(has_feature)
+    }
+
+    /// Parses a wire or text representation, enforcing the rule's bounds.
+    pub fn parse(&self, raw: &str) -> Option<RuleValue> {
+        match self.kind {
+            RuleKind::Bool(_) => match raw {
+                "true" => Some(RuleValue::Bool(true)),
+                "false" => Some(RuleValue::Bool(false)),
+                _ => None,
+            },
+            RuleKind::Int { min, max, .. } => {
+                if raw.starts_with('+') {
+                    return None;
+                }
+                let value = raw.parse::<i32>().ok()?;
+                if value < min || max.is_some_and(|limit| value > limit) {
+                    return None;
+                }
+                Some(RuleValue::Int(value))
+            }
+        }
+    }
 }
 
 macro_rules! bool_rule {
@@ -53,6 +93,7 @@ macro_rules! bool_rule {
             name: $name,
             id: concat!("minecraft:", $name),
             kind: RuleKind::Bool($default),
+            feature: None,
         }
     };
 }
@@ -67,6 +108,7 @@ macro_rules! int_rule {
                 min: $min,
                 max: None,
             },
+            feature: None,
         }
     };
     ($name:literal, $default:expr, $min:expr, $max:expr) => {
@@ -78,6 +120,19 @@ macro_rules! int_rule {
                 min: $min,
                 max: Some($max),
             },
+            feature: None,
+        }
+    };
+    ($name:literal, $default:expr, $min:expr, $max:expr, $feature:literal) => {
+        RuleDef {
+            name: $name,
+            id: concat!("minecraft:", $name),
+            kind: RuleKind::Int {
+                default: $default,
+                min: $min,
+                max: Some($max),
+            },
+            feature: Some($feature),
         }
     };
 }
@@ -111,7 +166,13 @@ pub const VANILLA_RULES: &[RuleDef] = &[
     int_rule!("max_command_forks", 65536, 0),
     int_rule!("max_command_sequence_length", 65536, 0),
     int_rule!("max_entity_cramming", 24, 0),
-    int_rule!("max_minecart_speed", 8, 1, 1000),
+    int_rule!(
+        "max_minecart_speed",
+        8,
+        1,
+        1000,
+        "minecraft:minecart_improvements"
+    ),
     int_rule!("max_snow_accumulation_height", 1, 0, 8),
     bool_rule!("mob_drops", true),
     bool_rule!("mob_explosion_drop_decay", true),

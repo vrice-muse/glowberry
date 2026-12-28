@@ -6,6 +6,7 @@ use glowberry_features::random::CarverRandom;
 use glowberry_protocol::packets::block::BlockPos;
 
 use super::{
+    current::Immersion,
     mob::block_at,
     physics::{self, Terrain},
     projectile,
@@ -44,6 +45,8 @@ pub struct Bobber {
     pub lure: i32,
     pub removed: bool,
     pub open: bool,
+    /// A mob threw it back, so it may hook its own angler.
+    pub returning: bool,
     pub ticks: u16,
     pub random: CarverRandom,
     phase: Phase,
@@ -70,6 +73,7 @@ impl Bobber {
             lure: 0,
             removed: false,
             open: true,
+            returning: false,
             ticks: 0,
             random: CarverRandom::new(rng.next_u64() as i64),
             phase: Phase::Flying,
@@ -86,6 +90,21 @@ impl Bobber {
             min: [x - 0.125, y, z - 0.125],
             max: [x + 0.125, y + 0.25, z + 0.125],
         }
+    }
+
+    pub(super) fn set_grounded(&mut self, on: bool) {
+        if on != self.grounded() {
+            self.grounded = u16::from(on);
+        }
+    }
+
+    pub(super) fn rotation(&self) -> [f32; 2] {
+        if let Some([yaw, pitch]) = self.extra.as_ref().and_then(|nbt| nbt.list("Rotation"))
+            && let (Some(yaw), Some(pitch)) = (yaw.as_float(), pitch.as_float())
+        {
+            return [yaw, pitch];
+        }
+        projectile::angles(self.velocity)
     }
 
     pub fn grounded(&self) -> bool {
@@ -115,20 +134,24 @@ impl Bobber {
         projectile::length_squared(std::array::from_fn(|i| player[i] - self.pos[i])) <= 32.0 * 32.0
     }
 
-    pub fn follow(&mut self, bounds: Option<Aabb>) {
+    /// Turns back from a mob it can't hook.
+    pub fn bounce(&mut self) {
+        self.velocity = self.velocity.map(|axis| axis * -0.5);
+        self.returning = true;
+    }
+
+    pub fn follow(&mut self, point: Option<[f64; 3]>) {
         let Phase::Attached { id, settled } = self.phase else {
             return;
         };
         self.velocity = [0.0; 3];
-        let Some(bounds) = bounds else {
+        let Some(point) = point else {
             self.phase = Phase::Flying;
             return;
         };
         // Stop for one tick after contact before following the target.
         if settled {
-            self.pos = std::array::from_fn(|i| {
-                bounds.min[i] + (bounds.max[i] - bounds.min[i]) * if i == 1 { 0.8 } else { 0.5 }
-            });
+            self.pos = point;
         }
         self.phase = Phase::Attached { id, settled: true };
     }
@@ -141,16 +164,18 @@ impl Bobber {
         sky: bool,
     ) -> Option<Ripple> {
         self.ticks = self.ticks.wrapping_add(1);
+        Immersion::of(terrain, self.bounds()).carry(&mut self.velocity);
         let at = block_at(self.pos);
         let water = terrain.block(at).data().fluid;
         let wet = water.is_water();
         let above = BlockPos::new(at.x, at.y + 1, at.z);
-        let height = if !wet {
-            0.0
-        } else if terrain.block(above).data().fluid.is_water() {
-            1.0
+        let height = if wet {
+            f64::from(physics::fluid_level(
+                water,
+                terrain.block(above).data().fluid,
+            ))
         } else {
-            f64::from(f32::from(water.amount()) / 9.0)
+            0.0
         };
         let surface = f64::from(at.y) + height;
         let submerged = wet && self.pos[1] + 0.001 < surface;
@@ -213,8 +238,8 @@ impl Bobber {
         } else {
             0
         };
+        movement.apply_to(&mut self.pos, self.velocity);
         for i in 0..3 {
-            self.pos[i] += movement.delta[i];
             self.velocity[i] = if movement.collided[i] {
                 0.0
             } else {

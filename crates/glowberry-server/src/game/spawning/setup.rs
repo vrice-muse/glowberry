@@ -1,12 +1,14 @@
 //! The walk and live group setup draw from the same level stream. Chunk
 //! population has its own random and does not go through this path.
 use super::*;
+use crate::entity::mob::block_at;
 use crate::entity::{
     Slot,
     mob::vanilla::{self, illager, mounts, nether, zombie},
     riding::Jockey,
 };
 use crate::world::World;
+use glowberry_data::{SyncedRegistry, spawns::Spot};
 
 #[derive(Default)]
 pub(super) struct Group {
@@ -15,15 +17,12 @@ pub(super) struct Group {
     spider_effect: Option<crate::effects::EffectId>,
     school: aquatic::Group,
     pub(super) solitary: bool,
+    /// Placed by a spawner, whose mobs never bring a mounted group.
+    pub(super) from_spawner: bool,
 }
 
 fn pickup(mob: &mut Mob, rng: &mut CarverRandom, factor: f32) {
-    let enabled = rng.next_f32() < 0.55 * factor;
-    if mob.ty.hooks.preferred_weapons.is_some() {
-        frostbite::set_pickup(mob, enabled);
-    } else {
-        mob.flags.set_pickup(enabled);
-    }
+    mob.flags.set_pickup(rng.next_f32() < 0.55 * factor);
 }
 
 const ARMOUR: [(&str, &str); 4] = [
@@ -199,10 +198,12 @@ impl Group {
             }
             mob.roll_spawn_traits(rng);
         }
-        if let Some(Jockey::Group(group)) = kind
+        if !self.from_spawner
+            && let Some(Jockey::Group(group)) = kind
             && group
                 .requires
                 .is_none_or(|item| mob.equipment("mainhand").item().name() == item)
+            && group.has_room(world.terrain, mob.pos)
             && rng.next_f32() < group.chance
             && (mob.age >= 0 || mob.type_id.name() != "minecraft:drowned")
         {
@@ -222,10 +223,10 @@ impl Group {
             | "minecraft:mule"
             | "minecraft:skeleton_horse"
             | "minecraft:zombie_horse" => 0.2,
-            _ => 0.05,
+            _ => mob.ty.hooks.young_chance,
         };
-        if index > 0 && rng.next_f32() <= chance {
-            mob.set_age(BABY_AGE);
+        if index > 0 && rng.next_f32() <= chance && chance > 0. {
+            mob.set_age(mob.ty.hooks.baby_age);
         }
     }
 
@@ -261,25 +262,44 @@ impl Group {
         // These registrations share a baby roll across the pack. Piglins
         // and hoglins roll their ages separately before their attributes.
         let undead = baby_chance > 0.;
-        mob.set_biome_variant(biome);
+        let at = block_at(mob.pos);
+        let settle = |mob: &mut Mob, rng: &mut CarverRandom| {
+            terrain.with_spot([at.x, at.y, at.z], |spot| {
+                let spot = Spot { biome, ..*spot };
+                let mut drew = false;
+                mob.settle_look(&spot, |count| {
+                    drew = true;
+                    rng.below(count as i32) as u32
+                });
+                // Even a hut cat with only one possible coat draws a number.
+                if !drew && name == vanilla::companions::CAT {
+                    rng.below(1);
+                }
+            });
+        };
+        // A cat's look is drawn after its gear.
+        if name != vanilla::companions::CAT {
+            settle(mob, rng);
+        }
         let mut initialise = |mob: &mut Mob| {
             if let Some(hook) = mob.ty.hooks.generated {
                 hook(mob, biome, difficulty, individual);
             }
         };
         if matches!(kind, Some(Jockey::ZombieHorse | Jockey::Strider)) {
-            return jockeys::roll(kind, false, rng);
+            // A spawner's horse comes without its zombie.
+            let alone = self.from_spawner && matches!(kind, Some(Jockey::ZombieHorse));
+            return (!alone).then(|| jockeys::roll(kind, false, rng)).flatten();
+        }
+        if let Some(waits) = mob.ty.hooks.first_waits {
+            waits(mob, rng);
         }
         match name {
             "minecraft:cave_spider" => {
                 initialise(mob);
                 return None;
             }
-            "minecraft:camel_husk" | "minecraft:zombie_nautilus" => {
-                if name == "minecraft:zombie_nautilus" {
-                    rng.below(1);
-                    rng.below(1201);
-                }
+            _ if mob.ty.hooks.idle_young_roll => {
                 if index > 0 {
                     rng.next_f32();
                 }
@@ -335,7 +355,11 @@ impl Group {
                 self.animal(mob, index, rng);
             }
             _ if let Some(litter) = mob.ty.hooks.natural_litter => {
-                litter(mob, biome, &mut self.coat, rng)
+                litter(mob, biome, &mut self.coat, rng);
+                // A spawner's mob is read from data, which says it picks up nothing.
+                if self.from_spawner {
+                    mob.flags.set_pickup(false);
+                }
             }
             "minecraft:parrot" => mob.variant = rng.below(5) as u8,
             "minecraft:wolf" => {
@@ -358,7 +382,8 @@ impl Group {
                 mob.ty.natural_spawn,
                 Some(NaturalSpawn::Animal { .. } | NaturalSpawn::Ocelot)
             ) || mob.ty.hooks.mount.is_some()
-                || mob.ty.hooks.swimmer.is_some_and(|s| s.jet) =>
+                || matches!(mob.ty.natural_spawn, Some(NaturalSpawn::Water(_)))
+                    && mob.ty.hooks.young_chance > 0. =>
             {
                 if let Some(voice) = &mob.ty.voice
                     && let Some(registry) = glowberry_data::SyncedRegistry::get(voice.registry)
@@ -406,17 +431,12 @@ impl Group {
                 }
                 "minecraft:vindicator" => enchant(mob, rng, factor()),
                 "minecraft:cat" => {
-                    let full = terrain.day_time().div_euclid(24000).rem_euclid(8) == 0;
-                    let variants =
-                        glowberry_data::SyncedRegistry::get("minecraft:cat_variant").unwrap();
-                    let mut choices = variants
-                        .entries
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, id)| full || **id != "minecraft:all_black");
-                    let count = choices.clone().count();
-                    mob.variant = choices.nth(rng.below(count as i32) as usize).unwrap().0 as u8;
-                    mob.voice = rng.below(2) as u8;
+                    settle(mob, rng);
+                    if let Some(voice) = &mob.ty.voice
+                        && let Some(registry) = SyncedRegistry::get(voice.registry)
+                    {
+                        mob.voice = rng.below(registry.entries.len() as i32) as u8;
+                    }
                 }
                 "minecraft:wither_skeleton" => pickup(mob, rng, factor()),
                 "minecraft:slime" | "minecraft:magma_cube" => cube::roll_size(mob, factor(), rng),

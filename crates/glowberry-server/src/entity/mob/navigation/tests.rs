@@ -1,3 +1,4 @@
+use crate::world::wait::Wait;
 use std::{
     collections::HashSet,
     time::{Duration, Instant},
@@ -20,6 +21,7 @@ struct Layout {
     path_changes: ChangeLog,
     surface_changes: ChangeLog,
     time: i64,
+    night: bool,
 }
 
 impl Layout {
@@ -53,6 +55,10 @@ impl Layout {
 }
 
 impl Terrain for Layout {
+    fn bright_outside(&self) -> bool {
+        !self.night
+    }
+
     fn block(&self, pos: BlockPos) -> BlockState {
         self.grid.block(pos)
     }
@@ -108,7 +114,7 @@ fn route_for(
         pig,
         start,
         &[target],
-        16.0,
+        (16.0, 256),
         (reach != 0).then_some(reach),
     );
     let mut route = Vec::new();
@@ -208,6 +214,197 @@ fn a_path_that_stops_at_a_wall_cannot_claim_a_bed() {
     map.set(7, Y, 8, block::AIR);
     map.set(7, Y + 1, 8, block::AIR);
     assert!(finder.can_reach_place(&map, &villager, bed));
+}
+
+#[test]
+fn blocked_places_agree_with_a_full_search_even_when_stranded() {
+    let mut map = Layout::platform();
+    let place = BlockPos::new(4, Y, 8);
+    map.set(4, Y, 8, block::FIRE);
+    for (x, z) in [(3, 8), (5, 8), (4, 7), (4, 9)] {
+        map.set(x, Y, z, block::LAVA);
+    }
+
+    let mut finder = SearchScratch::default();
+    let mut check = |map: &Layout, x, y, expected| {
+        let mut mob = Mob::new(test_type("villager"), 1, [x, f64::from(y), 8.5]);
+        mob.on_ground = true;
+        let mut reference = SearchScratch::default();
+        let mut view = reference.view(map);
+        let nav = mob.ty.navigation;
+        let start = nav.start(&mut view, &mob).unwrap();
+        let target = nav.project(&mut view, place).unwrap();
+        let (end, _) = reference.search(map, &mob, start, &[target], (48.0, 768), Some(1));
+        let reached = end.is_some_and(|i| manhattan(reference.nodes[i].pos, target) <= 1);
+        assert_eq!(reached, expected);
+        assert_eq!(finder.can_reach_place(map, &mob, place), reached);
+    };
+
+    check(&map, 2.5, Y, false);
+    // A stranded villager can step into another lava cell or already be there.
+    map.set(2, Y, 8, block::LAVA);
+    check(&map, 2.5, Y, true);
+    check(&map, 3.5, Y, true);
+    // The same approach opens for an ordinary landing and a three-block drop.
+    map.set(2, Y, 8, block::STONE);
+    map.set(3, Y, 8, block::AIR);
+    check(&map, 2.5, Y + 1, true);
+    map.set(2, Y + 2, 8, block::STONE);
+    check(&map, 2.5, Y + 3, true);
+}
+
+#[test]
+fn swimming_routes_match_vanilla() {
+    let Some(file) = std::env::var_os("GLOWBERRY_SWIMMING_TRACE") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(file).unwrap();
+    let mut pool = Layout::default();
+    for x in -12..=12 {
+        for z in -12..=12 {
+            for y in 110..=130 {
+                pool.set(x, y, z, block::WATER);
+            }
+        }
+    }
+    let mut finder = SearchScratch::default();
+    let mut rng = Rng::seeded(42);
+    let centre = [0.5, 120., 0.5];
+    let fish = Mob::new(test_type("cod"), 1, centre);
+    let mut steps = [0; 2];
+    let mut turns = [0; 2];
+    let mut short = [0_i32; 2];
+    let mut paths = 0;
+    for row in trace
+        .lines()
+        .filter_map(|line| line.strip_prefix("idle cod "))
+    {
+        let [_, length, diagonal, gap, x, y, z] = row
+            .split_whitespace()
+            .map(|v| v.parse::<i32>().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let target = BlockPos::new(x, 120 + y, z);
+        let path = finder.find(&pool, &fish, Intent::Stroll, Some(target), &mut rng);
+        let mut last = block_at(centre);
+        if let Some(path) = path {
+            for &node in &path.nodes[1..] {
+                let next = BlockPos::from_packed(node);
+                steps[0] += 1;
+                turns[0] += i32::from(next.x != last.x && next.z != last.z);
+                last = next;
+            }
+        }
+        steps[1] += length;
+        turns[1] += diagonal;
+        short[0] += i32::from(manhattan(last, target) > 1);
+        short[1] += i32::from(gap > 1);
+        paths += 1;
+    }
+    assert!(paths >= 200);
+    assert_eq!(steps[0], steps[1]);
+    assert_eq!(turns[0], turns[1]);
+    assert_eq!(short[0], short[1]);
+    assert!(finder.most_expanded < 256);
+    for name in ["tadpole", "axolotl"] {
+        let prefix = format!("idle {name} ");
+        let mut recorded = vec![];
+        let mut actual = vec![];
+        for (id, row) in trace
+            .lines()
+            .filter_map(|line| line.strip_prefix(&prefix))
+            .enumerate()
+        {
+            recorded.push(
+                row.split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<u32>()
+                    .unwrap(),
+            );
+            let mut mob = Mob::new(test_type(name), id as u128, centre);
+            mob.id = id as i32;
+            for t in 1..=400 {
+                let step = mob.navigate(&pool, &mut finder, None, &mut rng);
+                if mob.has_path() {
+                    actual.push(t);
+                    break;
+                }
+                mob.tick(&pool, None, step, &mut rng);
+            }
+        }
+        assert_eq!(recorded.len(), 256);
+        assert_eq!(actual.len(), recorded.len());
+        recorded.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual[128], recorded[128], "{name}");
+        let second_tick = |times: &[u32]| times.iter().filter(|&&t| t == 2).count();
+        assert!(
+            second_tick(&actual).abs_diff(second_tick(&recorded)) <= 16,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_drowned_on_a_lily_pad_can_leave_its_stroll_to_attack() {
+    let mut map = Layout::platform();
+    map.night = true;
+    map.set(2, Y - 1, 8, block::WATER);
+    map.set(2, Y, 8, block::LILY_PAD);
+    let mut mob = Mob::new(test_type("drowned"), 1, [2.5, f64::from(Y) + 0.09375, 8.5]);
+    mob.on_ground = true;
+    let mut rng = Rng::seeded(42);
+    let mut finder = SearchScratch::default();
+    let walk = BlockPos::new(8, Y, 8);
+    mob.path = finder.find(&map, &mob, Intent::Stroll, Some(walk), &mut rng);
+    assert_eq!(mob.path_target(), Some(walk));
+    let target = Target {
+        feet: [2.5, f64::from(Y), 4.5],
+        eyes: None,
+        pursuit: Some(Pursuit::Melee),
+    };
+    mob.navigate(&map, &mut finder, Some(&target), &mut rng);
+    assert_eq!(mob.path_target(), Some(block_at(target.feet)));
+}
+
+#[test]
+fn a_wide_mob_takes_the_first_step_that_helps() {
+    let mut map = Layout::platform();
+    map.set(1, Y, 0, block::STONE_SLAB);
+    map.set(2, Y, 0, block::STONE);
+    let mut horse = Mob::new(test_type("horse"), 1, [0.25, f64::from(Y), 0.5]);
+    horse.on_ground = true;
+    horse.vel = [1.5, -0.08, 0.];
+    horse.tick(&map, None, None, &mut Rng::seeded(42));
+    // The swimming probe drives the horse up to a slab and a full block.
+    assert!((horse.pos[0] - 1.30176).abs() < 0.00001, "{:?}", horse.pos);
+    assert_eq!(horse.pos[1], f64::from(Y) + 0.5);
+}
+
+#[test]
+fn water_routes_turn_only_between_open_faces() {
+    let mut pool = Layout::default();
+    for x in 0..3 {
+        for z in 0..3 {
+            for y in Y - 1..=Y + 1 {
+                pool.set(x, y, z, block::WATER);
+            }
+        }
+    }
+    let fish = Mob::new(test_type("cod"), 1, [1.5, f64::from(Y), 1.5]);
+    let mut finder = SearchScratch::default();
+    let start = BlockPos::new(1, Y, 1);
+    let end = BlockPos::new(2, Y, 2);
+    assert_eq!(route_for(&fish, &mut finder, &pool, end, 0), [start, end]);
+    pool.set(1, Y, 2, block::STONE);
+    assert_eq!(
+        route_for(&fish, &mut finder, &pool, end, 0),
+        [start, BlockPos::new(2, Y, 1), end]
+    );
+    let up = BlockPos::new(2, Y + 1, 1);
+    assert_eq!(route_for(&fish, &mut finder, &pool, up, 0).len(), 3);
 }
 
 #[test]
@@ -337,11 +534,50 @@ fn exhausted_ground_search_benchmark() {
 }
 
 #[test]
-fn path_layout_stays_compact() {
-    assert_eq!(std::mem::size_of::<Path>(), 56);
-    #[cfg(target_pointer_width = "64")]
-    assert_eq!(std::mem::size_of::<Mob>(), 280);
+fn shore_turns_at_the_cell_centre_even_when_aiming_beyond_it() {
+    let Some(file) = std::env::var_os("GLOWBERRY_SHORE_TRACE") else {
+        return;
+    };
+    let map = Layout::platform();
+    let mut checked = 0;
+    for line in std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .filter(|line| line.starts_with("turn "))
+    {
+        let ["turn", kind, corner, offset, passed] = *line.split_whitespace().collect::<Vec<_>>()
+        else {
+            continue;
+        };
+        let x = 12.5 + offset.parse::<f64>().unwrap();
+        let mut mob = Mob::new(test_type(kind), 1, [x, 80., 8.5]);
+        mob.on_ground = true;
+        let end = BlockPos::new(12, Y, if corner == "true" { 9 } else { 8 });
+        let mut path = Path {
+            nodes: (8..=end.z)
+                .map(|z| BlockPos::new(12, Y, z).packed())
+                .collect(),
+            target: end,
+            checkpoint: [0.; 3],
+            revision: 0,
+            cursor: 0,
+            node_ticks: 0,
+            node_timeout: 0,
+            progress_ticks: 0,
+            goal: Intent::Visit,
+        };
+        path.follow(&map, &mob, 1.);
+        assert_eq!(path.cursor > 0, passed == "true", "{line}");
+        checked += 1;
+    }
+    assert_eq!(checked, 144);
 }
+
+const _: () = {
+    assert!(size_of::<Path>() <= 56);
+    #[cfg(target_pointer_width = "64")]
+    assert!(size_of::<Mob>() <= 280);
+};
 
 #[derive(Debug)]
 struct ProbeResult {
@@ -432,6 +668,7 @@ fn path_recompute_matches_vanilla_probe() {
         level_type: LevelType::Flat,
         seed: Some(42),
         online_mode: false,
+        inline_io: true,
         ..Config::default()
     };
     let mut world = World::open(&config).unwrap();
@@ -440,10 +677,9 @@ fn path_recompute_matches_vanilla_probe() {
     for cx in -1..=3 {
         for cz in -1..=2 {
             let pos = ChunkPos { x: cx, z: cz };
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut wait = Wait::new("the plot");
             while world.chunk(pos).is_none() {
-                assert!(Instant::now() < deadline, "waiting for {pos:?}");
-                std::thread::sleep(Duration::from_millis(1));
+                wait.on_world(&world);
                 world.tick();
             }
         }
@@ -479,7 +715,7 @@ fn path_recompute_matches_vanilla_probe() {
         (
             "floor_removed",
             &[25, 45][..],
-            [8.32, 80.00, 8.50],
+            [8.46, 80.00, 8.50],
             false,
             false,
             true,
@@ -498,12 +734,12 @@ fn path_recompute_matches_vanilla_probe() {
             [9.55, 80.00, 8.50],
             false,
             false,
-            false,
+            true,
         ),
         (
             "shortcut_wall",
             &[25, 45][..],
-            [13.30, 80.00, 8.50],
+            [13.28, 80.00, 8.50],
             false,
             false,
             true,
@@ -535,7 +771,7 @@ fn path_recompute_matches_vanilla_probe() {
         (
             "near_water",
             &[][..],
-            [13.34, 80.00, 8.50],
+            [13.30, 80.00, 8.50],
             false,
             false,
             true,
@@ -543,10 +779,10 @@ fn path_recompute_matches_vanilla_probe() {
         (
             "near_lava",
             &[][..],
-            [13.28, 80.00, 8.50],
+            [10.02, 80.00, 8.50],
             false,
             false,
-            true,
+            false,
         ),
         (
             "near_cactus",
@@ -597,6 +833,7 @@ fn path_recompute_matches_vanilla_probe() {
         }
 
         let mut mob = pig();
+        mob.ty = &super::super::vanilla::PATH_PIG;
         let mut finder = SearchScratch::default();
         let mut rng = Rng::seeded(42);
         // Like the probe, issue a single route with reach 1 and no goal to renew it.
@@ -611,6 +848,7 @@ fn path_recompute_matches_vanilla_probe() {
         let mut recompute_ticks = Vec::new();
         let mut detoured = false;
         let mut fell = false;
+        let mut unhurt_until = 0;
 
         let apply_edit =
             |world: &mut World, changes: &mut Changes, pos: BlockPos, state: BlockState| {
@@ -799,11 +1037,21 @@ fn path_recompute_matches_vanilla_probe() {
                 _ => {}
             }
             tick_world(&mut world);
-            if mob.advance_path(&world, &mut finder, &mut rng) {
-                recompute_ticks.push(t);
+            let mut step = None;
+            if mob.health > 0. {
+                if mob.advance_path(&world, &mut finder, &mut rng) {
+                    recompute_ticks.push(t);
+                }
+                step = mob.follow_path(&world, 1.0);
             }
-            let step = mob.follow_path(&world, 1.0);
-            mob.tick(&world, None, step, &mut rng);
+            let result = mob.tick(&world, None, step, &mut rng);
+            // The pig near_lava dies on its third burn.
+            if t >= unhurt_until
+                && let Some((_, amount)) = result.damage
+            {
+                mob.health -= amount;
+                unhurt_until = t + 10;
+            }
             if (mob.pos[2] - 8.5).abs() > 1.5 {
                 detoured = true;
             }
@@ -825,55 +1073,33 @@ fn path_recompute_matches_vanilla_probe() {
                 mob.pos[1],
                 vanilla.pos[1]
             );
-            // Non-strider mobs do not yet simulate lava drag/damage, so the
-            // pig crosses the single lava block instead of halting at x=10.02
-            // (zero replans in both).
-            if scenario == "near_lava" {
+            assert_eq!(done, vanilla.done, "{scenario}: done");
+            assert!(
+                (mob.pos[0] - vanilla.pos[0]).abs() <= 0.02,
+                "{scenario}: x {:.2} vs vanilla {:.2}",
+                mob.pos[0],
+                vanilla.pos[0]
+            );
+            // Glowberry observes the
+            // settled wall/closed door at tick 25 (from x=5.54, where the
+            // heap breaks south to z=8.82) rather than vanilla's mid-batch
+            // hook on block 1 of the edit (which routes straight until
+            // tick 45 at x=8.42, where the heap breaks north to z=8.18).
+            if matches!(scenario, "wall_late" | "door_closed") {
                 assert!(
-                    (mob.pos[0] - want_pos[0]).abs() <= 0.02
-                        && (mob.pos[2] - want_pos[2]).abs() <= 0.02,
-                    "{scenario}: pos {:?} vs expected {want_pos:?}",
-                    mob.pos
+                    (mob.pos[2] - want_pos[2]).abs() <= 0.02,
+                    "{scenario}: signed z {:.2} vs expected {:.2} (vanilla {:.2})",
+                    mob.pos[2],
+                    want_pos[2],
+                    vanilla.pos[2]
                 );
             } else {
-                assert_eq!(done, vanilla.done, "{scenario}: done");
-                // Pre-existing movement tolerances: cliff-edge stop (0.14 in
-                // floor_removed), water movement (0.04 in near_water), and
-                // partial-route offset before the shortcut opens (0.024 in
-                // shortcut_wall).
-                let x_tol = match scenario {
-                    "floor_removed" => 0.15,
-                    "near_water" => 0.05,
-                    "shortcut_wall" => 0.03,
-                    _ => 0.02,
-                };
                 assert!(
-                    (mob.pos[0] - vanilla.pos[0]).abs() <= x_tol,
-                    "{scenario}: x {:.2} vs vanilla {:.2} (tol {x_tol})",
-                    mob.pos[0],
-                    vanilla.pos[0]
+                    (mob.pos[2] - vanilla.pos[2]).abs() <= 0.02,
+                    "{scenario}: z {:.2} vs vanilla {:.2}",
+                    mob.pos[2],
+                    vanilla.pos[2]
                 );
-                // Glowberry observes the
-                // settled wall/closed door at tick 25 (from x=5.54, where the
-                // heap breaks south to z=8.82) rather than vanilla's mid-batch
-                // hook on block 1 of the edit (which routes straight until
-                // tick 45 at x=8.42, where the heap breaks north to z=8.18).
-                if matches!(scenario, "wall_late" | "door_closed") {
-                    assert!(
-                        (mob.pos[2] - want_pos[2]).abs() <= 0.02,
-                        "{scenario}: signed z {:.2} vs expected {:.2} (vanilla {:.2})",
-                        mob.pos[2],
-                        want_pos[2],
-                        vanilla.pos[2]
-                    );
-                } else {
-                    assert!(
-                        (mob.pos[2] - vanilla.pos[2]).abs() <= 0.02,
-                        "{scenario}: z {:.2} vs vanilla {:.2}",
-                        mob.pos[2],
-                        vanilla.pos[2]
-                    );
-                }
             }
         } else {
             assert_eq!(
@@ -990,6 +1216,11 @@ fn same_tick_multiple_relevant_edits_queue_delayed_replan() {
     assert_eq!(mob.nav_replan_at, 151);
     assert_eq!(mob.pending_replan(), None);
     assert_eq!(mob.path.as_ref().unwrap().progress_ticks, 37);
+
+    // Stepping out of the new route's first cell doesn't start the clock again.
+    mob.follow_path(&map, 1.0);
+    let path = mob.path.as_ref().unwrap();
+    assert_eq!((path.cursor, path.progress_ticks), (1, 38));
 }
 
 #[test]
@@ -1671,4 +1902,121 @@ fn surface_cache_updates_incrementally_without_wiping_distant_entries() {
     map.set(5, Y - 1, 8, block::COBBLESTONE);
     assert_eq!(map.path_revision(), path_rev);
     assert_eq!(map.surface_revision(), surface_rev);
+}
+
+#[test]
+fn amphibious_mobs_plan_from_mid_air_over_land_and_water() {
+    let land = Layout::platform();
+    let mut pool = Layout::platform();
+    for x in 0..16 {
+        for z in 0..16 {
+            pool.set(x, Y - 5, z, block::STONE);
+            for y in (Y - 4)..Y {
+                pool.set(x, y, z, block::WATER);
+            }
+        }
+    }
+    let mut finder = SearchScratch::default();
+    let mut rng = Rng::seeded(42);
+
+    for kind in ["nautilus", "zombie_nautilus"] {
+        let airborne = Mob::new(test_type(kind), 1, [4.5, f64::from(Y + 4), 8.5]);
+        assert!(!airborne.ty.navigation.can_plan(&land, &airborne), "{kind}");
+        assert!(!airborne.ty.navigation.can_plan(&pool, &airborne), "{kind}");
+    }
+
+    for kind in ["drowned", "axolotl"] {
+        let airborne = Mob::new(test_type(kind), 1, [4.5, f64::from(Y + 4), 8.5]);
+        assert!(airborne.ty.navigation.can_plan(&land, &airborne), "{kind}");
+        let route = finder
+            .find(
+                &land,
+                &airborne,
+                Intent::Melee,
+                Some(BlockPos::new(12, Y, 8)),
+                &mut rng,
+            )
+            .unwrap_or_else(|| panic!("{kind} should plan from mid-air over land"));
+        assert_eq!(
+            BlockPos::from_packed(route.nodes[0]),
+            BlockPos::new(4, Y, 8),
+            "{kind} land start"
+        );
+        // Those that find plain ground dear give up the search early.
+        let end = BlockPos::from_packed(*route.nodes.last().unwrap());
+        assert!(
+            end.x == 12 || kind != "drowned" && end.x >= 10,
+            "{kind} ends at {end:?}"
+        );
+
+        // They set off from the bed of a pool below, as vanilla's do.
+        let over_water = Mob::new(test_type(kind), 2, [4.5, f64::from(Y + 4), 8.5]);
+        let water_route = finder
+            .find(
+                &pool,
+                &over_water,
+                Intent::Melee,
+                Some(BlockPos::new(12, Y - 3, 8)),
+                &mut rng,
+            )
+            .unwrap_or_else(|| panic!("{kind} should plan from mid-air over water"));
+        assert_eq!(
+            BlockPos::from_packed(water_route.nodes[0]),
+            BlockPos::new(4, Y - 4, 8),
+            "{kind} water start"
+        );
+        assert_eq!(
+            BlockPos::from_packed(*water_route.nodes.last().unwrap()),
+            BlockPos::new(12, Y - 3, 8),
+            "{kind} water end"
+        );
+    }
+
+    // Air over the void still fails cleanly instead of panicking or looping.
+    let void = Layout::default();
+    let drowned = Mob::new(test_type("drowned"), 3, [4.5, f64::from(Y + 4), 8.5]);
+    assert!(
+        finder
+            .find(
+                &void,
+                &drowned,
+                Intent::Melee,
+                Some(BlockPos::new(12, Y, 8)),
+                &mut rng,
+            )
+            .is_none()
+    );
+}
+
+/// Vanilla's ghastling stops a block over the ground or water on a third of
+/// its strolls and an allay hardly ever does. Neither picks a place in the
+/// water, and one inside the ground becomes the one on top.
+#[test]
+fn strolls_in_the_air_end_where_vanillas_do() {
+    let mut map = Layout::default();
+    for (x, z) in (-10..28).flat_map(|x| (-10..28).map(move |z| (x, z))) {
+        let top = if z < 8 { block::WATER } else { block::STONE };
+        map.set(x, Y - 1, z, top);
+        for y in Y - 9..Y - 1 {
+            map.set(x, y, z, block::STONE);
+        }
+    }
+    let mut finder = SearchScratch::default();
+    let mut rng = Rng::seeded(42);
+    // Recorded over 301 strolls of a ghastling and 171 of an allay.
+    for (kind, recorded) in [("happy_ghast", 0.34), ("allay", 0.08)] {
+        let mut mob = Mob::new(test_type(kind), 1, [8.5, f64::from(Y + 7), 8.5]);
+        mob.set_age(-24_000);
+        let mut view = finder.view(&map);
+        let picks = (0..3_000)
+            .filter_map(|_| {
+                let ends = mob.ty.navigation.sample(&mut view, &mob, &mut rng, false);
+                ends.first().copied()
+            })
+            .collect::<Vec<_>>();
+        assert!(picks.iter().all(|at| at.y >= Y), "{kind}");
+        let over = picks.iter().filter(|at| at.y == Y + 1).count();
+        let share = over as f64 / picks.len() as f64;
+        assert!((share - recorded).abs() < 0.03, "{kind}: {share}");
+    }
 }

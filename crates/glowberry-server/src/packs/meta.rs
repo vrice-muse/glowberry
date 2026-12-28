@@ -138,7 +138,8 @@ fn filters(section: &Value) -> Option<Vec<Filter>> {
                 Some(value) => {
                     let value = value.as_str()?;
                     // Java also accepts constructs such as lookaround and quoted
-                    // literals. Keep those for the conservative startup policy.
+                    // literals. Keep those, so that the pack is refused rather
+                    // than loaded without them.
                     if let Err(error) = Parser::new().parse(value)
                         && !value.contains('\\')
                         && !value.contains("(?")
@@ -173,7 +174,7 @@ fn optional<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
 
 /// The description uses the same JSON shapes as chat. Only acceptance
 /// matters here, since the startup report doesn't use the formatted text.
-fn component(value: &Value) -> bool {
+pub(crate) fn component(value: &Value) -> bool {
     let string = |key| value.get(key).is_some_and(Value::is_string);
     let components = |array: &Value| {
         array

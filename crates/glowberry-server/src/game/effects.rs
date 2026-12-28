@@ -1,22 +1,23 @@
 //! Applies status effects to living entities on the game thread.
 
 use glowberry_data::{Aabb, EntityTypeId, StaticRegistry, block, tags};
-use glowberry_protocol::packets::play::{self, AttributeModifier, EntityData};
+use glowberry_protocol::packets::play::{self, AttributeModifier, EntityData, SoundSource};
 use glowberry_protocol::{encode, packets::block::BlockPos};
 use smallvec::SmallVec;
 
 use super::{Game, Player};
 use crate::{
     effects::{Action, Change, Effect, EffectId, Effects, FULLY_FROZEN, freezing_slowdown},
-    entity::{Slot, physics},
+    entity::{Slot, attributes, physics},
     vitals::DamageKind,
     world::World,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::game) enum Living {
+pub(crate) enum Living {
     Player(usize),
     Mob(Slot),
+    Stand(Slot),
 }
 
 impl Living {
@@ -24,13 +25,19 @@ impl Living {
         match self {
             Self::Player(index) => game.players[index].entity_id,
             Self::Mob(slot) => game.entities.mob(slot).id,
+            Self::Stand(slot) => game.entities.stand(slot).id,
         }
     }
 
-    fn effects(self, game: &mut Game) -> &mut Effects {
+    pub(super) fn effects(self, game: &mut Game) -> &mut Effects {
         match self {
             Self::Player(index) => &mut game.players[index].effects,
             Self::Mob(slot) => &mut game.entities.mob_mut(slot).effects,
+            Self::Stand(slot) => {
+                let stand = game.entities.stand_mut(slot);
+                stand.wake();
+                &mut stand.effects
+            }
         }
     }
 
@@ -38,6 +45,8 @@ impl Living {
         match self {
             Self::Player(index) => game.players[index].vitals.health,
             Self::Mob(slot) => game.entities.mob(slot).health,
+            Self::Stand(slot) if game.entities.removed(slot) => 0.0,
+            Self::Stand(slot) => game.entities.stand(slot).health,
         }
     }
 
@@ -45,6 +54,7 @@ impl Living {
         match self {
             Self::Player(_) => EntityTypeId::from_name("minecraft:player").unwrap(),
             Self::Mob(slot) => game.entities.mob(slot).type_id,
+            Self::Stand(_) => EntityTypeId::from_name(crate::entity::stand::NAME).unwrap(),
         }
     }
 
@@ -64,6 +74,14 @@ impl Living {
                 mob.fire <= 0
                     && !tags::entity_type::IMMUNE_TO_FREEZING.contains(mob.type_id.0)
                     && !mob.freeze_immune_wearables()
+            }
+            Self::Stand(slot) => {
+                let stand = game.entities.stand(slot);
+                stand.fire <= 0
+                    && !stand.gear().any(|(slot, stack)| {
+                        slot >= crate::entity::stand::FEET
+                            && tags::item::FREEZE_IMMUNE_WEARABLES.contains(stack.item().0)
+                    })
             }
         }
     }
@@ -90,38 +108,57 @@ impl crate::entity::mob::Mob {
 pub(super) enum AttributeUpdate {
     Join,
     Effect(EffectId),
-    Movement,
+    Pair,
 }
 
 impl Player {
     pub(super) fn send_effects_on_join(&self) {
+        self.changed_attributes(|body| self.send_bytes(body));
         if self.frozen_ticks > 0 || self.effects.iter().next().is_some() {
-            self.send_effect_attributes(AttributeUpdate::Join);
+            self.effect_attributes(AttributeUpdate::Join, |body| self.send_bytes(body));
             for effect in self.effects.iter() {
                 self.send(&effect.packet(self.entity_id, false));
             }
         }
     }
 
-    pub(super) fn send_effect_attributes(&self, changed: AttributeUpdate) {
+    pub(super) fn effect_attributes(
+        &self,
+        changed: AttributeUpdate,
+        mut send: impl FnMut(bytes::Bytes),
+    ) {
         send_attributes(
             &self.effects,
             self.entity_id,
             changed,
-            |name, modifiers| match name {
-                "minecraft:movement_speed" => {
-                    modifiers.extend(self.location_modifiers("minecraft:movement_speed"));
-                    Some(f64::from(self.walk_speed))
+            |name, modifiers| {
+                let entry = attributes::entry(self.attributes.as_deref(), name);
+                // changed_attributes already included the effects on any saved attribute.
+                if matches!(changed, AttributeUpdate::Join | AttributeUpdate::Pair)
+                    && entry.is_some()
+                {
+                    return None;
                 }
-                "minecraft:max_health" => Some(f64::from(crate::vitals::MAX_HEALTH)),
-                "minecraft:max_absorption" | "minecraft:luck" => Some(0.),
-                "minecraft:attack_speed" => Some(4.),
-                "minecraft:safe_fall_distance" => Some(3.),
-                _ => None,
+                modifiers.extend(attributes::modifiers(entry));
+                if name == "minecraft:movement_speed" {
+                    for modifier in self.location_modifiers("minecraft:movement_speed") {
+                        modifiers.push(modifier);
+                    }
+                }
+                matches!(
+                    name,
+                    "minecraft:movement_speed"
+                        | "minecraft:max_health"
+                        | "minecraft:max_absorption"
+                        | "minecraft:luck"
+                        | "minecraft:attack_speed"
+                        | "minecraft:safe_fall_distance"
+                )
+                .then(|| self.attribute_base(name))?
             },
             self.frozen_ticks,
             self.sprinting,
-            |packet| self.send(packet),
+            |packet| send(encode(packet)),
         );
     }
 }
@@ -179,15 +216,16 @@ fn send_attributes<'a>(
     let mut ids = SmallVec::<[u16; 6]>::new();
     for row in glowberry_data::EFFECT_MODIFIERS {
         let relevant = match changed {
-            AttributeUpdate::Join => effects.iter().any(|effect| effect.id.0 == row.effect),
+            AttributeUpdate::Join | AttributeUpdate::Pair => {
+                effects.modifiers(row.attribute).next().is_some()
+            }
             AttributeUpdate::Effect(id) => id.0 == row.effect,
-            AttributeUpdate::Movement => false,
         };
         if relevant && !ids.contains(&row.attribute) {
             ids.push(row.attribute);
         }
     }
-    if matches!(changed, AttributeUpdate::Movement)
+    if matches!(changed, AttributeUpdate::Pair)
         || matches!(changed, AttributeUpdate::Join) && frozen_ticks > 0
     {
         let speed = glowberry_data::attribute::MOVEMENT_SPEED;
@@ -212,7 +250,7 @@ fn send_attributes<'a>(
             if sprinting {
                 modifiers.push(AttributeModifier {
                     id: "minecraft:sprinting",
-                    amount: 0.3,
+                    amount: f64::from(0.3_f32),
                     operation: 2,
                 });
             }
@@ -238,6 +276,11 @@ impl Game {
         if target.health(self) <= 0.0 {
             return false;
         }
+        if let Living::Mob(slot) = target
+            && self.entities.mob(slot).ty.hooks.shakes_off_effects
+        {
+            return false;
+        }
         let immunity = match effect.id.name() {
             "minecraft:infested" => Some(tags::entity_type::IMMUNE_TO_INFESTED),
             "minecraft:oozing" => Some(tags::entity_type::IMMUNE_TO_OOZING),
@@ -251,12 +294,33 @@ impl Game {
         if immunity.is_some_and(|tag| tag.contains(target.entity_type(self).0)) {
             return false;
         }
+        // An omen is heard as it starts, whatever brings it.
+        let sound = match effect.id.name() {
+            "minecraft:bad_omen" => Some("minecraft:event.mob_effect.bad_omen"),
+            "minecraft:raid_omen" => Some("minecraft:event.mob_effect.raid_omen"),
+            "minecraft:trial_omen" => Some("minecraft:event.mob_effect.trial_omen"),
+            _ => None,
+        }
+        .filter(|_| target.effects(self).level(effect.id.name()) == 0);
         let entity_id = target.id(self);
+        // Icon-only water breathing still fires the advancement criterion
+        // on each refresh. Only replacing visible swirls affects viewers.
+        let private_breath = matches!(target, Living::Player(_))
+            && effect.id.name() == "minecraft:water_breathing"
+            && !effect.visible()
+            && !target
+                .effects(self)
+                .iter()
+                .any(|old| old.id == effect.id && old.visible());
         let Some(packet) = target.effects(self).add(entity_id, effect) else {
             return false;
         };
         self.status_packet(target, Change::Updated(packet));
-        self.effect_metadata_changed(target, source_id);
+        if let (Some(sound), Living::Player(index)) = (sound, target) {
+            let at = self.players[index].position;
+            self.entity_sound_from(sound, at, 1., 1., SoundSource::Players as i32);
+        }
+        self.effect_metadata_changed(target, source_id, !private_breath);
         true
     }
 
@@ -266,11 +330,12 @@ impl Game {
         effect: Option<EffectId>,
     ) -> bool {
         let removed = target.effects(self).clear(effect);
-        for &id in &removed {
-            self.status_packet(target, Change::Removed(id));
+        for &(id, modifier) in &removed {
+            self.status_packet(target, Change::Removed { id, modifier });
         }
         if !removed.is_empty() {
-            self.effect_metadata_changed(target, None);
+            self.fit_vitals(target);
+            self.effect_metadata_changed(target, None, true);
         }
         !removed.is_empty()
     }
@@ -278,21 +343,34 @@ impl Game {
     fn status_packet(&self, target: Living, change: Change) {
         // Vanilla sends effect packets to the affected player's own connection.
         // Other clients see the synced particle list and shared flags.
-        let id = match &change {
-            Change::Updated(packet) => EffectId(packet.effect_id as u8),
-            Change::Removed(id) => *id,
+        let changed = match &change {
+            Change::Resend(_) => None,
+            Change::Updated(packet) => Some(EffectId(packet.effect_id as u8)),
+            Change::Removed { id, modifier } => modifier.then_some(*id),
         };
-        if let Living::Mob(slot) = target {
+        let absorption = changed.is_some_and(|id| id.name() == "minecraft:absorption");
+        if absorption {
+            self.send_attribute(target, "minecraft:max_absorption");
+        }
+        if let (Living::Mob(slot), Some(id)) = (target, changed)
+            && !absorption
+        {
             let mob = self.entities.mob(slot);
             mob.effect_attributes(AttributeUpdate::Effect(id), |body| {
                 self.broadcast_entity(mob.id, body)
             });
         } else if let Living::Player(index) = target {
             let player = &self.players[index];
-            player.send_effect_attributes(AttributeUpdate::Effect(id));
+            if let Some(id) = changed
+                && !absorption
+            {
+                player.effect_attributes(AttributeUpdate::Effect(id), |body| {
+                    self.broadcast_player(player.entity_id, body)
+                });
+            }
             match change {
-                Change::Updated(packet) => player.send(&packet),
-                Change::Removed(id) => player.send(&play::RemoveMobEffect {
+                Change::Updated(packet) | Change::Resend(packet) => player.send(&packet),
+                Change::Removed { id, .. } => player.send(&play::RemoveMobEffect {
                     entity_id: player.entity_id,
                     effect_id: i32::from(id.0),
                 }),
@@ -300,12 +378,12 @@ impl Game {
         }
     }
 
-    fn effect_metadata_changed(&mut self, target: Living, source_id: Option<i32>) {
+    fn effect_metadata_changed(&mut self, target: Living, source_id: Option<i32>, sync: bool) {
         match target {
             Living::Player(index) => {
-                let player = &mut self.players[index];
-                player.vitals.health = player.vitals.health.min(player.effects.player_max_health());
-                self.sync_player_effect_data(index);
+                if sync {
+                    self.sync_player_effect_data(index);
+                }
                 self.trigger(
                     index,
                     "minecraft:effects_changed",
@@ -315,11 +393,50 @@ impl Game {
                     },
                 );
             }
+            Living::Mob(slot) => self.entities.mob_mut(slot).sync.mark_effects_changed(),
+            Living::Stand(slot) => {
+                let stand = self.entities.stand_mut(slot);
+                stand.set(crate::entity::stand::Flags::DIRTY, true);
+            }
+        }
+    }
+
+    /// An effect that ends takes the health and absorption it made room for.
+    /// One that starts leaves a maximum lowered this tick to the next turn.
+    fn fit_vitals(&mut self, target: Living) {
+        self.fit_health(target);
+        let most = match target {
+            Living::Player(index) => self.players[index].max_absorption(),
+            Living::Mob(slot) => self.entities.mob(slot).max_absorption(),
+            Living::Stand(slot) => self.entities.stand(slot).max_absorption(),
+        };
+        target.effects(self).limit_absorption(most);
+    }
+
+    /// Nothing keeps more health than its maximum when that falls.
+    pub(super) fn fit_health(&mut self, target: Living) {
+        match target {
+            Living::Player(index) => {
+                let player = &mut self.players[index];
+                player.vitals.health = player.vitals.health.min(player.max_health());
+            }
             Living::Mob(slot) => {
                 let mob = self.entities.mob_mut(slot);
                 mob.health = mob.health.min(mob.max_health());
-                mob.sync.mark_effects_changed();
+                mob.sync.dirty = true;
             }
+            Living::Stand(slot) => {
+                let stand = self.entities.stand_mut(slot);
+                stand.health = stand.health.min(stand.max_health());
+                stand.set(crate::entity::stand::Flags::DIRTY, true);
+            }
+        }
+    }
+
+    /// Follows up on a maximum changed since the entity's last turn.
+    pub(super) fn refit_health(&mut self, target: Living, id: i32) {
+        if !self.entities.refitted.is_empty() && self.entities.refitted.remove(&id) {
+            self.fit_vitals(target);
         }
     }
 
@@ -327,30 +444,33 @@ impl Game {
         self.players[index].statistics.scores_changed = true;
         let player = &self.players[index];
         let particles = player.effects.particles();
-        self.broadcast(&play::SetEntityData {
-            entity_id: player.entity_id,
-            values: &[
-                (
-                    play::ENTITY_SHARED_FLAGS,
-                    EntityData::Byte(player.shared_flags()),
-                ),
-                (
-                    play::PLAYER_ABSORPTION,
-                    EntityData::Float(player.effects.absorption()),
-                ),
-                (
-                    play::LIVING_EFFECT_PARTICLES,
-                    EntityData::EffectParticles(&particles),
-                ),
-                (
-                    play::LIVING_EFFECT_AMBIENCE,
-                    EntityData::Bool(player.effects.ambient_particles()),
-                ),
-            ],
-        });
+        self.broadcast_player(
+            player.entity_id,
+            encode(&play::SetEntityData {
+                entity_id: player.entity_id,
+                values: &[
+                    (
+                        play::ENTITY_SHARED_FLAGS,
+                        EntityData::Byte(player.shared_flags()),
+                    ),
+                    (
+                        play::PLAYER_ABSORPTION,
+                        EntityData::Float(player.effects.absorption()),
+                    ),
+                    (
+                        play::LIVING_EFFECT_PARTICLES,
+                        EntityData::EffectParticles(&particles),
+                    ),
+                    (
+                        play::LIVING_EFFECT_AMBIENCE,
+                        EntityData::Bool(player.effects.ambient_particles()),
+                    ),
+                ],
+            }),
+        );
     }
 
-    fn tick_effects(&mut self, target: Living, age: u64, undead: bool) {
+    pub(super) fn tick_effects(&mut self, target: Living, age: u64, undead: bool) {
         if target.health(self) > 0.0 {
             let actions: SmallVec<[Action; 4]> = target
                 .effects(self)
@@ -364,11 +484,14 @@ impl Game {
         }
         let entity_id = target.id(self);
         let changes = target.effects(self).tick(entity_id);
-        if !changes.is_empty() {
-            for change in changes {
-                self.status_packet(target, change);
-            }
-            self.effect_metadata_changed(target, None);
+        let mut changed = false;
+        for change in changes {
+            changed |= !matches!(change, Change::Resend(_));
+            self.status_packet(target, change);
+        }
+        if changed {
+            self.fit_vitals(target);
+            self.effect_metadata_changed(target, None, true);
         }
     }
 
@@ -412,6 +535,9 @@ impl Game {
             Living::Mob(s) => {
                 self.damage_mob_from(s, amount, kind.registry_name(), source, 0, false);
             }
+            Living::Stand(s) => {
+                self.damage_stand(s, amount, kind, source);
+            }
         }
     }
 
@@ -424,9 +550,8 @@ impl Game {
         match (target, action) {
             (Living::Player(index), Action::Heal(amount)) => {
                 let player = &mut self.players[index];
-                player
-                    .vitals
-                    .heal(amount, player.effects.player_max_health())
+                let most = player.max_health();
+                player.vitals.heal(amount, most);
             }
             (Living::Mob(slot), Action::Heal(amount)) => {
                 let mob = self.entities.mob_mut(slot);
@@ -435,6 +560,11 @@ impl Game {
                     mob.health = (mob.health + amount).min(cap);
                     mob.sync.dirty = true;
                 }
+            }
+            (Living::Stand(slot), Action::Heal(amount)) => {
+                let stand = self.entities.stand_mut(slot);
+                stand.health = (stand.health + amount).min(stand.max_health());
+                stand.set(crate::entity::stand::Flags::DIRTY, true);
             }
             (Living::Player(index), Action::Exhaust(amount)) => {
                 self.players[index].add_exhaustion(amount)
@@ -467,41 +597,65 @@ impl Game {
             Living::Mob(slot) => {
                 self.damage_mob(slot, amount, kind.registry_name(), None, 0, false);
             }
+            Living::Stand(slot) => {
+                self.damage_stand(slot, amount, kind, Default::default());
+            }
         }
     }
 
     pub(super) fn tick_mob_effects(&mut self, slot: Slot) {
-        let mob = self.entities.mob(slot);
+        let mob = self.entities.mob_mut(slot);
+        let (alive, ticks) = (mob.death_ticks < 19, u64::from(mob.ticks));
+        let undead = tags::entity_type::INVERTED_HEALING_AND_HARM.contains(mob.type_id.0);
         // Removal on tick 20 precedes the final countdown.
-        if mob.death_ticks < 19 && mob.effects.iter().next().is_some() {
-            let undead = tags::entity_type::INVERTED_HEALING_AND_HARM.contains(mob.type_id.0);
-            self.tick_effects(Living::Mob(slot), u64::from(mob.ticks), undead);
+        if alive && mob.effects.iter().next().is_some() {
+            self.tick_effects(Living::Mob(slot), ticks, undead);
         }
+        // An instant effect meets the health from before the limit.
+        self.refit_health(Living::Mob(slot), self.entities.mob(slot).id);
     }
 
     pub(super) fn tick_player_effects(&mut self, index: usize) {
         if self.players[index].vitals.is_dead() {
-            if self.players[index].effects.death_tick() {
+            let player = &mut self.players[index];
+            if player.body_gone() {
+                return;
+            }
+            player.death_ticks += 1;
+            if player.body_gone() {
                 self.release_effects(Living::Player(index));
                 self.players[index].effects = Effects::default();
                 self.sync_player_effect_data(index);
+                self.remove_body(index);
             } else {
                 self.tick_effects(Living::Player(index), self.ticks, false);
             }
             return;
         }
         let target = Living::Player(index);
-        if self.players[index].effects.iter().next().is_some() {
+        if self.players[index].effects.iter().next().is_some() && !self.tick_omens(index) {
             self.tick_effects(target, self.ticks, false);
         }
+        self.refit_health(target, self.players[index].entity_id);
         let powder = in_powder_snow(&self.world, self.players[index].hitbox());
         self.tick_freezing(target, powder, self.ticks);
+        let player = &self.players[index];
+        let eye = player.actor().eye_position();
+        let wet = physics::eyes_in_water(&self.world, eye);
+        if !wet
+            && self.rules.item_action(player.inventory.slot(5).item())
+                == Some(crate::block::ItemAction::StoreBreath)
+        {
+            self.add_effect(
+                target,
+                Effect::icon_only("minecraft:water_breathing", 200, 0),
+            );
+        }
         let player = &mut self.players[index];
         if player.vitals.is_dead() || player.game_mode.is_invulnerable() {
             return;
         }
-        let eye = player.actor().eye_position();
-        let submerged = physics::in_water(&self.world, eye)
+        let submerged = wet
             && crate::block::bubble::drag(self.world.block(crate::entity::mob::block_at(eye)))
                 .is_none();
         let old_air = player.air;
@@ -528,6 +682,9 @@ impl Game {
             player.air = (player.air + 4).min(300);
         }
         if player.air != old_air {
+            if let Some(stream) = &mut player.stream {
+                stream.metadata_changed();
+            }
             player.statistics.scores_changed = true;
             player.send(&play::SetEntityData {
                 entity_id: player.entity_id,
@@ -546,6 +703,7 @@ impl Game {
         match target {
             Living::Player(index) => self.players[index].frozen_ticks,
             Living::Mob(slot) => self.entities.mob(slot).frozen_ticks,
+            Living::Stand(slot) => self.entities.stand(slot).frozen_ticks,
         }
     }
 
@@ -565,11 +723,17 @@ impl Game {
             Living::Player(index) => {
                 let player = &mut self.players[index];
                 player.frozen_ticks = ticks;
-                self.broadcast_in(self.dimension(), &packet);
-                self.players[index].send_effect_attributes(AttributeUpdate::Movement);
+                self.broadcast_player(id, encode(&packet));
+                self.send_attribute(target, "minecraft:movement_speed");
             }
             Living::Mob(slot) => {
                 self.entities.mob_mut(slot).frozen_ticks = ticks;
+                self.broadcast_entity(id, encode(&packet));
+            }
+            Living::Stand(slot) => {
+                let stand = self.entities.stand_mut(slot);
+                stand.frozen_ticks = ticks;
+                stand.wake();
                 self.broadcast_entity(id, encode(&packet));
             }
         }
@@ -580,10 +744,13 @@ impl Game {
         self.tick_freezing(Living::Mob(slot), powder, u64::from(mob.ticks));
     }
 
+    pub(super) fn tick_stand_freezing(&mut self, slot: Slot, powder: bool) {
+        let ticks = self.entities.stand(slot).ticks;
+        self.tick_freezing(Living::Stand(slot), powder, ticks.into());
+    }
+
     fn tick_freezing(&mut self, target: Living, powder: bool, age: u64) {
-        if target.health(self) <= 0.0 {
-            return;
-        }
+        let dead = target.health(self) <= 0.0;
         let ticks = self.frozen_ticks(target);
         let effect = target.effects(self).level("minecraft:freezing") > 0;
         if !powder && ticks == 0 {
@@ -598,7 +765,7 @@ impl Game {
             ticks
         };
         self.set_frozen_ticks(target, next);
-        if susceptible && next == FULLY_FROZEN && age.is_multiple_of(40) {
+        if !dead && susceptible && next == FULLY_FROZEN && age.is_multiple_of(40) {
             self.effect_damage(target, DamageKind::Freeze, if effect { 1.5 } else { 1.0 });
         }
     }
@@ -700,7 +867,7 @@ impl Game {
     }
 
     fn weave(&mut self, centre: BlockPos) {
-        use crate::block::{BlockWorld, Support, flags};
+        use crate::block::{Support, flags};
         use glowberry_data::property::Direction;
         let mut sites = SmallVec::<[BlockPos; 9]>::new();
         for x in centre.x - 1..=centre.x + 1 {
@@ -718,7 +885,7 @@ impl Game {
                 }
             }
         }
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         for _ in 0..(2 + self.rng.below(2)).min(sites.len() as u32) {
             let index = self.rng.below(sites.len() as u32) as usize;
             level.set_block(sites.swap_remove(index), block::COBWEB, flags::DEFAULT);

@@ -17,6 +17,23 @@ fn egg_spawners_match_vanilla() {
     replay("GLOWBERRY_EGG_SPAWNERS");
 }
 
+#[test]
+fn a_name_tag_leaves_the_lead_on() {
+    let (_dir, mut game) = fixture();
+    let cow = game
+        .summon("minecraft:cow", [8.5, 81., 8.5], Compound::new())
+        .unwrap();
+    let id = game.entities.mob(cow).id;
+    game.players[0].tracking.insert(id);
+    for item in ["lead", "name_tag[custom_name='Pip']"] {
+        let slot = hand_slot(&game.players[0], Hand::Main);
+        game.players[0].inventory.set_slot(slot, probe_item(item));
+        game.interact_mob(0, id, Hand::Main);
+    }
+    let cow = game.entities.mob(cow);
+    assert!(cow.flags.leashed() && custom_name(cow).is_some());
+}
+
 fn replay(key: &str) {
     let Some(path) = std::env::var_os(key) else {
         return;
@@ -209,7 +226,10 @@ fn replay(key: &str) {
             .unwrap();
         }
         if spawner {
-            let nbt = game.world.spawner_nbt(pos).unwrap();
+            let nbt = game
+                .world
+                .ticker_nbt(pos, crate::block_entity::TickerKind::Spawner)
+                .unwrap();
             let entity = nbt
                 .compound("SpawnData")
                 .unwrap()
@@ -283,6 +303,25 @@ fn fixture() -> (TestWorld, Game) {
 }
 
 #[test]
+fn a_coloured_shulker_egg_keeps_the_same_heading_as_a_plain_one() {
+    let (_dir, mut game) = fixture();
+    crate::game::commands::console(&mut game, "gamerule spawn_mobs false");
+    for (x, item, colour) in [
+        (7, "shulker_spawn_egg", 16),
+        (8, "shulker_spawn_egg[shulker/color=red]", 14),
+    ] {
+        let pos = BlockPos::new(x, 80, 8);
+        game.world.set_block(pos, blocks::STONE);
+        assert!(game.apply_egg(&probe_item(item), pos, Some(Direction::Up), blocks::STONE));
+        let shell = game.entities.mob(game.entities.at((x - 7) as usize));
+        assert_eq!(
+            (shell.yaw, shell.head_yaw, shell.state[2]),
+            (0., 0., colour)
+        );
+    }
+}
+
+#[test]
 fn registered_egg_respects_reach_and_spectator_mode() {
     let (_dir, mut game) = fixture();
     let stack = probe_item("stick[entity_data={id:'minecraft:cow'}]");
@@ -324,9 +363,11 @@ fn registered_egg_respects_reach_and_spectator_mode() {
     }
     game.world.set_block(pos, blocks::TRIAL_SPAWNER);
     click(&mut game, GameMode::Survival, 82.);
-    assert_eq!(game.world.block(pos), blocks::TRIAL_SPAWNER);
+    // The egg goes into the block, which `trials_match_vanilla` compares.
+    assert_ne!(game.world.block(pos), blocks::TRIAL_SPAWNER);
     assert_eq!(game.entities.len(), 0);
-    assert_eq!(game.players[0].inventory.off_hand().count(), 1);
+    assert!(game.players[0].inventory.off_hand().is_empty());
+    game.players[0].inventory.set_slot(slot, stack.clone());
     game.world.set_block(pos, blocks::STONE);
     click(&mut game, GameMode::Survival, 82.);
     assert!(game.players[0].inventory.off_hand().is_empty());
@@ -335,4 +376,300 @@ fn registered_egg_respects_reach_and_spectator_mode() {
         game.entities.mob(game.entities.at(0)).type_id.name(),
         "minecraft:cow"
     );
+}
+
+/// Unlike an egg, even an empty compound skips the command's initial gear.
+fn armed(game: &mut Game, kind: &str, data: &str) -> bool {
+    game.entities.remove_where(|_, _| true);
+    let slot = if data == "egg" {
+        let hand = hand_slot(&game.players[0], Hand::Main);
+        game.players[0].game_mode = GameMode::Creative;
+        let egg = probe_item("skeleton_spawn_egg[entity_data={id:'minecraft:skeleton',NoAI:1b}]");
+        game.players[0].inventory.set_slot(hand, egg);
+        let at = BlockPos::new(8, 80, 8);
+        game.world.set_block(at, blocks::STONE);
+        game.use_egg(0, Hand::Main, at, Some(Direction::Up));
+        game.entities.mob_slots().next().unwrap()
+    } else {
+        let nbt = (data != "plain").then(|| probe_tag(data));
+        game.summon_command(&format!("minecraft:{kind}"), [8.5, 81., 8.5], nbt)
+            .unwrap()
+    };
+    let mob = game.entities.mob(slot);
+    let hand = mob.equipment("mainhand");
+    if data.contains("stick") {
+        assert_eq!(hand.item().name(), "minecraft:stick");
+    }
+    !hand.is_empty()
+}
+
+#[test]
+fn only_plain_summons_get_default_weapons() {
+    let (_dir, mut game) = fixture();
+    crate::game::commands::console(&mut game, "gamerule spawn_mobs false");
+    for kind in [
+        "skeleton",
+        "stray",
+        "parched",
+        "bogged",
+        "wither_skeleton",
+        "piglin_brute",
+        "zombified_piglin",
+        "vindicator",
+        "pillager",
+        "illusioner",
+        "vex",
+    ] {
+        assert!(armed(&mut game, kind, "plain"), "{kind}");
+        assert!(!armed(&mut game, kind, "{}"), "{kind}");
+        assert!(!armed(&mut game, kind, "{NoAI:1b}"), "{kind}");
+    }
+    assert!(armed(&mut game, "skeleton", "egg"));
+}
+
+#[test]
+fn starting_weapons_match_vanilla() {
+    let Some(dir) = std::env::var_os("GLOWBERRY_STEP_TRACE") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(std::path::Path::new(&dir).join("weapons.txt")).unwrap();
+    let (_dir, mut game) = fixture();
+    crate::game::commands::console(&mut game, "gamerule spawn_mobs false");
+    let mut rows = 0;
+    for line in trace.lines().filter_map(|line| line.strip_prefix("hand ")) {
+        let mut fields = line.split_whitespace();
+        let kind = fields.next().unwrap();
+        let data = fields.next().unwrap();
+        let want: i32 = fields.next().unwrap().parse().unwrap();
+        let tries: i32 = fields.next().unwrap().parse().unwrap();
+        let got = (0..tries).filter(|_| armed(&mut game, kind, data)).count() as i32;
+        if want == 0 || want == tries {
+            assert_eq!(got, want, "{line}");
+        } else {
+            // The two counts have independent age and equipment rolls.
+            let p = f64::from(want + got) / (2. * f64::from(tries));
+            let spread = (2. * f64::from(tries) * p * (1. - p)).sqrt();
+            assert!(
+                f64::from((got - want).abs()) <= 5. * spread,
+                "{line}: {got}"
+            );
+        }
+        rows += 1;
+    }
+    assert!(rows > 0);
+}
+
+#[test]
+fn egg_use_matches_vanilla() {
+    use glowberry_anvil::Difficulty;
+    let Some(path) = std::env::var_os("GLOWBERRY_EGG_USE") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(path).unwrap();
+    let (_dir, mut game) = fixture();
+    game.set_game_mode(0, GameMode::Survival);
+    let pos = BlockPos::new(8, 80, 8);
+    let mut differences = Vec::new();
+    let mut cases = 0;
+    for line in trace.lines().filter(|line| line.contains("_spawn_egg")) {
+        let mut fields = line.split_whitespace();
+        let difficulty = if fields.next() == Some("NORMAL") {
+            Difficulty::Normal
+        } else {
+            Difficulty::Peaceful
+        };
+        let egg = probe_item(fields.next().unwrap()).with_count(2);
+        let kind = egg_data(&egg).unwrap().0;
+        for mode in ["block", "water", "parent", "dispenser"] {
+            game.entities.remove_where(|_, _| true);
+            game.players[0].position = [8.5, 82., 8.5];
+            game.players[0]
+                .inventory
+                .set_slot(crate::inventory::HOTBAR.start, egg.clone());
+            game.world.set_difficulty(difficulty);
+            game.world.set_block(
+                pos,
+                if mode == "water" {
+                    blocks::WATER
+                } else {
+                    blocks::STONE
+                },
+            );
+            let count = match mode {
+                "dispenser" => {
+                    2 - i32::from(game.dispenser_target(
+                        pos,
+                        crate::block::dispenser::Target::Spawn,
+                        &egg,
+                    ))
+                }
+                _ => {
+                    if mode == "parent" {
+                        game.world.set_difficulty(Difficulty::Normal);
+                        let parent = game
+                            .summon(kind.name(), [8.5, 81., 8.5], Compound::new())
+                            .unwrap();
+                        game.world.set_difficulty(difficulty);
+                        let id = game.entities.mob(parent).id;
+                        game.players[0].tracking.insert(id);
+                        game.interact_mob(0, id, Hand::Main);
+                        game.close_open_container(0, false);
+                    } else {
+                        game.use_egg(
+                            0,
+                            Hand::Main,
+                            pos,
+                            (mode == "block").then_some(Direction::Up),
+                        );
+                    }
+                    game.players[0].inventory.main_hand().count()
+                }
+            };
+            let expected = fields.next().unwrap().parse::<i32>().unwrap();
+            if count != expected {
+                differences.push(format!("{line}: {mode} got {count}"));
+            }
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 89 * 8);
+    assert!(differences.is_empty(), "{differences:#?}");
+    let (_, feeding) = trace.split_once("feed ").unwrap();
+    assert_eq!(wild_wolves(), format!("feed {feeding}"));
+}
+
+#[test]
+fn peaceful_spares_eggs_whose_mobs_would_not_stay() {
+    let (_dir, mut game) = fixture();
+    game.set_game_mode(0, GameMode::Survival);
+    game.world
+        .set_difficulty(glowberry_anvil::Difficulty::Peaceful);
+    let pos = BlockPos::new(8, 80, 8);
+    game.world.set_block(pos, blocks::STONE);
+    for (egg, left) in [("zombie_spawn_egg", 2), ("camel_husk_spawn_egg", 1)] {
+        let egg = probe_item(egg).with_count(2);
+        game.players[0]
+            .inventory
+            .set_slot(crate::inventory::HOTBAR.start, egg);
+        game.use_egg(0, Hand::Main, pos, Some(Direction::Up));
+        for _ in 0..5 {
+            game.tick();
+        }
+        assert_eq!(game.players[0].inventory.main_hand().count(), left);
+        let mobs = game.entities.all_slots().filter(|slot| slot.is_mob());
+        assert_eq!(mobs.count() as i32, 2 - left);
+    }
+}
+
+#[test]
+fn wild_wolves_eat_and_show_hearts_without_breeding() {
+    assert_eq!(
+        wild_wolves(),
+        "feed 1 true\nfeed 0 true\nwolf false false\nwolf false false\n"
+    );
+}
+
+fn wild_wolves() -> String {
+    let mut trace = String::new();
+    let (_dir, mut game) = fixture();
+    game.set_game_mode(0, GameMode::Survival);
+    game.players[0].inventory.set_slot(
+        crate::inventory::HOTBAR.start,
+        probe_item("beef").with_count(2),
+    );
+    let wolves = [8., 9.].map(|x| {
+        let slot = game
+            .summon("minecraft:wolf", [x, 81., 8.], Compound::new())
+            .unwrap();
+        let id = game.entities.mob(slot).id;
+        game.players[0].tracking.insert(id);
+        game.interact_mob(0, id, Hand::Main);
+        writeln!(
+            trace,
+            "feed {} {}",
+            game.players[0].inventory.main_hand().count(),
+            game.entities.mob(slot).goals.in_love() > 0
+        )
+        .unwrap();
+        slot
+    });
+    assert!(game.players[0].inventory.main_hand().is_empty());
+    for _ in 0..150 {
+        for slot in wolves {
+            game.animal_goal(slot, None);
+        }
+    }
+    for slot in game.entities.all_slots().filter(|slot| slot.is_mob()) {
+        let mob = game.entities.mob(slot);
+        writeln!(
+            trace,
+            "wolf {} {}",
+            mob.age < 0,
+            vanilla::companions::owner(mob).is_some()
+        )
+        .unwrap();
+    }
+    trace
+}
+
+#[test]
+fn configured_egg_keeps_mob_fields_but_not_identity_or_passengers() {
+    let (_dir, mut game) = fixture();
+    crate::game::commands::console(&mut game, "gamerule spawn_mobs false");
+    let pos = BlockPos::new(8, 80, 8);
+    game.world.set_block(pos, blocks::STONE);
+    let egg = probe_item(
+        "pig_spawn_egg[entity_data={id:'minecraft:pig',NoAI:1b,UUID:[I;1,2,3,4],Passengers:[{id:'minecraft:chicken'}]}]",
+    );
+    game.players[0].game_mode = GameMode::Survival;
+    game.players[0].inventory.set_slot(36, egg);
+    game.use_egg(0, Hand::Main, pos, Some(Direction::Up));
+    assert_eq!(game.entities.len(), 1);
+    let slot = game.entities.at(0);
+    assert_ne!(
+        game.entities.mob(slot).uuid.as_u128(),
+        0x00000001_00000002_00000003_00000004
+    );
+    assert!(
+        game.entities
+            .snapshot(slot)
+            .unwrap()
+            .into_nbt()
+            .unwrap()
+            .bool("NoAI")
+            .unwrap()
+    );
+}
+
+#[test]
+fn trial_egg_replaces_both_pools_and_spends_the_offhand() {
+    let (_dir, mut game) = fixture();
+    let pos = BlockPos::new(8, 80, 8);
+    crate::game::commands::console(&mut game, "setblock 8 80 8 trial_spawner");
+    game.players[0].game_mode = GameMode::Survival;
+    let slot = hand_slot(&game.players[0], Hand::Off);
+    game.players[0]
+        .inventory
+        .set_slot(slot, probe_item("cow_spawn_egg"));
+    game.use_egg(0, Hand::Off, pos, Some(Direction::Up));
+    assert!(game.players[0].inventory.off_hand().is_empty());
+    let data = game
+        .world
+        .ticker_nbt(pos, crate::block_entity::TickerKind::TrialSpawner)
+        .unwrap();
+    for key in ["normal_config", "ominous_config"] {
+        let entry = &data
+            .compound(key)
+            .unwrap()
+            .list("spawn_potentials")
+            .unwrap()[0];
+        let entity = entry
+            .as_compound()
+            .unwrap()
+            .compound("data")
+            .unwrap()
+            .compound("entity")
+            .unwrap();
+        assert_eq!(entity.str("id"), Some("minecraft:cow"));
+    }
 }

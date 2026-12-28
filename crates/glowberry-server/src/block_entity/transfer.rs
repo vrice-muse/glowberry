@@ -78,8 +78,13 @@ pub struct ContainerRules {
     pub can_pull: fn(Direction, usize, &ItemStack) -> bool,
     pub items: fn(&World, BlockPos) -> &[ItemStack],
     pub set: fn(&mut World, BlockPos, usize, ItemStack) -> bool,
-    pub unpack: Option<fn(&mut World, BlockPos)>,
+    /// Rolls what loot is still to come, and says whether the slots can be
+    /// used, as `World::roll_container_loot` does.
+    pub unpack: Option<fn(&mut World, BlockPos) -> bool>,
     pub pair: bool,
+    /// Whether comparators find out when a command puts this in a slot. For
+    /// some blocks they don't until something else has them look.
+    pub command_tells: fn(&ItemStack) -> bool,
 }
 
 impl ContainerRules {
@@ -96,6 +101,7 @@ impl ContainerRules {
         set: |_, _, _, _| false,
         unpack: None,
         pair: false,
+        command_tells: |_| true,
     };
 }
 
@@ -108,7 +114,7 @@ const STORAGE: ContainerRules = ContainerRules {
             .map_or(&[], |storage| &storage.items[..storage.kind.slots()])
     },
     set: set_storage,
-    unpack: Some(|world, pos| world.roll_container_loot(pos, 0.0)),
+    unpack: Some(|world, pos| world.roll_container_loot(pos, 0.0, None, Default::default())),
     ..ContainerRules::OPAQUE
 };
 static CHEST: ContainerRules = ContainerRules {
@@ -126,6 +132,7 @@ static CRAFTER: ContainerRules = ContainerRules {
 };
 static HOPPER: ContainerRules = ContainerRules {
     slot_count: 5,
+    command_tells: |_| false,
     ..STORAGE
 };
 static STAND: ContainerRules = ContainerRules {
@@ -187,8 +194,9 @@ const DISPLAY: ContainerRules = ContainerRules {
     ..ContainerRules::OPAQUE
 };
 static POT: ContainerRules = ContainerRules {
-    unpack: Some(crate::block::display::unpack_pot),
+    unpack: Some(|world, pos| crate::block::display::unpack_pot(world, pos, true)),
     slot_count: 1,
+    command_tells: |_| false,
     ..DISPLAY
 };
 static SHELF: ContainerRules = ContainerRules {
@@ -201,12 +209,20 @@ static BOOKS: ContainerRules = ContainerRules {
     accepts: |_, _, current, item| {
         current.is_empty() && tags::item::BOOKSHELF_BOOKS.contains(item.item().0)
     },
+    // Anything else is taken without a word and goes nowhere.
+    set: |world, pos, slot, stack| {
+        if stack.is_empty() || tags::item::BOOKSHELF_BOOKS.contains(stack.item().0) {
+            return (DISPLAY.set)(world, pos, slot, stack);
+        }
+        true
+    },
     ..DISPLAY
 };
 static JUKEBOX: ContainerRules = ContainerRules {
     slot_count: 1,
     limit: |_| 1,
     accepts: |_, _, current, item| current.is_empty() && super::display::song(item).is_some(),
+    command_tells: |stack| !stack.is_empty(),
     ..DISPLAY
 };
 
@@ -266,6 +282,16 @@ impl Container {
         })
     }
 
+    /// Only what the block itself holds, even when it is half of a pair.
+    pub fn single(world: &World, rules: &Rules, pos: BlockPos) -> Option<Self> {
+        let rules = rules.container(world.block(pos).block())?;
+        Some(Self {
+            first: pos,
+            second: None,
+            rules,
+        })
+    }
+
     pub fn hopper(pos: BlockPos) -> Self {
         Self {
             first: pos,
@@ -274,13 +300,13 @@ impl Container {
         }
     }
 
-    pub fn unpack(self, world: &mut World) {
-        if let Some(unpack) = self.rules.unpack {
-            unpack(world, self.first);
-            if let Some(second) = self.second {
-                unpack(world, second);
-            }
-        }
+    /// Has the loot in it rolled, and says whether its slots can be used.
+    #[must_use]
+    pub fn unpack(self, world: &mut World) -> bool {
+        self.rules.unpack.is_none_or(|unpack| {
+            let first = unpack(world, self.first);
+            self.second.is_none_or(|second| unpack(world, second)) && first
+        })
     }
 
     pub fn slots(self, face: Direction) -> &'static [usize] {
@@ -315,6 +341,36 @@ impl Container {
             .unwrap_or(&ItemStack::EMPTY)
     }
 
+    /// Consume face entries up to the next item. A failed insert may change
+    /// the world, so only the remaining slot numbers survive the attempt.
+    pub(crate) fn next_pull<'a>(
+        self,
+        world: &'a World,
+        slots: &mut &[usize],
+    ) -> Option<(usize, &'a ItemStack)> {
+        while let Some(&slot) = slots.first() {
+            let (pos, index) = self.location(slot);
+            let items = (self.rules.items)(world, pos);
+            // Only the default face order is contiguous within each half.
+            let count = if self.rules.face_slots.is_some() {
+                1
+            } else {
+                self.rules.slot_count - index
+            };
+            let end = items.len().min(index.saturating_add(count));
+            let available = items.get(index..end).unwrap_or_default();
+            for (offset, stack) in available.iter().enumerate() {
+                let slot = slot + offset;
+                if !stack.is_empty() && self.can_pull(Direction::Down, slot, stack) {
+                    *slots = &slots[offset + 1..];
+                    return Some((slot, stack));
+                }
+            }
+            *slots = &slots[count..];
+        }
+        None
+    }
+
     pub fn set(self, world: &mut World, slot: usize, stack: ItemStack) -> bool {
         let (pos, slot) = self.location(slot);
         (self.rules.set)(world, pos, slot, stack)
@@ -329,23 +385,80 @@ impl Container {
         world.container_changes.extend(self.second);
     }
 
-    pub fn full(self, world: &World, face: Direction) -> bool {
+    fn contents<'a>(self, world: &'a World) -> impl Fn(usize) -> &'a ItemStack + Copy {
         let first = (self.rules.items)(world, self.first);
         let second = self
             .second
             .map_or(&[][..], |pos| (self.rules.items)(world, pos));
-        self.slots(face).iter().all(|&slot| {
-            let stack = if self.second.is_some() && slot >= self.rules.slot_count {
+        move |slot| {
+            if self.second.is_some() && slot >= self.rules.slot_count {
                 second.get(slot - self.rules.slot_count)
             } else {
                 first.get(slot)
-            };
-            stack.is_some_and(|stack| !stack.is_empty() && stack.count() >= max_size(stack))
+            }
+            .unwrap_or(&ItemStack::EMPTY)
+        }
+    }
+
+    pub fn full(self, world: &World, face: Direction) -> bool {
+        let get = self.contents(world);
+        self.slots(face).iter().all(|&slot| {
+            let stack = get(slot);
+            !stack.is_empty() && stack.count() >= max_size(stack)
         })
     }
 
     pub fn can_pull(self, face: Direction, slot: usize, stack: &ItemStack) -> bool {
         (self.rules.can_pull)(face, slot, stack)
+    }
+
+    /// Loot checks the slot itself, without a hopper's face restrictions.
+    pub fn accepts_loot(self, world: &World, slot: usize, incoming: &ItemStack) -> bool {
+        let current = self.get(world, slot);
+        if std::ptr::eq(self.rules, &CRAFTER)
+            && let Some(storage) = world.block_entity(self.first).and_then(|e| e.as_storage())
+            && let super::StorageItems::Crafter {
+                slots, disabled, ..
+            } = &*storage.items
+        {
+            let enabled = |i: usize| disabled & (1 << i) == 0;
+            return enabled(slot)
+                && (current.is_empty()
+                    || current.count() < max_size(current)
+                        && !slots.iter().enumerate().any(|(i, other)| {
+                            enabled(i)
+                                && (other.is_empty()
+                                    || same_kind(other, incoming)
+                                        && other.count() < current.count())
+                        }));
+        }
+        (self.rules.accepts)(Direction::Up, slot, current, incoming)
+    }
+
+    /// A compatible stack counts as a successful merge even if it was full.
+    pub fn insert_loot(self, world: &mut World, incoming: &ItemStack) -> bool {
+        let mut left = incoming.count();
+        let mut accepted = false;
+        for slot in 0..self.rules.slot_count {
+            if !self.accepts_loot(world, slot, incoming) {
+                continue;
+            }
+            let current = self.get(world, slot);
+            if !current.is_empty() && !same_kind(current, incoming) {
+                continue;
+            }
+            let limit = max_size(incoming).min((self.rules.limit)(slot));
+            let count = current.count();
+            let added = left.min((limit - count).max(0));
+            if added == 0 || self.set(world, slot, incoming.with_count(count + added)) {
+                accepted = true;
+                left -= added;
+                if left == 0 {
+                    break;
+                }
+            }
+        }
+        accepted
     }
 
     /// Inserts in slot order, returning the number of items accepted.
@@ -392,20 +505,24 @@ impl Container {
             return added;
         }
         let mut remaining = incoming.count();
-        let slots = self.slots(face);
-        for &slot in slots {
-            let current = self.get(world, slot);
-            if !(current.is_empty() || same_kind(current, incoming))
-                || !(self.rules.accepts)(face, slot, current, incoming)
-            {
-                continue;
-            }
-            let limit = max_size(incoming).min((self.rules.limit)(slot));
-            let room = limit - current.count();
-            let added = remaining.min(room);
-            if added <= 0 {
-                continue;
-            }
+        let mut slots = self.slots(face).iter();
+        // Even a rejected write can change the inventory. Keep only the
+        // remaining face slots between attempts.
+        while !slots.as_slice().is_empty() {
+            let get = self.contents(world);
+            let Some((slot, current, added)) = slots.find_map(|&slot| {
+                let current = get(slot);
+                if !(current.is_empty() || same_kind(current, incoming))
+                    || !(self.rules.accepts)(face, slot, current, incoming)
+                {
+                    return None;
+                }
+                let limit = max_size(incoming).min((self.rules.limit)(slot));
+                let added = remaining.min(limit - current.count());
+                (added > 0).then_some((slot, current, added))
+            }) else {
+                break;
+            };
             let stack = incoming.with_count(current.count() + added);
             let empty_hopper = std::ptr::eq(self.rules, &HOPPER)
                 && current.is_empty()

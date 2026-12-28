@@ -12,7 +12,7 @@ use crate::{
         },
         saved::{read_uuid, uuid_words},
     },
-    game::{effects::Living, ray::Ray},
+    game::{advancements::Victim, effects::Living, ray::Ray},
     world::{World, chunk::ChunkPos},
 };
 use glowberry_anvil::Difficulty;
@@ -270,7 +270,7 @@ impl Game {
                         .encode_lower(&mut [0; 36]),
                 );
             }
-            self.attack_criteria(index, Some(slot), source, blast, 1., true);
+            self.attack_criteria(index, Victim::Entity(slot), source, blast, 1., true);
         }
     }
 
@@ -367,6 +367,12 @@ impl Game {
             && !mob.flags.silent()
         {
             self.entity_sound_from(sound, [x, y, z], 1., 1., 5);
+        }
+        // Waking and freezing at once are heard apart.
+        let mob = self.entities.mob(slot);
+        let changes = (0..2).filter(|&i| mob.state[i] != flags[i]).count();
+        for _ in 0..changes {
+            self.mob_event(slot, glowberry_data::game_event::ENTITY_ACTION, [x, y, z]);
         }
         let mob = self.entities.mob_mut(slot);
         mob.sync.dirty |= mob.state[..2] != flags;

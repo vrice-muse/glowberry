@@ -4,7 +4,6 @@
 use glowberry_data::{ItemId, enchantments::mob_equipment};
 use glowberry_nbt::Compound;
 use glowberry_protocol::{item::ItemStack, packets::play::GameMode};
-use smallvec::SmallVec;
 use std::sync::Arc;
 
 use super::{ChunkPos, Difficulty, Game, Slot, storm};
@@ -30,7 +29,7 @@ impl Game {
             horse.death_ticks = 20;
             return true;
         }
-        horse.state[1..].copy_from_slice(&(age + 1).to_ne_bytes());
+        storm::set_trap_age(horse, age + 1);
         let pos = horse.pos;
         if horse.no_ai
             || !self.players.iter().any(|player| {
@@ -135,12 +134,5 @@ pub(in crate::game) fn enchant_gear(
     let provider = mob_equipment();
     let span = (f32::from(provider.max_cost_span) * factor) as u32;
     let cost = i32::from(provider.min_cost) + rng.below(span + 1) as i32;
-    let options: SmallVec<[u32; 64]> = provider
-        .options
-        .ids()
-        .iter()
-        .copied()
-        .map(u32::from)
-        .collect();
-    enchant_with_levels(rng, stack, cost, &options)
+    enchant_with_levels(rng, stack, cost, provider.options.ids())
 }

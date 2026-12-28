@@ -1,7 +1,6 @@
 //! Endermen: a stare at the head turns them, they teleport about, and they
 //! move blocks around under `mob_griefing`.
 
-use glowberry_anvil::Difficulty;
 use glowberry_data::{Aabb, BlockState, TagKey, block, tags};
 use glowberry_protocol::{
     encode,
@@ -14,19 +13,17 @@ use glowberry_protocol::{
 use super::{
     Game, Mob, Player, Pursuit, Slot, Target, distance_squared,
     hostile::{attackable, visible_range},
-    nether::{anger_expiry, item_has_tag},
+    nether::item_has_tag,
+    neutral,
 };
 use crate::{
-    block::{BlockWorld, flags},
+    block::flags,
     entity::{
         Entities, intersects,
         mob::{
             block_at,
             hostile::Hostile,
-            vanilla::{
-                enderman::{self, Mind},
-                nether::{anger, clear_anger, renew_anger, set_anger},
-            },
+            vanilla::enderman::{self, Mind},
         },
         physics,
     },
@@ -34,8 +31,11 @@ use crate::{
     world::{Dimension, World, chunk::ChunkPos},
 };
 
-/// Goal updates between a stare starting and the enderman taking it up.
-const AGGRO_UPDATES: u8 = 3;
+/// Ticks after the stare or universal anger lookup starts before the enderman
+/// takes up the target and binds `angry_at` (8 to 9 ticks after a hit under
+/// `universal_anger` in vanilla: 1 goal update to activate anger, 1 goal update
+/// to start the lookup, then 5 ticks).
+const AGGRO_TICKS: u8 = 5;
 /// Goal updates far from its target before it teleports closer.
 const FAR_UPDATES: u8 = 15;
 /// Goal updates a target it was hit by may stay out of sight.
@@ -100,10 +100,14 @@ impl Game {
     /// its grudge, the stare that picks its target, freezing under a stare,
     /// melee, the blocks it moves and the daylight that sends it away.
     pub(super) fn enderman_goal(&mut self, slot: Slot, hostile: &Hostile) -> Option<Target> {
-        self.enderman_anger(slot);
         let update = self.entities.mob(slot).goal_update();
-        if update {
-            self.enderman_targets(slot);
+        let started_stare = if update {
+            self.enderman_targets(slot)
+        } else {
+            false
+        };
+        if !started_stare {
+            self.tick_enderman_aggro(slot);
         }
         let target = self.enderman_moves(slot, hostile, update);
         let mob = self.entities.mob(slot);
@@ -115,6 +119,7 @@ impl Game {
             if let Some(other) = self.entities.by_id(mob.goal_target).filter(|s| s.is_mob()) {
                 let mite = self.entities.mob(other);
                 if mite.type_id.name() == "minecraft:endermite"
+                    && !mite.flags.invulnerable()
                     && mite.health > 0.
                     && mite.death_ticks == 0
                     && distance_squared(mite.pos, mob.pos) < mob.follow_range().powi(2)
@@ -136,6 +141,7 @@ impl Game {
                 for (other, mite) in self.entities.of_type(ty) {
                     let distance = distance_squared(mob.pos, mite.pos);
                     if distance < best
+                        && !mite.flags.invulnerable()
                         && mite.health > 0.
                         && mite.death_ticks == 0
                         && sees(&self.world, mob_eye(mob), mob_eye(mite))
@@ -167,64 +173,26 @@ impl Game {
         target
     }
 
-    /// Keeps the grudge against its target fresh, and drops a grudge that
-    /// has run out or whose player has turned creative or spectator.
-    fn enderman_anger(&mut self, slot: Slot) {
-        let now = self.world.game_time();
-        let target = find(&self.players, enderman::target(self.entities.mob(slot)));
-        if let Some(index) = target {
-            let uuid = self.players[index].uuid.as_u128();
-            let until = anger_expiry(now, &mut self.rng);
-            let mob = self.entities.mob_mut(slot);
-            if anger(mob).is_some_and(|(who, _)| who == uuid) {
-                renew_anger(mob, until);
-            } else {
-                set_anger(mob, uuid, until);
-            }
-        }
-        let mob = self.entities.mob(slot);
-        let Some((who, until)) = anger(mob) else {
-            return;
-        };
-        let held = target.is_some_and(|index| {
-            !matches!(
-                self.players[index].game_mode,
-                GameMode::Creative | GameMode::Spectator
-            )
-        });
-        let forgiven = self
-            .players
-            .iter()
-            .find(|player| player.uuid.as_u128() == who)
-            .is_some_and(|player| {
-                matches!(player.game_mode, GameMode::Creative | GameMode::Spectator)
-                    || self.world.difficulty() == Difficulty::Peaceful
-            });
-        if (until <= now && !held) || forgiven {
-            let mob = self.entities.mob_mut(slot);
-            clear_anger(mob);
-            if enderman::target(mob) != 0 {
-                enderman::set_target(mob, 0);
-            }
-        }
-    }
-
-    fn angry_at(mob: &Mob, player: &Player) -> bool {
-        attackable(player) && anger(mob).is_some_and(|(who, _)| who == player.uuid.as_u128())
-    }
-
     /// The target goals on a goal update: a stare or grudge outranks a blow,
-    /// and a stare takes a few updates to turn into a target.
-    fn enderman_targets(&mut self, slot: Slot) {
+    /// and a stare takes `AGGRO_TICKS` ticks to turn into a target.
+    /// Returns whether a fresh pending stare started on this update.
+    fn enderman_targets(&mut self, slot: Slot) -> bool {
         let mob = self.entities.mob(slot);
+        let spec = mob.ty.hooks.neutral.expect("enderman neutral hook");
         let mind = Mind::of(mob);
         let range = mob.follow_range();
+        let now = self.world.game_time();
+        let universal = self
+            .world
+            .game_rules()
+            .get_bool("minecraft:universal_anger", false);
         let current = find(&self.players, mob.goal_target);
         // Running target goals that can't go on stop and let the target go.
         let keep = if mind.aggro.is_some() {
             current.is_some_and(|index| {
                 let player = &self.players[index];
-                stared_at_by(&self.world, mob, player) || Self::angry_at(mob, player)
+                stared_at_by(&self.world, mob, player)
+                    || neutral::is_angry_at(mob, spec, player, now, universal)
             })
         } else if mind.looking {
             current.is_some_and(|index| attackable(&self.players[index]))
@@ -259,8 +227,10 @@ impl Game {
 
         let mob = self.entities.mob(slot);
         let mut mind = Mind::of(mob);
+        let mut started_stare = false;
         if mind.aggro.is_none() && !mind.looking {
             let eye = mob_eye(mob);
+            let anger_ready = !self.neutral_scan_delayed(mob.id, now);
             let mut nearest = None;
             for (index, player) in self.players.iter().enumerate() {
                 let distance = distance_squared(mob.pos, player.position);
@@ -268,7 +238,8 @@ impl Game {
                 if attackable(player)
                     && distance <= reach * reach
                     && nearest.is_none_or(|(_, best)| distance < best)
-                    && (Self::angry_at(mob, player) || stared_at_by(&self.world, mob, player))
+                    && ((anger_ready && neutral::is_angry_at(mob, spec, player, now, universal))
+                        || stared_at_by(&self.world, mob, player))
                     && sees(&self.world, eye, player.actor().eye_position())
                 {
                     nearest = Some((index, distance));
@@ -277,28 +248,17 @@ impl Game {
             if let Some((index, _)) = nearest {
                 let id = self.players[index].entity_id;
                 let mob = self.entities.mob_mut(slot);
-                enderman::start_stare(mob, id, AGGRO_UPDATES);
-                mind = Mind::of(mob);
+                enderman::start_stare(mob, id, AGGRO_TICKS);
+                started_stare = true;
             }
         }
 
-        // The stare goal's own tick.
+        // The active stare goal's periodic teleport check.
         let mob = self.entities.mob(slot);
         let Some(index) = find(&self.players, mob.goal_target) else {
-            return;
+            return started_stare;
         };
-        if let Some(aggro) = mind.aggro {
-            let mob = self.entities.mob_mut(slot);
-            if aggro <= 1 {
-                enderman::set_target(mob, self.players[index].entity_id);
-                let mut mind = Mind::of(mob);
-                mind.looking = true;
-                mind.store(mob);
-            } else {
-                mind.aggro = Some(aggro - 1);
-                mind.store(mob);
-            }
-        } else if mind.looking {
+        if mind.aggro.is_none() && mind.looking {
             let player = &self.players[index];
             let distance = distance_squared(player.position, mob.pos);
             if stared_at_by(&self.world, mob, player) {
@@ -318,6 +278,44 @@ impl Game {
             let mut stored = Mind::of(mob);
             stored.far_updates = mind.far_updates;
             stored.store(mob);
+        }
+        started_stare
+    }
+
+    /// Advances the per-tick stare / universal-anger countdown once started.
+    fn tick_enderman_aggro(&mut self, slot: Slot) {
+        let mob = self.entities.mob(slot);
+        let mut mind = Mind::of(mob);
+        let Some(aggro) = mind.aggro else {
+            return;
+        };
+        let Some(index) = find(&self.players, mob.goal_target) else {
+            enderman::set_target(self.entities.mob_mut(slot), 0);
+            return;
+        };
+        let spec = mob.ty.hooks.neutral.expect("enderman neutral hook");
+        let now = self.world.game_time();
+        let universal = self
+            .world
+            .game_rules()
+            .get_bool("minecraft:universal_anger", false);
+        let player = &self.players[index];
+        if !(stared_at_by(&self.world, mob, player)
+            || neutral::is_angry_at(mob, spec, player, now, universal))
+        {
+            enderman::set_target(self.entities.mob_mut(slot), 0);
+            return;
+        }
+        let mob = self.entities.mob_mut(slot);
+        if aggro <= 1 {
+            enderman::set_target(mob, self.players[index].entity_id);
+            let mut mind = Mind::of(mob);
+            mind.looking = true;
+            mind.store(mob);
+            self.anger_at_player(slot, index);
+        } else {
+            mind.aggro = Some(aggro - 1);
+            mind.store(mob);
         }
     }
 
@@ -416,7 +414,7 @@ impl Game {
         if !reached {
             return;
         }
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         level.clear_block(pos);
         let effects = level.effects;
         self.apply_effects(effects);
@@ -452,14 +450,14 @@ impl Game {
             ],
         };
         let own = u32::from(intersects(&cell, &mob.bbox()));
-        let occupied = self.entities.count_in(&cell, false) > own
+        let occupied = self.entities.count_in(&cell, crate::block::Felt::Anything) > own
             || self.players.iter().any(|player| {
                 player.game_mode != GameMode::Spectator && intersects(&cell, &player.hitbox())
             });
         if occupied {
             return;
         }
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         let state = level.shaped_by_neighbours(pos, carried);
         if !(level.behaviour(state).supported)(&level, pos, state) {
             return;
@@ -600,6 +598,7 @@ impl Game {
         mob.sync.mark_urgent();
         mob.reset_navigation();
         let (id, silent) = (mob.id, mob.flags.silent());
+        self.mob_event(slot, glowberry_data::game_event::TELEPORT, from);
         self.entities.refile(slot, from);
         self.broadcast_entity(
             id,
@@ -619,27 +618,29 @@ impl Game {
     }
 
     pub(in crate::game) fn teleport_trail(&mut self, origin: BlockPos, feet: BlockPos) {
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         level.level_event(None, TELEPORT_TRAIL, origin, trail_data(origin, feet));
         let effects = level.effects;
         self.apply_effects(effects);
     }
 
-    /// A player's blow turns it on them, unless a stare already holds its
-    /// attention.
-    pub(super) fn enderman_hurt_by(&mut self, slot: Slot, player: usize) {
+    /// A player's blow turns it on them once anger activates, unless a stare
+    /// already holds its attention (or `universal_anger` left `angry_at` as `None`).
+    pub(crate) fn enderman_anger_activated(&mut self, slot: Slot, player: usize) {
         let id = self.players[player].entity_id;
         let mob = self.entities.mob_mut(slot);
-        let mind = Mind::of(mob);
-        if mind.aggro.is_none() && !mind.looking {
-            enderman::set_target(mob, id);
+        if crate::entity::mob::anger(mob).is_some_and(|state| state.target.is_some()) {
+            let mind = Mind::of(mob);
+            if mind.aggro.is_none() && !mind.looking {
+                enderman::set_target(mob, id);
+            }
         }
     }
 
     /// Projectiles never land: it teleports out of their way. Anything else
     /// that isn't a living attacker, such as water, fire or a fall, usually
     /// sends it off after the damage.
-    pub(super) fn hurt_enderman(
+    pub(crate) fn hurt_enderman(
         &mut self,
         slot: Slot,
         amount: f32,
@@ -648,6 +649,9 @@ impl Game {
         looting: u8,
         bypass: bool,
     ) -> bool {
+        if self.entities.mob(slot).flags.invulnerable() && !bypass {
+            return false;
+        }
         if crate::enchantments::damage_tag(source, tags::damage_type::IS_PROJECTILE) {
             for _ in 0..64 {
                 if self.reposition_enderman(slot, None) {
@@ -670,6 +674,7 @@ impl Game {
 
 #[cfg(test)]
 mod tests {
+    use glowberry_anvil::Difficulty;
     use glowberry_data::ItemId;
     use glowberry_nbt::Compound;
     use uuid::Uuid;
@@ -763,9 +768,9 @@ mod tests {
         let pos = block_at(game.entities.mob(slot).pos);
         game.world.set_block(pos, block::WATER);
         let before = game.entities.mob(slot).pos;
-        for _ in 0..20 {
+        for _ in 0..40 {
             game.tick_entities();
-            if game.entities.mob(slot).pos != before {
+            if distance_squared(game.entities.mob(slot).pos, before) > 1.0 {
                 break;
             }
         }

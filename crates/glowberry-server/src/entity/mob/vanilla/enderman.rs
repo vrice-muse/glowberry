@@ -22,7 +22,11 @@ pub(super) static ENDERMAN: MobType = MobType {
     height: 2.9_f32 as f64,
     eye_height: 2.55_f32 as f64,
     speed: 0.3_f32 as f64,
-    navigation: &navigation::ENDER_GROUND,
+    navigation: &navigation::Ground {
+        costs: navigation::Costs::USUAL.with(&[navigation::Surface::Water], -1),
+        step_height: 1.0,
+        ..navigation::WILD_GROUND
+    },
     follow_range: 64.0,
     panic_speed: 0.0,
     tempt_speed: 0.0,
@@ -33,6 +37,7 @@ pub(super) static ENDERMAN: MobType = MobType {
             search_interval: 1,
             unseen_updates: 0,
             disguise: None,
+            min_range: 0.,
         },
         despawn: Despawn::MONSTER,
         melee: Some(Melee {
@@ -44,7 +49,6 @@ pub(super) static ENDERMAN: MobType = MobType {
         }),
         ranged: None,
         burns_in_daylight: false,
-        water_breathing: false,
         baby: None,
         armour: 0.0,
         experience: 5,
@@ -53,7 +57,6 @@ pub(super) static ENDERMAN: MobType = MobType {
     food: None,
     tempt_item: None,
     tracking_range: 128.0,
-    fall_damage: true,
     descent_scale: None,
     appearance: None,
     voice: None,
@@ -62,9 +65,22 @@ pub(super) static ENDERMAN: MobType = MobType {
         ambient: "minecraft:entity.enderman.ambient",
         hurt: "minecraft:entity.enderman.hurt",
         death: "minecraft:entity.enderman.death",
-        step: "",
+        noises: MobSounds::HUSHED.noises,
+        ..MobSounds::BLOCK
     },
     hooks: MobHooks {
+        // The dimension's monster light rule suffices, even under open End sky.
+        comfort: Some(Comfort::Anywhere),
+        suffer: Some(crate::game::Game::hurt_enderman),
+        neutral: Some(NeutralAnger {
+            on_clear: Some(|mob| {
+                if target(mob) != 0 {
+                    set_target(mob, 0);
+                }
+            }),
+            on_activate: Some(crate::game::Game::enderman_anger_activated),
+            ..NeutralAnger::DEFAULT
+        }),
         metadata: Some(|mob, values| {
             values.extend([
                 (
@@ -203,8 +219,8 @@ pub struct Mind {
     pub settle: u16,
     /// Goal updates it has gone without a stare while far from its target.
     pub far_updates: u8,
-    /// Goal updates left before a stare turns into a target, while one is
-    /// pending.
+    /// Ticks left before a stare or universal anger lookup turns into a target,
+    /// while one is pending.
     pub aggro: Option<u8>,
     /// Whether the take and leave block goals ran on the last update, which
     /// gives them a second roll to start again.
@@ -230,12 +246,12 @@ impl Mind {
     };
 
     // Bits 0-9 of the second u16 are the wait, 10-15 the far updates. The
-    // last byte holds the goal bits, with the aggro countdown in bits 3-4.
+    // last byte holds the goal bits in 0-3 and the aggro countdown (0 = None,
+    // 1..=15 = Some) in bits 4-7.
     const TAKING: u8 = 1;
     const LEAVING: u8 = 2;
-    const PENDING: u8 = 4;
-    const LOOKING: u8 = 32;
-    const FROZEN: u8 = 64;
+    const LOOKING: u8 = 4;
+    const FROZEN: u8 = 8;
 
     pub const fn packed(self) -> [u8; 5] {
         let [a, b] = self.carried.to_ne_bytes();
@@ -259,7 +275,7 @@ impl Mind {
             bits |= Self::FROZEN;
         }
         if let Some(aggro) = self.aggro {
-            bits |= Self::PENDING | ((aggro & 3) << 3);
+            bits |= (aggro & 0x0f) << 4;
         }
         [a, b, c, d, bits]
     }
@@ -267,11 +283,12 @@ impl Mind {
     pub fn of(mob: &Mob) -> Self {
         let [a, b, c, d, bits] = mob.state;
         let wait = u16::from_ne_bytes([c, d]);
+        let aggro = bits >> 4;
         Self {
             carried: u16::from_ne_bytes([a, b]),
             settle: wait & 0x3ff,
             far_updates: (wait >> 10) as u8,
-            aggro: (bits & Self::PENDING != 0).then_some((bits >> 3) & 3),
+            aggro: (aggro != 0).then_some(aggro),
             taking: bits & Self::TAKING != 0,
             leaving: bits & Self::LEAVING != 0,
             looking: bits & Self::LOOKING != 0,
@@ -349,7 +366,7 @@ mod tests {
         }
         expected.extend([id as u8, 17, 8, 0, 18, 8, 0, 0xff]);
         assert_eq!(output.as_ref(), expected);
-        let saved = StoredEntity::Mob(mob).into_nbt().unwrap();
+        let saved = StoredEntity::Mob(mob.clone()).into_nbt().unwrap();
         // Vanilla writes the default state by its bare name.
         assert_eq!(
             saved.get("carriedBlockState"),

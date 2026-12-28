@@ -1,54 +1,91 @@
 //! Entity ticking, mob interactions and client tracking on the game thread.
 
+pub(crate) mod allay;
 mod aquatic;
 mod bat;
 mod breeding;
+#[cfg(test)]
+mod chase;
 mod companions;
-pub(super) mod nether;
+mod company;
+pub(crate) mod nether;
+mod neutral;
 pub(super) mod utility;
 use crate::enchantments::{self as enchanting, Context as EnchantContext};
+use crate::entity::mob::Noise;
+use crate::game::tables::{Cast, Stage, Who};
 use glowberry_data::enchantments::ValueKind;
 pub(super) mod hostile;
 pub(super) use hostile::mob_damage;
+pub(crate) mod armadillo;
 pub(super) mod bees;
 mod blaze;
+pub(crate) mod breeze;
 mod copper;
 mod creaking;
 mod cube;
+mod dolphin;
+mod doors;
+mod dragon;
+mod eggs;
 mod enderman;
 mod farm;
+mod feud;
+pub(crate) mod fox;
+mod frog;
 mod frostbite;
+#[cfg(test)]
+mod gear_tests;
 mod ghast;
+pub(crate) mod goat;
+mod guardian;
+pub(crate) mod happy_ghast;
 pub(super) mod illager;
+mod leap;
+pub(crate) mod mannequin;
 mod mounts;
+mod nautilus;
+pub(crate) mod panda;
 mod phantom;
+pub(super) mod pickup;
+pub(crate) mod polar_bear;
 mod rabbit;
 mod ranged;
+#[cfg(test)]
+mod replay;
+pub(crate) mod shulker;
 mod silverfish;
+mod sniffer;
 #[cfg(test)]
 mod special_tests;
 mod spider;
+pub(crate) mod sulfur;
+#[cfg(test)]
+mod tuning;
+mod turtle;
 #[cfg(test)]
 mod variants;
 mod village;
+mod wander;
+pub(crate) mod warden;
 mod witch;
 mod wither;
 
 use bytes::Bytes;
-use glowberry_data::{
-    Aabb, BlockState, EntityTypeId, SoundEventId, StaticRegistry, SyncedRegistry, tags,
-};
+use glowberry_data::{Aabb, BlockState, EntityTypeId, StaticRegistry, SyncedRegistry, tags};
 use glowberry_nbt::Compound;
 use glowberry_protocol::{
     Text, encode,
     item::{Component, ComponentType, ComponentValue, ItemStack},
     packets::{
-        block::{BlockPos, Hand, Sound},
+        block::{BlockPos, Hand},
         play::{self, EntityData, GameMode, pack_angle},
         scoreboard::{BossChange, BossEvent},
     },
 };
 use smallvec::SmallVec;
+
+pub(crate) use dolphin::Guide;
 
 use super::{Game, Player, projectiles::HitSource};
 use crate::{
@@ -57,8 +94,8 @@ use crate::{
         LARGE_FIREBALLS, ORBS, Slot, TNT, WIND_CHARGES, falling_block,
         item::BLOCK_DROP_DELAY,
         mob::{
-            AttackGoal, FlightGoal, Hazard, ItemUse, Metadata, Mob, MobAction, MobSound, Pursuit,
-            Swimmer, Target,
+            AttackGoal, Blow, FlightGoal, Hazard, ItemUse, Metadata, Mob, MobAction, MobSound,
+            Pursuit, Swimmer, Target,
             vanilla::{self, copper::Golem, cube as cubes, storm, strider},
         },
         physics, projectile,
@@ -68,7 +105,7 @@ use crate::{
     },
     loot,
     vitals::DamageKind,
-    world::chunk::ChunkPos,
+    world::{chunk::ChunkPos, vibrations::Cause},
 };
 
 #[derive(Debug)]
@@ -78,6 +115,31 @@ pub(crate) enum SummonError {
 }
 
 impl Game {
+    /// Wear continues even when NoAI suppresses travel.
+    fn tick_glider(&mut self, slot: Slot) {
+        let mob = self.entities.mob(slot);
+        let wings = mob.equipped().find(|(index, _, stack)| {
+            crate::inventory::equipment_slot(stack).is_some_and(|expected| {
+                expected as u8 == *index && crate::inventory::equipment::glides(stack, expected)
+            })
+        });
+        if !mob.on_ground
+            && mob.vehicle == 0
+            && mob.effects.level("minecraft:levitation") == 0
+            && let Some((index, name, _)) = wings
+        {
+            let second = mob.ticks % 20;
+            if second % 10 == 9 {
+                self.mob_event(slot, glowberry_data::game_event::ELYTRA_GLIDE, mob.pos);
+                if second == 19 {
+                    self.wear_mob_armour(slot, index, name, 1);
+                }
+            }
+        } else {
+            self.entities.mob_mut(slot).stop_gliding();
+        }
+    }
+
     pub(crate) fn summonable_types(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.world
             .mob_registry()
@@ -88,11 +150,17 @@ impl Game {
                 falling_block::NAME,
                 tnt::NAME,
                 crate::entity::cloud::NAME,
+                crate::entity::ominous::NAME,
                 "minecraft:evoker_fangs",
                 crate::entity::painting::NAME,
+                crate::entity::crystal::NAME,
+                crate::entity::eye::NAME,
                 "minecraft:item_frame",
                 "minecraft:glow_item_frame",
+                crate::entity::stand::NAME,
+                crate::entity::cushion::NAME,
             ])
+            .chain(crate::entity::prop::NAMES)
             .chain(crate::entity::boat::Kind::names())
             .chain(crate::entity::cart::KINDS.map(|k| k.name()))
             .chain(projectile::TYPES.iter().map(|ty| ty.name))
@@ -108,11 +176,17 @@ impl Game {
                 | falling_block::NAME
                 | tnt::NAME
                 | crate::entity::cloud::NAME
+                | crate::entity::ominous::NAME
                 | "minecraft:evoker_fangs"
                 | crate::entity::painting::NAME
+                | crate::entity::crystal::NAME
+                | crate::entity::eye::NAME
                 | "minecraft:item_frame"
                 | "minecraft:glow_item_frame"
-        ) || crate::entity::cart::Kind::parse(name).is_some()
+                | crate::entity::stand::NAME
+                | crate::entity::cushion::NAME
+        ) || crate::entity::prop::NAMES.contains(&name)
+            || crate::entity::cart::Kind::parse(name).is_some()
             || crate::entity::boat::Kind::parse(name).is_some()
             || projectile::TYPES.iter().any(|ty| ty.name == name)
             || self.world.mob_registry().get(id).is_some())
@@ -125,7 +199,7 @@ impl Game {
         pos: [f64; 3],
         nbt: Compound,
     ) -> Result<Slot, SummonError> {
-        self.summon_command(kind, pos, Some(nbt))
+        self.summon_as(kind, pos, Some(nbt), false)
     }
 
     pub(crate) fn summon_command(
@@ -134,54 +208,89 @@ impl Game {
         pos: [f64; 3],
         tag: Option<Compound>,
     ) -> Result<Slot, SummonError> {
+        self.summon_as(kind, pos, tag, true)
+    }
+
+    fn summon_as(
+        &mut self,
+        kind: &str,
+        pos: [f64; 3],
+        tag: Option<Compound>,
+        command: bool,
+    ) -> Result<Slot, SummonError> {
         // An explicit empty compound also skips vanilla spawn finalisation.
         let roll = tag.is_none();
+        let literal = command && !roll;
         let mut nbt = tag.unwrap_or_default();
-        let entry = saved::summoned(
-            kind,
-            pos,
-            crate::host::uuid().as_u128(),
-            &mut nbt,
-            self.world.mob_registry(),
-        )
-        .ok_or(SummonError::InvalidData)?;
+        let new = crate::host::uuid().as_u128();
+        let mut entry = saved::summoned(kind, pos, new, &mut nbt, self.world.mob_registry())
+            .ok_or(SummonError::InvalidData)?;
         if let StoredEntity::Tree(tree) = &entry {
             if !self.tree_uuids_available(tree) {
                 return Err(SummonError::DuplicateUuid);
             }
-        } else if !self.uuid_available(entry.uuid().ok_or(SummonError::InvalidData)?) {
-            return Err(SummonError::DuplicateUuid);
+        } else {
+            // Looking through everything for one just made up would only make
+            // a structure full of entities slow to load.
+            let uuid = entry.uuid().ok_or(SummonError::InvalidData)?;
+            if uuid != new && !self.uuid_available(uuid) {
+                return Err(SummonError::DuplicateUuid);
+            }
+        }
+        let root = match &mut entry {
+            StoredEntity::Tree(tree) => &mut tree.entity,
+            other => other,
+        };
+        if let StoredEntity::Item(item) = root
+            && item.stack.is_empty()
+        {
+            if !command {
+                return Err(SummonError::InvalidData);
+            }
+            item.removed = true;
         }
         let id = self.next_entity_id;
         self.next_entity_id += 1;
         if let StoredEntity::Tree(mut tree) = entry {
-            self.prepare_summon_tree(&mut tree, &nbt);
+            self.prepare_summon_tree(&mut tree, &nbt, literal);
             // Commands in this tick see the summon position. The vehicle
             // moves its passengers to their seats on its first tick.
             let root = self.install_entity(tree.entity, id);
             self.install_passengers(root, tree.passengers, false);
+            self.forget_nonsense(id);
             return Ok(root);
         }
-        let mut entry = entry;
-        match &mut entry {
-            StoredEntity::Mob(mob) => {
-                self.prepare_summon(mob, &nbt);
-                if roll && let Some(variant) = mob.ty.hooks.summon_variant {
-                    let biome = self.world.biome(pos.map(|v| v.floor() as i32));
-                    mob.variant = variant(biome, &mut self.rng);
-                }
-                if roll && mob.ty.hooks.mount.is_some() {
-                    let mut random =
-                        glowberry_features::random::FeatureRandom::new(self.rng.next_u64() as i64);
-                    vanilla::mounts::generate(mob, &mut None, &mut random);
-                }
+        if let StoredEntity::Mob(mob) = &mut entry {
+            if roll {
+                let mut random =
+                    glowberry_features::random::FeatureRandom::new(mob.uuid.as_u128() as i64);
+                mob.roll_spawn_traits(&mut random);
             }
-            StoredEntity::Item(item) if item.stack.is_empty() => {
-                return Err(SummonError::InvalidData);
+            self.prepare_summon(mob, &nbt, literal, roll);
+            if roll && mob.ty.appearance.is_some() {
+                self.world.with_spot(pos.map(|v| v.floor() as i32), |spot| {
+                    mob.settle_look(spot, |count| self.rng.below(count));
+                });
             }
-            _ => {}
+            if roll && let Some(litter) = mob.ty.hooks.generated_litter {
+                let biome = self.world.biome(pos.map(|v| v.floor() as i32));
+                let mut random =
+                    glowberry_features::random::FeatureRandom::new(self.rng.next_u64() as i64);
+                litter(mob, biome, &mut None, &mut random);
+            }
+            if roll && mob.ty.hooks.mount.is_some() {
+                let mut random =
+                    glowberry_features::random::FeatureRandom::new(self.rng.next_u64() as i64);
+                vanilla::mounts::generate(mob, &mut None, &mut random);
+            }
+            // A command loads entity data even when it also rolls a litter.
+            if mob.ty.hooks.pickup_on_spawn && !nbt.contains("CanPickUpLoot") {
+                mob.flags.set_pickup(!command);
+            }
         }
-        Ok(self.install_entity(entry, id))
+        let slot = self.install_entity(entry, id);
+        self.forget_nonsense(id);
+        Ok(slot)
     }
 
     pub(super) fn uuid_available(&self, uuid: u128) -> bool {
@@ -207,9 +316,9 @@ impl Game {
         true
     }
 
-    fn prepare_summon_tree(&mut self, tree: &mut saved::EntityTree, nbt: &Compound) {
+    fn prepare_summon_tree(&mut self, tree: &mut saved::EntityTree, nbt: &Compound, literal: bool) {
         if let StoredEntity::Mob(mob) = &mut tree.entity {
-            self.prepare_summon(mob, nbt);
+            self.prepare_summon(mob, nbt, literal, false);
         }
         // The decoder has checked every child and kept the original order.
         for (child, tag) in tree
@@ -217,22 +326,46 @@ impl Game {
             .iter_mut()
             .zip(nbt.list("Passengers").unwrap_or_default())
         {
-            self.prepare_summon_tree(child, tag.as_compound().unwrap());
+            self.prepare_summon_tree(child, tag.as_compound().unwrap(), literal);
         }
     }
 
-    fn prepare_summon(&mut self, mob: &mut Mob, nbt: &Compound) {
+    /// A `literal` summon has a command's data, taken as it stands.
+    fn prepare_summon(&mut self, mob: &mut Mob, nbt: &Compound, literal: bool, roll: bool) {
         let pos = mob.pos;
-        if matches!(mob.ty.hooks.attack, Some(AttackGoal::Hop(_))) && !nbt.contains("Size") {
-            let difficulty = self
-                .world
-                .spawn_equipment_factor(ChunkPos::containing(pos[0], pos[2]));
-            let mut random =
-                glowberry_features::random::FeatureRandom::new(mob.uuid.as_u128() as i64);
-            cubes::roll_size(mob, difficulty, &mut random);
+        if !literal
+            && let Some(AttackGoal::Hop(hop)) = mob.ty.hooks.attack
+            && !nbt.contains("Size")
+        {
+            if hop.random_size {
+                let difficulty = self
+                    .world
+                    .spawn_equipment_factor(ChunkPos::containing(pos[0], pos[2]));
+                let mut random =
+                    glowberry_features::random::FeatureRandom::new(mob.uuid.as_u128() as i64);
+                cubes::roll_size(mob, difficulty, &mut random);
+            } else {
+                cubes::set_size(mob, mob.ty.initial_state[0].into());
+                if let Some(health) = nbt.float("Health") {
+                    mob.health = health.clamp(0., mob.max_health());
+                }
+            }
+        }
+        if !literal
+            && !nbt.contains("equipment")
+            && let Some(equip) = mob.ty.hooks.spawn_gear
+        {
+            if roll && let Some(generate) = mob.ty.hooks.generated {
+                let biome = self.world.biome(pos.map(|v| v.floor() as i32));
+                let mut rng =
+                    glowberry_features::random::FeatureRandom::new(self.rng.next_u64() as i64);
+                generate(mob, biome, self.world.difficulty(), &mut rng);
+            } else {
+                equip(mob, &mut self.rng);
+            }
         }
         if let Some(summoned) = mob.ty.hooks.summoned {
-            summoned(mob, nbt, &mut self.rng);
+            summoned(mob, nbt, &mut self.rng, literal);
         }
         if mob.type_id.name() == crate::entity::mob::nether::BRUTE {
             nether::set_brute_home(mob, self.world.dimension().id());
@@ -247,13 +380,41 @@ impl Game {
         }
     }
 
-    pub(super) fn tick_entities(&mut self) {
+    /// The entities the players are on, which carry on in a frozen world with
+    /// whatever else is aboard.
+    pub(super) fn player_mounts(&self) -> SmallVec<[Slot; 2]> {
+        let mut roots = SmallVec::new();
+        for player in &self.players {
+            let vehicle = self.entities.links.vehicle(player.entity_id);
+            if let Some(slot) = vehicle.and_then(|id| self.entities.by_id(id)) {
+                let root = self.entities.root(slot);
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+        }
+        roots
+    }
+
+    /// [`Self::tick_entities`] while the world stands still.
+    pub(super) fn tick_player_mounts(&mut self) {
         self.tick_shoulders();
         for player in &mut self.players {
             player.update_attack_item(self.ticks);
         }
+        let shade = self.mob_shade();
+        self.entities.begin_pass();
+        for root in self.player_mounts() {
+            self.tick_tree(root, shade, None);
+        }
+        self.entities.end_pass();
+        self.world.blame(Cause::default());
+    }
+
+    /// The light the sky has lost, as mobs see it.
+    fn mob_shade(&self) -> u8 {
         let rain = self.world.rain_level();
-        let shade = if self.dimension().has_fixed_time() {
+        if self.dimension().has_fixed_time() {
             self.world.sky_darken()
         } else {
             super::spawning::sky_darken(
@@ -261,18 +422,44 @@ impl Game {
                 rain,
                 self.world.thunder_level() * rain,
             )
-        };
+        }
+    }
+
+    pub(super) fn tick_entities(&mut self) {
+        self.tick_shoulders();
+        self.world.raids.has_hero = false;
+        for player in &mut self.players {
+            self.world.raids.has_hero |= player.game_mode != GameMode::Spectator
+                && !player.vitals.is_dead()
+                && player.effects.level("minecraft:hero_of_the_village") != 0;
+            player.update_attack_item(self.ticks);
+        }
+        let shade = self.mob_shade();
+        let prev_cramming = self.cramming_limit;
+        if prev_cramming.is_none() {
+            self.cramming_limit = Some(
+                self.world
+                    .game_rules()
+                    .get_int("minecraft:max_entity_cramming", 24),
+            );
+        }
         // Drops appended during this pass get their first tick next time.
-        for index in 0..self.entities.len() {
-            let slot = self.entities.at(index);
+        self.entities.begin_pass();
+        while let Some(slot) = self.entities.next_turn() {
             if self.entities.parent(slot).is_none() {
-                self.tick_tree(slot, shade);
+                let [x, _, z] = self.entities.identity(slot).2;
+                if !self.world.forced.entities_wait(ChunkPos::containing(x, z)) {
+                    self.tick_tree(slot, shade, None);
+                }
             }
         }
+        self.world.blame(Cause::default());
+        self.entities.end_pass();
+        self.cramming_limit = prev_cramming;
         self.tick_knots();
     }
 
-    fn tick_tree(&mut self, slot: Slot, shade: u8) {
+    pub(super) fn tick_tree(&mut self, slot: Slot, shade: u8, parent: Option<(Vehicle, i32)>) {
         if !self.crossings.is_empty()
             && self
                 .crossings
@@ -280,6 +467,10 @@ impl Game {
                 .any(|trip| trip.id == self.entities.identity(slot).0)
         {
             return;
+        }
+        if self.world.listening() {
+            let cause = self.entity_cause(slot);
+            self.world.blame(cause);
         }
         let before = match slot.pool() {
             TNT
@@ -291,6 +482,8 @@ impl Game {
             _ => None,
         };
         match slot.pool() {
+            // A command killed it earlier in the pass.
+            _ if self.entities.removed(slot) => {}
             ITEMS => self.tick_item(slot),
             ORBS => self.tick_orb(slot),
             ARROWS => self.tick_arrow(slot),
@@ -305,41 +498,96 @@ impl Game {
             crate::entity::FRAMES => self.tick_frame(slot),
             crate::entity::CRYSTALS => self.tick_crystal(slot),
             EYES => self.tick_eye(slot),
+            crate::entity::OMINOUS_ITEMS => self.tick_ominous_item(slot),
             crate::entity::FANGS => self.tick_fangs(slot),
+            crate::entity::STANDS => self.tick_armor_stand(slot),
+            crate::entity::PROPS => {}
+            crate::entity::CUSHIONS => self.tick_cushion(slot),
             _ => self.tick_mob(slot, shade),
         }
-        if let Some(before) = before {
-            self.tick_moving_portal(slot, before);
+        if let Some(before) = before
+            && !self.entities.removed(slot)
+        {
+            let crossing = self.tick_moving_portal(slot, before);
+            if !crossing && self.entities.is_guided(slot) {
+                self.turn_guided(slot);
+            }
+        }
+        // Seat an entity rider after its own tick so it pushes from where it
+        // was before the vehicle moved, then position its own riders below.
+        if let Some((vehicle, parent_id)) = parent
+            && !self.entities.removed(slot)
+            && self.entities.parent(slot) == Some(parent_id)
+            && (!matches!(vehicle, Vehicle::Root(_)) || !self.entities.removed(vehicle.slot()))
+        {
+            self.entities.position_rider(vehicle, slot, false);
+        }
+        if !self.entities.links.may_have_riders(slot) {
+            return;
         }
         let Some(vehicle) = Vehicle::of(slot) else {
             return;
         };
+        if matches!(vehicle, Vehicle::Root(_)) && self.entities.removed(slot) {
+            self.release_root(slot);
+            return;
+        }
         let id = self.entities.identity(slot).0;
         let riders: SmallVec<[_; 2]> = self.entities.links.riders(id).collect();
         for rider in riders {
+            // It went on its own turn. What has its id now is new here.
+            if self.entities.has_left(slot)
+                || (matches!(vehicle, Vehicle::Root(_)) && self.entities.removed(slot))
+            {
+                break;
+            }
+            // An earlier passenger can dismount or teleport a later one.
             if let Some(child) = self.entities.by_id(rider) {
-                self.entities.position_rider(vehicle, child, false);
-                self.tick_tree(child, shade);
-            } else if let Some(index) = self.players.iter().position(|p| p.entity_id == rider) {
-                self.position_player(index, vehicle);
+                if self.entities.parent(child) == Some(id) {
+                    self.tick_tree(child, shade, Some((vehicle, id)));
+                }
+            } else if let Some(index) = self
+                .players
+                .iter()
+                .position(|p| p.entity_id == rider && p.controls.vehicle == id)
+            {
+                if self.player_goes_under(index, slot) {
+                    self.dismount(index);
+                } else {
+                    self.position_player(index, vehicle);
+                }
             }
         }
     }
 
     fn encounter_block(&mut self, pos: BlockPos, state: BlockState) {
-        let mut level =
-            crate::block::BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         level.set_block(pos, state, crate::block::flags::DEFAULT);
         let effects = level.effects;
         self.apply_effects(effects);
     }
 
-    fn tick_mob(&mut self, slot: Slot, shade: u8) {
+    pub(super) fn tick_mob(&mut self, slot: Slot, shade: u8) {
         let mob = self.entities.mob(slot);
         let [x, _, z] = mob.pos;
         // A passenger can leave its seat and enter a hive on its mount's
         // turn, before the outer loop reaches its own slot.
         if mob.death_ticks >= 20 || !self.world.has_entity_chunk(ChunkPos::containing(x, z)) {
+            return;
+        }
+        if mob.effects.has_removed_gear() {
+            self.finish_gear_edit(super::effects::Living::Mob(slot));
+        }
+        let mob = self.entities.mob(slot);
+        if let Some(turn) = mob.ty.hooks.turn {
+            return turn(self, slot);
+        }
+        let lifeless = mob.ty.hooks.lifeless;
+        let started = (mob.pos, mob.vel);
+        if lifeless && mob.undisturbed(&self.world) {
+            let mob = self.entities.mob_mut(slot);
+            mob.ticks = mob.ticks.wrapping_add(1);
+            self.push_mob_entities(slot);
             return;
         }
         if mob.type_id.name() == vanilla::creaking::NAME && self.unlink_creaking(slot) {
@@ -360,7 +608,13 @@ impl Game {
                 return;
             }
         }
+        if self.entities.mob(slot).ty.riding.swims() {
+            self.tick_swimming_mount(slot);
+        }
         self.tick_mob_effects(slot);
+        if self.entities.mob(slot).gliding() {
+            self.tick_glider(slot);
+        }
         if self.entities.mob(slot).ty.hooks.attack == Some(AttackGoal::Vex) {
             self.tick_vex_life(slot);
         }
@@ -381,7 +635,7 @@ impl Game {
             return;
         }
         let mob = self.entities.mob(slot);
-        if let Some(hostile) = &mob.ty.hostile {
+        if mob.ty.fire_before_motion() {
             if mob.health > 0.0
                 && let Some(before_tick) = mob.ty.hooks.before_tick
             {
@@ -415,7 +669,7 @@ impl Game {
                     return;
                 }
             }
-            self.tick_hostile_fire(slot, hostile);
+            self.tick_exposed_fire(slot);
         }
         self.tick_water_sensitivity(slot);
         let mob = self.entities.mob(slot);
@@ -448,15 +702,24 @@ impl Game {
             );
         }
         let mob = self.entities.mob(slot);
+        if !mob.no_ai && mob.health > 0.0 && mob.ty.hooks.neutral.is_some() {
+            self.tick_neutral_anger(slot);
+        }
+        let mob = self.entities.mob(slot);
         let target = if let Some(hostile) = &mob.ty.hostile {
             if !mob.no_ai && mob.health > 0.0 {
-                self.tick_neutral_anger(slot);
-                if let Some(admire) = self.piglin_items(slot) {
-                    Some(admire)
+                self.tick_zombified_alert(slot);
+                let looks = company::looks(self.entities.mob(slot));
+                let admire = self.piglin_items(slot, looks);
+                let away = self.company_goal(slot, looks);
+                if let Some(first) = admire.or(away) {
+                    Some(first)
                 } else if let Some(avoid) = self.hoglin_avoidance(slot) {
                     avoid
                 } else if self.world.difficulty() != glowberry_anvil::Difficulty::Peaceful {
                     self.hostile_goal(slot, hostile)
+                        .or_else(|| self.feast_goal(slot))
+                        .or_else(|| self.piglin_avoidance(slot))
                         .or_else(|| self.brute_guard(slot))
                 } else {
                     None
@@ -471,7 +734,7 @@ impl Game {
                 .ty
                 .hooks
                 .swimmer
-                .is_none_or(|kind| kind.goal == vanilla::aquatic::SwimGoal::Hunt)
+                .is_none_or(|kind| kind.goal == vanilla::aquatic::SwimGoal::Hunt || kind.ashore)
         {
             find_target(mob, &self.players)
         } else {
@@ -483,7 +746,8 @@ impl Game {
                 || mob.goals.in_love() > 0
                 || (mob.goal_target != 0
                     && mob.ty.hooks.swimmer.is_none()
-                    && mob.ty.hooks.mount.is_none()))
+                    && mob.ty.hooks.mount.is_none()
+                    && crate::entity::mob::anger(mob).is_none()))
             && (mob.ty.hostile.is_none() || (target.is_none() && !nether::hoglin_pacified(mob)))
         {
             self.animal_goal(slot, target).or(target)
@@ -505,8 +769,13 @@ impl Game {
         } else {
             target
         };
+        self.voice_mood(slot);
         let hooks = &self.entities.mob(slot).ty.hooks;
         let target = hooks.goal.map_or(target, |goal| goal(self, slot, target));
+        // The goal can be the end of it.
+        if hooks.goal.is_some() && self.entities.removed(slot) {
+            return;
+        }
         let target = self.companion_goal(slot, target);
         let target = self.mount_goal(slot, target);
         let swimmer = self.entities.mob(slot).ty.hooks.swimmer;
@@ -522,6 +791,8 @@ impl Game {
             Some(FlightGoal::Drift) => self.fly_ghast(slot),
             Some(FlightGoal::Swoop) => self.fly_phantom(slot),
             Some(FlightGoal::Perch) if self.fly_parrot(slot, target) => return,
+            Some(FlightGoal::Fetch) => self.fly_allay(slot),
+            Some(FlightGoal::Balloon) => self.fly_happy_ghast(slot),
             Some(FlightGoal::Pollinate) if self.fly_bee(slot, target) => return,
             _ => {}
         }
@@ -535,7 +806,10 @@ impl Game {
         let target = self
             .lead_target(slot)
             .or_else(|| self.jockey_target(slot))
-            .or(target);
+            .or(target)
+            .or_else(|| self.door_break_target(self.entities.mob(slot)));
+        let busy = target.is_some_and(|t| t.pursuit.is_some());
+        let target = self.egg_raid(slot, busy).or(target);
         let drive = self.drive(slot);
         let grazing = self.graze(
             slot,
@@ -544,7 +818,9 @@ impl Game {
         let target = if grazing { None } else { target };
         let mob = self.entities.mob_mut(slot);
         let step = if grazing
+            || hooks.anchored.is_some()
             || flight.is_some()
+            || lifeless
             || mob.vehicle != 0
             || drive.is_some()
             || vanilla::aquatic::playing_dead(mob)
@@ -561,6 +837,7 @@ impl Game {
         let step = hooks
             .prepare_step
             .map_or(step, |prepare| prepare(self, slot, step));
+        self.tick_door_break(slot);
         let mob = self.entities.mob_mut(slot);
         let mut result = mob.tick_motion(&self.world, target.as_ref(), step, drive, &mut self.rng);
         if flight == Some(FlightGoal::Roost) {
@@ -576,19 +853,40 @@ impl Game {
         }
         if self.entities.mob(slot).health <= 0.0 && self.entities.mob(slot).death_ticks == 20 {
             self.release_effects(super::effects::Living::Mob(slot));
+            // Clients puff smoke where the body was.
+            let entity_id = self.entities.mob(slot).id;
+            let puff = play::EntityEvent {
+                entity_id,
+                event: 60,
+            };
+            self.broadcast_entity(entity_id, encode(&puff));
+        }
+        if let Some(speed) = result.splash {
+            self.mob_splash(slot, before, speed);
         }
         let mob = self.entities.mob(slot);
         if let Some(AttackGoal::Hop(hop)) = mob.ty.hooks.attack {
             self.cube_landing(slot, hop);
         }
         self.entities.refile(slot, before);
-        if let Some(landing) = result.landing {
-            self.mob_landing(slot, landing);
+        let hurt = result.damage.is_some();
+        if result.bounced {
+            let pos = self.entities.mob(slot).pos;
+            self.mob_event(slot, glowberry_data::game_event::BOUNCE, pos);
+        }
+        if let Some(tread) = result.tread.filter(|_| !self.entities.removed(slot)) {
+            self.mob_tread(slot, tread, before);
+        }
+        let mut thud = result
+            .landing
+            .and_then(|landing| self.mob_lands(slot, landing, before, &mut result.damage));
+        if !matches!(result.damage, Some((Hazard::Fall | Hazard::Stalagmite, _))) {
+            self.mob_thuds(slot, thud.take(), before);
         }
         let mob = self.entities.mob(slot);
         let powder = super::effects::in_powder_snow(&self.world, mob.bbox());
         self.tick_mob_freezing(slot, powder);
-        if self.tick_environment_conversion(slot, powder) {
+        if self.tick_environment_conversion(slot, powder) || self.grow_up(slot) {
             return;
         }
         let mob = self.entities.mob(slot);
@@ -605,7 +903,28 @@ impl Game {
                 Hazard::Lava => "minecraft:lava",
                 Hazard::Void => "minecraft:out_of_world",
             };
-            self.damage_mob(slot, amount, source, None, 0, matches!(kind, Hazard::Void));
+            let mob = self.entities.mob(slot);
+            let (id, pos, silent) = (mob.id, mob.pos, mob.flags.silent());
+            match kind {
+                Hazard::Drown if mob.health > 0. => {
+                    let bubbles = play::EntityEvent {
+                        entity_id: id,
+                        event: 67,
+                    };
+                    self.broadcast_entity(id, encode(&bubbles));
+                }
+                Hazard::Fall | Hazard::Stalagmite => self.mob_crash(slot, amount),
+                _ => {}
+            }
+            let void = matches!(kind, Hazard::Void);
+            let hurt = self.damage_mob(slot, amount, source, None, 0, void);
+            if hurt && !silent && matches!(kind, Hazard::Lava) {
+                let source = self.entities.mob(slot).sound_source();
+                self.lava_sound(pos, source);
+            }
+        }
+        self.mob_thuds(slot, thud, before);
+        if hurt {
             self.entities
                 .mob_mut(slot)
                 .advance_life(&mut self.rng, &mut result);
@@ -613,85 +932,65 @@ impl Game {
         if self.entities.mob(slot).villager().is_some() {
             self.pick_up_villager_items(slot);
         }
-        if let Some(preferred) = self.entities.mob(slot).ty.hooks.preferred_weapons {
-            self.pick_up_equipment(slot, preferred);
-        }
+        self.pick_up_equipment(slot);
         if result.flop {
             self.flop(slot);
         }
         if swimmer.is_some_and(|s| s.appearance == vanilla::aquatic::Appearance::Inflation) {
             self.sting_contacts(slot);
         }
+        if let Some(frost) = hooks.frost {
+            let radius = frost(self.entities.mob_mut(slot), before);
+            self.frost_walk(before, radius);
+        }
         self.mob_boots(slot, before);
         self.tick_mob_contact(slot, before);
+        if let Some(moved) = hooks.after_move {
+            moved(self, slot);
+        }
+        if lifeless {
+            self.entities.mob_mut(slot).settle(&self.world, started);
+        }
+        self.push_mob_entities(slot);
+        if result.rise_in_lava {
+            self.entities.mob_mut(slot).rise_in_lava();
+        }
         self.bubble_particles(result.bubble_surfaces);
         if result.growth_particle {
             self.send_growth_particle(slot);
         }
+        if result.lock_particle {
+            let particle = if self.entities.mob(slot).flags.age_locked() {
+                "minecraft:pause_mob_growth"
+            } else {
+                "minecraft:reset_mob_growth"
+            };
+            self.growth_particle(slot, particle);
+        }
         if let Some(drop) = result.drop {
             let mob = self.entities.mob(slot);
-            if mob.health > 0.0 {
+            let allowed = !drop.ruled || {
+                let rules = self.world.game_rules();
+                rules.get_bool("minecraft:mob_drops", true)
+            };
+            if mob.health > 0.0 && allowed {
                 let (pos, silent) = (mob.pos, mob.flags.silent());
-                for stack in loot::entity_roll(&mut self.world, drop.table, mob) {
+                let stage = Stage::mob(&self.players, &self.entities, slot);
+                for stack in loot::entity_roll(&mut self.world, drop.table, mob, stage) {
                     self.mob_drop(pos, stack);
                 }
-                if !silent {
+                if let Some(sound) = drop.sound.filter(|_| !silent) {
                     let pitch = 1.0 + (self.rng.next_f32() - self.rng.next_f32()) * 0.2;
-                    self.entity_sound(drop.sound, pos, 1.0, pitch);
+                    self.entity_sound(sound, pos, 1.0, pitch);
                 }
             }
         }
-        if result.ambient {
+        if result.ambient && !hooks.cry.is_some_and(|cry| cry(self, slot)) {
             self.mob_sound(slot, MobSound::Ambient, 1.0);
         }
-        if result.step && hooks.block_steps {
-            let mob = self.entities.mob(slot);
-            let floor = self.step_floor(mob, before);
-            let group = floor.block().data().sound_group();
-            if !mob.flags.silent()
-                && let Some(sound) = group.step_sound
-            {
-                self.entity_sound(sound.name(), mob.pos, group.volume * 0.15, group.pitch);
-            }
-        } else if result.step {
-            self.mob_sound(slot, MobSound::Step, 0.15);
-        }
     }
 
-    // A mob straddling farmland can still be standing on its taller neighbour.
-    fn step_floor(&self, mob: &Mob, before: [f64; 3]) -> BlockState {
-        let [x, y, z] = mob.pos;
-        let half = mob.dimensions()[0] * 0.5;
-        let at = crate::entity::mob::block_at([x, y - 0.01, z]);
-        // A landing can carry the feet past the edge that caught the fall.
-        for [x, _, z] in [mob.pos, before] {
-            let mut floor = None;
-            let mut nearest = f64::INFINITY;
-            for bx in (x - half).floor() as i32..=(x + half).floor() as i32 {
-                for bz in (z - half).floor() as i32..=(z + half).floor() as i32 {
-                    let state = self.world.block(BlockPos::new(bx, at.y, bz));
-                    let d = (x - f64::from(bx) - 0.5).powi(2) + (z - f64::from(bz) - 0.5).powi(2);
-                    if d < nearest
-                        && state
-                            .data()
-                            .collision
-                            .boxes()
-                            .iter()
-                            .any(|shape| (f64::from(at.y) + shape.max[1] - y).abs() < 1e-6)
-                    {
-                        nearest = d;
-                        floor = Some(state);
-                    }
-                }
-            }
-            if let Some(floor) = floor {
-                return floor;
-            }
-        }
-        self.world.block(at)
-    }
-
-    fn reachable_mob(&self, player_index: usize, id: i32, range: f64) -> Option<Slot> {
+    fn reachable_mob(&self, player_index: usize, id: i32) -> Option<Slot> {
         let player = &self.players[player_index];
         if player.vitals.is_dead()
             || player.game_mode == GameMode::Spectator
@@ -704,9 +1003,7 @@ impl Game {
             return None;
         }
         let mob = self.entities.mob(slot);
-        (mob.health > 0.0
-            && distance_to_box(player.actor().eye_position(), mob.bbox()) < range * range)
-            .then_some(slot)
+        (mob.health > 0.0 && player.reaches(mob.bbox())).then_some(slot)
     }
 
     pub(super) fn damage_mob(
@@ -737,13 +1034,31 @@ impl Game {
         looting: u8,
         bypass: bool,
     ) -> bool {
-        if self.entities.mob(slot).ty.hooks.attack == Some(crate::entity::mob::AttackGoal::Gaze) {
-            return self.hurt_enderman(slot, amount, source, attack, looting, bypass);
+        let mob = self.entities.mob(slot);
+        if mob.fall_damage_immune() && enchanting::damage_tag(source, tags::damage_type::IS_FALL) {
+            return false;
         }
-        self.hurt_mob_from(slot, amount, source, attack, looting, bypass)
+        if let Some(suffer) = mob.ty.hooks.suffer {
+            return suffer(self, slot, amount, source, attack, looting, bypass);
+        }
+        if self.world.raids.list.is_empty() || self.entities.mob(slot).health <= 0. {
+            return self.hurt_mob_from(slot, amount, source, attack, looting, bypass);
+        }
+        self.raider_hit(slot);
+        let hurt = self.hurt_mob_from(slot, amount, source, attack, looting, bypass);
+        if self.entities.mob(slot).health <= 0. {
+            self.raider_killed(slot, attack.cause.map(|(id, _)| id));
+        }
+        hurt
     }
 
-    fn hurt_mob_from(
+    pub(super) fn mob_kill_hook(&mut self, killer: Option<Slot>, pos: [f64; 3]) {
+        if let Some(on_kill) = killer.and_then(|s| self.entities.mob(s).ty.hooks.on_kill) {
+            on_kill(self, pos);
+        }
+    }
+
+    pub(super) fn hurt_mob_from(
         &mut self,
         slot: Slot,
         amount: f32,
@@ -755,9 +1070,32 @@ impl Game {
         // At the edge of a splash, damage can round to zero and still credit the thrower.
         let kind = DamageKind::named(source).expect("registered damage type");
         let potion = source == "minecraft:indirect_magic";
-        if amount == 0.0 && source != "minecraft:thrown" && !potion {
+        if amount == 0.0 && source != "minecraft:thrown" && !potion && !attack.ordered {
             return false;
         }
+        let blow = Blow {
+            source: attack,
+            damage: amount,
+            extra: 0.,
+        };
+        if let Some(kindled) = self.entities.mob(slot).ty.hooks.kindled
+            && self.entities.mob(slot).health > 0.
+            && kindled(self, slot, kind)
+        {
+            return false;
+        }
+        let mob = self.entities.mob(slot);
+        if let Some(shrugs_off) = mob.ty.hooks.shrugs_off
+            && mob.health > 0.
+            && !mob.flags.invulnerable()
+            && shrugs_off(mob, kind)
+        {
+            if !kind.has(tags::damage_type::NO_KNOCKBACK) && !self.launch_mob(slot, &blow) {
+                self.knock_mob(slot, &attack);
+            }
+            return attack.cause.is_some();
+        }
+        let amount = (mob.ty.hooks.braced).map_or(amount, |braced| braced(mob, amount));
         let arrow = matches!(source, "minecraft:arrow" | "minecraft:trident");
         let melee = enchanting::damage_tag(source, tags::damage_type::IS_PLAYER_ATTACK);
         let thrown = matches!(
@@ -768,12 +1106,30 @@ impl Game {
             .cause
             .and_then(|(id, _)| self.players.iter().find(|p| p.entity_id == id));
         // Credit a player for their projectiles independently of which item hit.
-        let player_attack = melee || ((arrow || thrown) && attacker.is_some());
+        let player_attack = (melee || arrow || thrown) && attacker.is_some();
+        let shot = attack
+            .direct
+            .and_then(|id| self.entities.by_id(id))
+            .is_some_and(|slot| slot.pool() == crate::entity::ARROWS);
         let mob = self.entities.mob(slot);
+        let creative = attacker.is_some_and(|player| player.game_mode == GameMode::Creative);
+        let bypass = bypass || creative && mob.flags.invulnerable();
         let victim = mob.type_id.name();
         if let Some(immune) = mob.ty.hooks.immune
             && !kind.has(tags::damage_type::BYPASSES_INVULNERABILITY)
-            && immune(mob, kind)
+            && immune(mob, kind, shot)
+        {
+            return false;
+        }
+        if mob.ty.hooks.spares_own_type
+            && let Some((id, _)) = attack.cause
+            && let Some(cause) = self.entities.by_id(id).filter(|slot| slot.is_mob())
+            && self.entities.mob(cause).type_id == mob.type_id
+        {
+            return false;
+        }
+        if let Some(trusts) = self.entities.mob(slot).ty.hooks.trusts
+            && attacker.is_some_and(|p| trusts(self.entities.mob(slot), p.uuid.as_u128()))
         {
             return false;
         }
@@ -899,8 +1255,8 @@ impl Game {
             if enchanting::immune(&equipment, mask, context) {
                 return false;
             }
-            if uses_armour && ((2..=5).contains(&slot) || slot == 6 && mob.ty.hooks.mount.is_some())
-            {
+            let barding = mob.ty.hooks.mount.is_some() || mob.ty.riding.swims();
+            if uses_armour && ((2..=5).contains(&slot) || slot == 6 && barding) {
                 let group = if slot == 6 { 9 } else { i32::from(slot) + 2 };
                 let [points, toughness] = armour(&equipment, group);
                 defence[0] += points;
@@ -917,6 +1273,10 @@ impl Game {
                 );
             }
         }
+        if uses_armour {
+            defence[0] = mob.defence("minecraft:armor", defence[0]);
+            defence[1] = mob.defence("minecraft:armor_toughness", defence[1]);
+        }
         let previous_absorption = mob.effects.absorption();
         let protected = mob.ty.hooks.companion() == Some(vanilla::companions::Companion::Wolf)
             && !kind.has(tags::damage_type::BYPASSES_WOLF_ARMOR)
@@ -931,6 +1291,7 @@ impl Game {
             let armour = crate::vitals::armour_fraction(damage, defence[0], defence[1]);
             let armour = weapon
                 .as_ref()
+                .or(attack.enchanted_weapon)
                 .filter(|_| uses_armour)
                 .map_or(armour, |weapon| {
                     enchanting::modify(
@@ -956,9 +1317,14 @@ impl Game {
             amount
         };
         let previous_health = mob.health;
+        if kind.has(tags::damage_type::BYPASSES_COOLDOWN) {
+            mob.flags.clear_damage_cooldown();
+        }
         let Some(mut hurt) = mob.hurt_mitigated(
             amount,
-            bypass || kind.has(tags::damage_type::BYPASSES_INVULNERABILITY),
+            bypass
+                || kind.has(tags::damage_type::BYPASSES_INVULNERABILITY)
+                || attack.ordered && attacker.is_some_and(|p| p.game_mode == GameMode::Creative),
             mitigate,
         ) else {
             return false;
@@ -978,6 +1344,11 @@ impl Game {
         {
             mob.state[0] = 10;
         }
+        let spikes = mob
+            .ty
+            .hooks
+            .retaliation
+            .map_or(0., |retaliate| retaliate(mob, source, melee));
         let mut thorns = SmallVec::<[_; 4]>::new();
         if player_attack {
             for (index, name, stack) in mob.equipped() {
@@ -995,31 +1366,35 @@ impl Game {
         if kind != DamageKind::Spit
             && !mob.ty.hooks.mount.is_some_and(vanilla::mounts::Kind::llama)
             && mob.ty.hostile.is_none()
-            && mob.ty.hooks.flight.is_none()
+            && match mob.ty.hooks.flees_from {
+                Some(causes) => kind.has(causes),
+                None => mob.ty.hooks.flight.is_none(),
+            }
         {
             mob.flee();
+        }
+        if let Some(stung) = mob.ty.hooks.stung.filter(|_| !hurt.killed) {
+            stung(self, slot, kind);
+        }
+        self.mob_event(slot, glowberry_data::game_event::ENTITY_DAMAGE, pos);
+        let resented = !kind.has(tags::damage_type::NO_ANGER);
+        if let Some((attacker, _)) = attack.cause {
+            if resented {
+                let tick = self.entities.mob(slot).ticks;
+                self.entities.attackers.insert(id, (attacker, tick));
+            }
+            if let Some(struck) = self.entities.mob(slot).ty.hooks.struck {
+                struck(self, slot, attacker, attack.direct == Some(attacker));
+            }
         }
         // A blast pushes with its own impulse, so only direct hits knock back here.
         if hurt.animate
             && !kind.has(tags::damage_type::NO_KNOCKBACK)
-            && let Some((_, at)) = attack.cause
+            && !self.launch_mob(slot, &blow)
         {
-            let mut away = attack.direction.unwrap_or([pos[0] - at[0], pos[2] - at[2]]);
-            if away[0].hypot(away[1]) < 0.001 {
-                away = [
-                    self.rng.between_f64(-1.0, 1.0),
-                    self.rng.between_f64(-1.0, 1.0),
-                ];
-            }
-            let scale = mob.knockback_scale();
-            if scale > 0.0 {
-                mob.knockback(away, f64::from(0.4_f32) * scale, &mut self.rng);
-            }
+            self.knock_mob(slot, &attack);
         }
-        if let Some((attacker, _)) = attack.cause {
-            let tick = mob.ticks;
-            self.entities.attackers.insert(id, (attacker, tick));
-        }
+        let armoured = absorbed > 0. && self.wear_wolf_armour(slot, absorbed.ceil() as u16);
         if hurt.animate {
             let damage_type = kind.id();
             self.broadcast_entity(
@@ -1029,11 +1404,11 @@ impl Game {
                     source_type: damage_type,
                     source_cause_id: attack.cause.map(|(id, _)| id),
                     source_direct_id: attack.direct,
-                    source_position: None,
+                    source_position: attack.position,
                 }),
             );
         }
-        if victim == "minecraft:iron_golem" && !hurt.killed {
+        if victim == "minecraft:iron_golem" {
             let health = self.entities.mob(slot).health;
             if [25., 50., 75.]
                 .iter()
@@ -1050,6 +1425,15 @@ impl Game {
         }
         let protected = hurt.killed && self.protect_death(super::effects::Living::Mob(slot), kind);
         hurt.killed &= !protected;
+        if hurt.killed {
+            let hostile = self.entities.mob(slot).ty.hostile.as_ref();
+            if hostile.is_some_and(|hostile| hostile.ranged.is_some()) {
+                self.lower_weapon(slot);
+                self.entities.mob_mut(slot).set_aggressive(false);
+            }
+            self.mob_event(slot, glowberry_data::game_event::ENTITY_DIE, pos);
+        }
+        let fed = hurt.killed && self.feed_with_mob(slot, pos);
         if hurt.killed
             && victim == "minecraft:villager"
             && let Some((id, _)) = attack.cause
@@ -1058,35 +1442,46 @@ impl Game {
             return true;
         }
         if hurt.animate && !protected {
-            self.mob_sound(
-                slot,
-                if hurt.killed {
-                    MobSound::Death
-                } else {
-                    MobSound::Hurt
-                },
-                1.0,
-            );
+            if kind == DamageKind::Thorns {
+                self.entity_sound_from("minecraft:enchant.thorns.hit", pos, 1., 1., 5);
+            }
+            if armoured {
+                if let Some((_, volume, pitch, source)) = self.mob_voice(slot, MobSound::Hurt, 1.0)
+                {
+                    let sound = "minecraft:item.wolf_armor.damage";
+                    self.entity_sound_from(sound, pos, volume, pitch, source);
+                }
+            } else {
+                self.mob_sound(
+                    slot,
+                    if hurt.killed {
+                        MobSound::Death
+                    } else {
+                        MobSound::Hurt
+                    },
+                    1.0,
+                );
+            }
         }
         if self.entities.mob(slot).ty.hooks.swimmer.is_some() {
-            self.hurt_swimmer(slot, amount, attack.cause.map(|(_, at)| at));
+            self.hurt_swimmer(slot, amount, attack.cause);
         }
+        if !hurt.killed
+            && let Some(on_hurt) = self.entities.mob(slot).ty.hooks.on_hurt
+        {
+            on_hurt(self.entities.mob_mut(slot), &mut self.rng);
+        }
+        let mut shed = SmallVec::<[u8; 8]>::new();
         if hurt.killed {
             let mob = self.entities.mob_mut(slot);
+            if let Some(died) = mob.ty.hooks.died {
+                died(mob);
+            }
             // During the death animation a hunter can still identify the helper.
             if tags::entity_type::AXOLOTL_HUNT_TARGETS.contains(mob.type_id.0)
                 || tags::entity_type::AXOLOTL_ALWAYS_HOSTILES.contains(mob.type_id.0)
             {
                 mob.goal_target = attack.cause.map_or(0, |(id, _)| id);
-            }
-            if mob
-                .ty
-                .hostile
-                .as_ref()
-                .is_some_and(|hostile| hostile.ranged.is_some())
-            {
-                ranged::clear(mob);
-                mob.set_aggressive(false);
             }
             self.broadcast_entity(
                 id,
@@ -1095,6 +1490,15 @@ impl Game {
                     event: 3,
                 }),
             );
+            if let Some(belongings) = self.entities.mob(slot).ty.hooks.belongings {
+                let mob = self.entities.mob_mut(slot);
+                shed.extend(mob.equipped().map(|(wire, ..)| wire));
+                let stacks = belongings(mob);
+                shed.retain(|&mut wire| !mob.equipped().any(|(kept, ..)| kept == wire));
+                for stack in stacks {
+                    self.mob_drop(pos, stack);
+                }
+            }
             if self
                 .world
                 .game_rules()
@@ -1112,6 +1516,7 @@ impl Game {
                     .filter(|s| s.is_mob())
                     .map(|s| self.entities.mob(s));
                 let killer = loot::Killer {
+                    looting,
                     skeleton: attacker
                         .is_some_and(|mob| tags::entity_type::SKELETONS.contains(mob.type_id.0)),
                     frog: attacker
@@ -1123,22 +1528,47 @@ impl Game {
                     luck: attack
                         .cause
                         .and_then(|(id, _)| self.players.iter().find(|p| p.entity_id == id))
-                        .map_or(0., |p| p.effects.luck()),
+                        .map_or(0., |p| p.luck()),
                 };
-                let drops = loot::kill(
-                    &mut self.world,
-                    mob,
-                    vehicle,
-                    looting,
-                    killer,
-                    weapon.as_ref().unwrap_or(&ItemStack::EMPTY),
-                );
+                // A bite or a blow cooks the meat as a player's would.
+                let own = attacker.filter(|_| attack.direct == attack.cause.map(|(id, _)| id));
+                let tool = weapon.or_else(|| own.map(|mob| mob.equipment("mainhand")));
+                let drops = if mob.leaves_nothing() {
+                    Vec::new()
+                } else {
+                    loot::kill(
+                        &mut self.world,
+                        mob,
+                        vehicle,
+                        killer,
+                        tool.as_ref().unwrap_or(&ItemStack::EMPTY),
+                        Stage::when(|| {
+                            let cast = Cast::around(&self.players, &self.entities);
+                            let cause = attack.cause.and_then(|(id, _)| cast.find(id));
+                            let direct = attack.direct.and_then(|id| cast.find(id)).or(cause);
+                            Stage::new(Cast {
+                                attacker: cause.or(direct),
+                                direct,
+                                hunter: cause.filter(|who| matches!(who, Who::Player(_))),
+                                damage: Some(kind),
+                                ..cast.by(Who::Slot(&self.entities, slot))
+                            })
+                        }),
+                        mob.extra
+                            .as_deref()
+                            .and_then(|saved| saved.long("DeathLootTableSeed"))
+                            .unwrap_or(0),
+                    )
+                    .unwrap_or_else(loot::Stock::take)
+                };
                 let carried = if victim == vanilla::enderman::NAME
                     && let Some(state) = vanilla::enderman::carried(mob)
                 {
+                    let carrier = Stage::mob(&self.players, &self.entities, slot);
                     loot::carried_block_drops(
                         state,
                         crate::entity::mob::block_at(pos),
+                        carrier.map(|stage| (&self.world, stage)),
                         &mut self.rng,
                     )
                 } else {
@@ -1151,6 +1581,8 @@ impl Game {
                     let (stack, age) = drop(mob);
                     self.mob_drop_aged(pos, stack, age);
                 }
+                shed.extend(equipped.iter().map(|&(slot, _)| slot));
+                let equipped = equipped.into_iter().map(|(_, stack)| stack);
                 for stack in drops.into_iter().chain(carried).chain(equipped) {
                     self.mob_drop(pos, stack);
                 }
@@ -1161,14 +1593,26 @@ impl Game {
                     }
                 }
                 self.drop_piglin_inventory(slot, false);
-                let points = loot::mob_experience(self.entities.mob(slot), &mut self.rng);
-                if points > 0 {
+                let mob = self.entities.mob(slot);
+                if !fed && mob.player_damage_ticks > 0 {
+                    let points = loot::mob_experience(mob, &mut self.rng);
                     self.spawn_experience(pos, points);
                 }
             }
-        }
-        if absorbed > 0. {
-            self.wear_wolf_armour(slot, absorbed.ceil() as u16);
+            let killer = attack.cause.map(|(id, _)| id).or_else(|| {
+                // Effects run before the victim's clock advances. A difference
+                // of 100 already puts this hit on the 101st tick.
+                let &(attacker, tick) = self.entities.attackers.get(&id)?;
+                (kind != DamageKind::GenericKill
+                    && self.entities.mob(slot).ticks.wrapping_sub(tick) < 100)
+                    .then_some(attacker)
+            });
+            self.mob_kill_hook(
+                killer
+                    .and_then(|id| self.entities.by_id(id))
+                    .filter(|s| s.is_mob()),
+                pos,
+            );
         }
         if let Some(index) = attack.cause.and_then(|(attacker, _)| {
             self.players
@@ -1187,7 +1631,7 @@ impl Game {
             }
             self.attack_criteria(
                 index,
-                Some(slot),
+                super::advancements::Victim::Entity(slot),
                 source,
                 attack.direct,
                 amount,
@@ -1197,18 +1641,77 @@ impl Game {
                 self.anger_from_hit(slot, index);
                 self.alert_wolves(slot, index);
             }
+            if spikes > 0. {
+                self.hurt_from(index, DamageKind::Thorns, spikes, Some((id, pos)));
+            }
             for (piece, name, damage, wear) in thorns {
                 self.hurt(index, crate::vitals::DamageKind::Thorns, damage);
                 self.wear_mob_armour(slot, piece, name, wear);
             }
+        } else {
+            if !hurt.killed
+                && resented
+                && company::is_social(self.entities.mob(slot))
+                && let Some(foe) = attack
+                    .cause
+                    .and_then(|(id, _)| self.entities.by_id(id))
+                    .filter(|s| s.is_mob() && *s != slot)
+            {
+                self.company_struck(slot, super::effects::Living::Mob(foe));
+            }
+            if spikes > 0.
+                && let Some(other) = attack
+                    .direct
+                    .and_then(|id| self.entities.by_id(id))
+                    .filter(|s| s.is_mob() && *s != slot)
+            {
+                self.damage_mob(other, spikes, "minecraft:thorns", Some((id, pos)), 0, false);
+            }
+        }
+        if hurt.killed {
+            self.company_fell(slot, attack.cause.map(|(id, _)| id));
+        }
+        // The experience and the killer's advancements count what it wore.
+        if !shed.is_empty() {
+            let bare = shed.iter().map(|&slot| (slot, ItemStack::EMPTY));
+            let body = encode(&play::SetEquipment {
+                entity_id: id,
+                slots: &bare.collect::<SmallVec<[_; 8]>>(),
+            });
+            self.broadcast_entity(id, body);
+            self.entities.mob_mut(slot).strip(shed);
         }
         true
+    }
+
+    /// Lets the mob's type answer a blow with its own push.
+    pub(super) fn launch_mob(&mut self, slot: Slot, blow: &Blow) -> bool {
+        let launch = self.entities.mob(slot).ty.hooks.launch;
+        launch.is_some_and(|launch| launch(self, slot, blow))
+    }
+
+    /// The usual push away from whoever answers for a blow.
+    fn knock_mob(&mut self, slot: Slot, attack: &HitSource) {
+        let mob = self.entities.mob_mut(slot);
+        let mut away = match (attack.direction, attack.origin()) {
+            (Some(direction), _) => direction,
+            (None, Some(at)) => [mob.pos[0] - at[0], mob.pos[2] - at[2]],
+            (None, None) => return,
+        };
+        if away[0].hypot(away[1]) < 0.001 {
+            away = std::array::from_fn(|_| self.rng.between_f64(-1.0, 1.0));
+        }
+        let scale = mob.knockback_scale();
+        if scale > 0.0 {
+            mob.knockback(away, f64::from(0.4_f32) * scale, &mut self.rng);
+        }
     }
 
     fn use_mob_item(&mut self, index: usize, slot: Slot, hand: Hand) -> bool {
         let mob = self.entities.mob_mut(slot);
         match mob.ty.hooks.item_use {
             Some(ItemUse::Companion(kind)) => self.use_companion(index, slot, hand, kind),
+            Some(ItemUse::Game(apply)) => apply(self, index, slot, hand),
             Some(ItemUse::Farm(apply)) => {
                 let player = &self.players[index];
                 let held = player.inventory.slot(super::bows::hand_slot(player, hand));
@@ -1224,20 +1727,24 @@ impl Game {
 
     pub(super) fn interact_mob(&mut self, index: usize, id: i32, hand: Hand) {
         if let Some(slot) = self.reachable_vehicle(index, id) {
-            if slot.pool() == crate::entity::BOATS {
-                self.interact_boat(index, slot);
+            if self.players[index].game_mode == GameMode::Spectator {
+                if self.entities.cargo(slot).kind.is_some() {
+                    self.open_vehicle(index, slot);
+                }
+            } else if slot.pool() == crate::entity::BOATS {
+                self.interact_boat(index, slot, hand);
             } else {
                 self.interact_cart(index, slot, hand);
             }
             return;
         }
-        if self.use_frame(index, id, hand) {
+        if self.use_frame(index, id, hand) || self.use_cushion(index, id, hand) {
             return;
         }
         if self.use_knot(index, id, false) {
             return;
         }
-        let Some(slot) = self.reachable_mob(index, id, 6.0) else {
+        let Some(slot) = self.reachable_mob(index, id) else {
             return;
         };
         let held = self.players[index]
@@ -1255,9 +1762,29 @@ impl Game {
                 },
             );
         };
-        if self.use_utility_on_mob(index, slot, hand, &held)
-            || self.lead_interaction(index, slot, hand)
-            || self.use_mount(index, slot, hand, &held)
+        let pos = self.entities.mob(slot).pos;
+        // Whatever the mob did about it has been heard by now.
+        let accepted = |game: &mut Self| {
+            let event = glowberry_data::game_event::ENTITY_INTERACT;
+            game.world.game_event(&game.rules, event, pos, false, None);
+        };
+        // A name tag or an egg leaves the lead on.
+        if self.use_utility_on_mob(index, slot, hand, &held) {
+            accepted(self);
+            interacted(self);
+            return;
+        }
+        // Taking something off a mob sends events of its own.
+        if self.lead_interaction(index, slot, hand) || self.shear_gear(index, slot, hand) {
+            interacted(self);
+            return;
+        }
+        let mount = self.use_mount(index, slot, hand, &held);
+        if mount == Some(false) {
+            interacted(self);
+            return;
+        }
+        if mount.is_some()
             || self.riding_interaction(index, slot, hand)
             || self.use_mob_item(index, slot, hand)
             || self.take_from_golem(index, slot, hand)
@@ -1265,6 +1792,7 @@ impl Game {
             || self.village_interaction(index, slot, hand, &held)
             || self.use_villager(index, slot, hand == Hand::Main)
         {
+            accepted(self);
             interacted(self);
             return;
         }
@@ -1273,46 +1801,57 @@ impl Game {
             Hand::Main => player.inventory.main_hand(),
             Hand::Off => player.inventory.off_hand(),
         };
-        if tool.item().name() == "minecraft:water_bucket"
+        if let Some(bucket) = self.entities.mob(slot).ty.hooks.bucket()
+            && tool.item().name() == bucket.empty_item()
             && let Some(stack) = vanilla::aquatic::catch(self.entities.mob(slot))
         {
             let mob = self.entities.mob(slot);
-            let bucket = mob.ty.hooks.swimmer.unwrap().bucket.unwrap();
-            let (id, leashed) = (mob.id, mob.flags.leashed());
-            self.entity_sound(bucket.fill, mob.pos, 1.0, 1.0);
+            let (id, pos, leashed) = (mob.id, mob.pos, mob.flags.leashed());
+            if !mob.flags.silent() {
+                self.entity_sound(bucket.fill, pos, 1.0, 1.0);
+            }
+            accepted(self);
             if leashed {
                 self.release_leads(id);
             }
             interacted(self);
             let gone = self.entities.remove_where(|_, other| other == slot);
             self.untrack_entities(&gone);
-            self.finish_bucket(index, hand, stack);
+            self.exchange_bucket(index, hand, stack);
             return;
         }
+        // The mob is having its turn, so nobody else in the pool can be asked about.
+        let stage = Stage::when(|| {
+            Stage::new(Cast {
+                user: Some(Who::Player(&self.players[index])),
+                players: &self.players,
+                ..Cast::default()
+            })
+            .with(tool)
+        });
         let mob = self.entities.mob_mut(slot);
         let Some(interaction) =
-            crate::loot::interact(&mut self.world, mob, tool.item(), &mut self.rng)
+            crate::loot::interact(&mut self.world, mob, tool.item(), &mut self.rng, stage)
         else {
-            if !tool.is_empty() {
-                self.feed_mob(index, slot, hand == Hand::Off, tool.item());
+            if !tool.is_empty() && self.feed_mob(index, slot, hand == Hand::Off, tool.item()) {
+                accepted(self);
             }
             return;
         };
-        let pos = mob.pos;
         if mob.data::<Golem>().is_some() {
             let event = match interaction.sound {
                 "minecraft:item.honeycomb.wax_on" => 3003,
                 "minecraft:item.axe.wax_off" => 3004,
                 _ => 3005,
             };
-            let mut level =
-                crate::block::BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             level.level_event(None, event, crate::entity::mob::block_at(pos), 0);
             let effects = level.effects;
             self.apply_effects(effects);
         }
         let (consume, tool_damage) = (interaction.consume, interaction.tool_damage);
         self.finish_mob_interaction(slot, interaction, 7);
+        accepted(self);
         let off_hand = hand == Hand::Off;
         if consume || tool_damage > 0 {
             self.players[index].statistics.used(held.item());
@@ -1333,6 +1872,13 @@ impl Game {
         let mob = self.entities.mob(slot);
         let mut pos = mob.pos;
         if let Some(shear) = result.shearing {
+            self.world.game_event(
+                &self.rules,
+                glowberry_data::game_event::SHEAR,
+                pos,
+                false,
+                None,
+            );
             pos[1] += shear.drop_height;
             if !mob.flags.silent() {
                 self.attached_sound(slot, result.sound, source, result.pitch, None);
@@ -1342,7 +1888,7 @@ impl Game {
                 self.convert_mob(slot, kind, false);
             }
         } else if !mob.flags.silent() {
-            let category = if mob.ty.hostile.is_some() { 5 } else { 6 };
+            let category = mob.sound_source();
             self.entity_sound_from(result.sound, pos, 1.0, result.pitch, category);
         }
         for stack in result.drops {
@@ -1363,13 +1909,17 @@ impl Game {
         self.spawn_aged_item(pos, vel, stack, BLOCK_DROP_DELAY, None, age);
     }
 
-    fn mob_sound(&mut self, slot: Slot, action: MobSound, volume: f32) {
+    pub(super) fn mob_sound(&mut self, slot: Slot, action: MobSound, volume: f32) {
         let mob = self.entities.mob(slot);
+        let range = mob
+            .pack_voice(action.key())
+            .and_then(|sound| sound.range)
+            .map_or_else(|| earshot(voice(mob, action, volume).0), f64::from);
         if mob.flags.silent()
             || !self
                 .players
                 .iter()
-                .any(|p| distance_squared(mob.pos, p.position) < 256.0)
+                .any(|p| distance_squared(mob.pos, p.position) < range * range)
         {
             return;
         }
@@ -1384,54 +1934,43 @@ impl Game {
         slot: Slot,
         action: MobSound,
         volume: f32,
-    ) -> Option<(&'static str, f32, f32, i32)> {
+    ) -> Option<(Noise<'static>, f32, f32, i32)> {
         let mob = self.entities.mob(slot);
-        let sound = mob
-            .ty
-            .hooks
-            .sound
-            .map_or_else(|| mob.ty.sounds.get(action), |select| select(mob, action));
-        if sound.is_empty() || mob.flags.silent() {
+        let sound = mob.pack_voice(action.key()).unwrap_or_else(|| {
+            let select = mob.ty.hooks.sound;
+            Noise::from(select.map_or_else(|| mob.ty.sounds.get(action), |by| by(mob, action)))
+        });
+        if sound.name.is_empty() || mob.flags.silent() {
             return None;
         }
-        let volume = if matches!(mob.ty.hooks.attack, Some(AttackGoal::Hop(_))) {
-            0.4 * cubes::size(mob) as f32
-        } else if !matches!(action, MobSound::Step) {
-            volume * mob.ty.hooks.voice_volume
-        } else {
-            volume
-        };
-        let pitch =
-            (self.rng.next_f32() - self.rng.next_f32()) * 0.2 + if mob.age < 0 { 1.5 } else { 1.0 };
-        let source = if mob.ty.hostile.is_some() { 5 } else { 6 };
+        let source = mob.sound_source();
+        if matches!(action, MobSound::Step) {
+            return Some((sound, volume, 1., source));
+        }
+        let (volume, base) = voice(mob, action, volume);
+        let pitch = (self.rng.next_f32() - self.rng.next_f32()) * 0.2 + base;
         Some((sound, volume, pitch, source))
     }
 
-    pub(super) fn entity_sound(&mut self, name: &str, pos: [f64; 3], volume: f32, pitch: f32) {
-        self.entity_sound_from(name, pos, volume, pitch, 6); // Neutral creatures.
+    pub(super) fn entity_sound<'a>(
+        &mut self,
+        noise: impl Into<Noise<'a>>,
+        pos: [f64; 3],
+        volume: f32,
+        pitch: f32,
+    ) {
+        self.entity_sound_from(noise, pos, volume, pitch, 6); // Neutral creatures.
     }
 
-    pub(super) fn entity_sound_from(
+    pub(super) fn entity_sound_from<'a>(
         &mut self,
-        name: &str,
+        noise: impl Into<Noise<'a>>,
         pos: [f64; 3],
         volume: f32,
         pitch: f32,
         source: i32,
     ) {
-        let Some(sound) = SoundEventId::from_name(name) else {
-            return;
-        };
-        self.broadcast_entity_sound(pos, 16.0, None, |seed| {
-            encode(&Sound {
-                sound,
-                source,
-                position: pos,
-                volume,
-                pitch,
-                seed,
-            })
-        });
+        self.body_sound(noise, pos, volume, pitch, source, None);
     }
 
     pub(super) fn broadcast_entity_sound(
@@ -1462,6 +2001,7 @@ impl Game {
             mob.head_yaw,
             mob.on_ground,
         );
+        let seated = mob.vehicle != 0;
         let angles = [yaw, pitch, head_yaw].map(pack_angle);
         let mut updates = SmallVec::<[Bytes; 4]>::new();
         // Hearts spawn after entity sync. The first pairing must precede the event.
@@ -1489,7 +2029,14 @@ impl Game {
         mob.sync.clear_boost_changed();
         let sync = &mut mob.sync;
         // Tracking starts at tick zero, before the first movement tick is counted.
-        if sync.urgent() || dirty || mob.ticks.saturating_sub(1).is_multiple_of(3) || !has_viewers {
+        if sync.urgent()
+            || dirty
+            || mob
+                .ticks
+                .saturating_sub(1)
+                .is_multiple_of(mob.ty.hooks.sync_every)
+            || !has_viewers
+        {
             let moving = distance_squared(sync.base, pos) >= 7.629_394_5e-6;
             let turning = angles[..2] != sync.angles[..2];
             if has_viewers {
@@ -1550,7 +2097,8 @@ impl Game {
                         head_yaw,
                     }));
                 }
-                if sync.urgent() || distance_squared(sync.velocity, velocity) > 1.0e-7 {
+                let drifts = !seated && distance_squared(sync.velocity, velocity) > 1.0e-7;
+                if sync.urgent() || drifts {
                     updates.push(encode(&play::SetEntityMotion {
                         entity_id: id,
                         velocity,
@@ -1638,6 +2186,7 @@ pub(super) fn pairing(mob: &Mob) -> SmallVec<[Bytes; 3]> {
             ],
         }));
     }
+    mob.saved_attributes(|packet| packets.push(packet));
     mob.effect_attributes(super::effects::AttributeUpdate::Join, |packet| {
         packets.push(packet)
     });
@@ -1660,20 +2209,38 @@ pub(super) fn custom_name(mob: &Mob) -> Option<Text> {
     ))
 }
 
+/// How loud it is and the pitch its voice varies around.
+fn voice(mob: &Mob, action: MobSound, volume: f32) -> (f32, f32) {
+    if matches!(action, MobSound::Step) {
+        return (volume, 1.);
+    }
+    let hooks = &mob.ty.hooks;
+    let (scale, pitch) = if mob.age < 0 {
+        hooks.young_voice.unwrap_or((hooks.voice_volume, 1.5))
+    } else {
+        (hooks.voice_volume, 1.)
+    };
+    let volume = if matches!(hooks.attack, Some(AttackGoal::Hop(_))) {
+        0.4 * cubes::size(mob) as f32
+    } else {
+        volume * scale
+    };
+    (volume, pitch)
+}
+
 fn metadata(mob: &Mob, full: bool) -> Bytes {
     let name = if full { custom_name(mob) } else { None };
     let particles = mob.effects.particles();
     let ageable = mob.ty.hostile.is_none()
-        && mob.ty.hooks.flight != Some(FlightGoal::Roost)
+        && !mob.ty.hooks.lifeless
+        && !mob.ty.hooks.flight.is_some_and(FlightGoal::ageless)
         && mob.data::<Golem>().is_none()
         && !matches!(
             mob.type_id.name(),
             "minecraft:iron_golem" | "minecraft:snow_golem"
         );
-    let glowing = mob
-        .extra
-        .as_ref()
-        .is_some_and(|v| v.bool("Glowing") == Some(true));
+    let saved = mob.extra.as_ref();
+    let extra = |key| saved.is_some_and(|extra| extra.bool(key) == Some(true));
     let mut values = Metadata::new();
     if (full || mob.sync.boost_changed())
         && let Some(duration) = super::riding::boost_duration(mob)
@@ -1737,7 +2304,8 @@ fn metadata(mob: &Mob, full: bool) -> Bytes {
             write(mob, &mut values);
         }
     }
-    if full || mob.ty.hostile.is_some() {
+    let fights = mob.ty.hostile.is_some() || mob.ty.hooks.snarls;
+    if (full || fights) && !mob.ty.hooks.lifeless {
         let left = mob.flags.left_handed();
         let flags =
             u8::from(mob.no_ai) | (u8::from(left) << 1) | (u8::from(mob.flags.aggressive()) << 2);
@@ -1747,7 +2315,10 @@ fn metadata(mob: &Mob, full: bool) -> Bytes {
         (
             play::ENTITY_SHARED_FLAGS,
             EntityData::Byte(
-                u8::from(mob.fire > 0) | mob.effects.shared_flags() | (u8::from(glowing) << 6),
+                u8::from(mob.fire > 0 || extra("HasVisualFire"))
+                    | mob.effects.shared_flags()
+                    | (u8::from(extra("Glowing")) << 6)
+                    | (u8::from(mob.gliding()) << 7),
             ),
         ),
         (
@@ -1822,13 +2393,18 @@ fn find_target(mob: &Mob, players: &[Player]) -> Option<Target> {
         .filter(|p| !p.vitals.is_dead() && p.game_mode != GameMode::Spectator)
         .filter_map(|p| {
             let distance = distance_squared(mob.pos, p.position);
-            if distance > 100.0 {
+            if distance > 100.0 && mob.extra.is_none() {
                 return None;
             }
             let tempted = mob.can_tempt()
                 && [p.inventory.main_hand(), p.inventory.off_hand()]
                     .into_iter()
-                    .any(|stack| !stack.is_empty() && mob.ty.tempts(stack.item()));
+                    .any(|stack| !stack.is_empty() && mob.ty.tempts(stack.item()))
+                && distance
+                    <= mob
+                        .registered_attribute("minecraft:tempt_range")
+                        .unwrap_or(10.)
+                        .powi(2);
             (tempted || distance <= 36.0).then(|| {
                 (
                     Target {
@@ -1853,6 +2429,11 @@ pub(super) fn distance_to_box(point: [f64; 3], bounds: Aabb) -> f64 {
     (0..3)
         .map(|i| (point[i] - point[i].clamp(bounds.min[i], bounds.max[i])).powi(2))
         .sum()
+}
+
+/// How far a sound carries. A loud one goes further.
+pub(super) fn earshot(volume: f32) -> f64 {
+    16. * f64::from(volume.max(1.))
 }
 
 pub(super) fn distance_squared(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -1931,6 +2512,19 @@ pub(super) fn equipment_attribute(
     }
 }
 
+/// How much of a push one piece of armour takes. `group` is its slot's number
+/// in the item component.
+pub(crate) fn armour_steadiness(stack: &ItemStack, group: i32) -> f64 {
+    f64::from(equipment_attribute(
+        stack,
+        "minecraft:knockback_resistance",
+        &[0, group, 8],
+        0.0,
+        f64::from(stack.item().knockback_resistance()),
+        1.0,
+    ))
+}
+
 pub(super) struct AttributeModifiers {
     additive: f64,
     relative: f64,
@@ -1992,34 +2586,93 @@ impl AttributeModifiers {
         let Some(replacement) = patch.get(ty) else {
             return false;
         };
-        let Some(Component::Other(ComponentValue::List(modifiers))) = replacement else {
-            return true;
-        };
-        let Some(attribute) = SyncedRegistry::get("minecraft:attribute")
-            .and_then(|r| r.id_of(attribute))
-            .or_else(|| {
-                StaticRegistry::get("minecraft:attribute").and_then(|r| r.id_of(attribute))
-            })
-        else {
-            return true;
-        };
-        for modifier in modifiers.iter() {
-            if let ComponentValue::Record(fields) = modifier
-                && let [
-                    ComponentValue::VarInt(id),
-                    _,
-                    ComponentValue::Double(bits),
-                    ComponentValue::VarInt(operation),
-                    ComponentValue::VarInt(slot),
-                    _,
-                ] = fields.as_ref()
-                && *id == attribute as i32
-                && groups.contains(slot)
-            {
-                self.add(*operation, f64::from_bits(*bits));
-            }
-        }
+        patched_modifiers(replacement, attribute, groups, |_, amount, operation| {
+            self.add(operation, amount);
+        });
         true
+    }
+}
+
+fn patched_modifiers<'a>(
+    replacement: Option<&'a Component>,
+    attribute: &str,
+    groups: &[i32],
+    mut each: impl FnMut(&'a str, f64, i32),
+) {
+    let Some(Component::Other(ComponentValue::List(modifiers))) = replacement else {
+        return;
+    };
+    let Some(attribute) = SyncedRegistry::get("minecraft:attribute")
+        .and_then(|r| r.id_of(attribute))
+        .or_else(|| StaticRegistry::get("minecraft:attribute").and_then(|r| r.id_of(attribute)))
+    else {
+        return;
+    };
+    for modifier in modifiers.iter() {
+        if let ComponentValue::Record(fields) = modifier
+            && let [
+                ComponentValue::VarInt(id),
+                ComponentValue::String(name),
+                ComponentValue::Double(bits),
+                ComponentValue::VarInt(operation),
+                ComponentValue::VarInt(slot),
+                _,
+            ] = fields.as_ref()
+            && *id == attribute as i32
+            && groups.contains(slot)
+        {
+            each(name, f64::from_bits(*bits), *operation);
+        }
+    }
+}
+
+/// The modifiers a stack gives whoever has it in a network equipment slot,
+/// by id. This reads the item report, so it is for commands and for the few
+/// attributes one has changed.
+pub(super) fn stack_modifiers(
+    stack: &ItemStack,
+    slot: usize,
+    attribute: &str,
+    mut each: impl FnMut(String, f64, i32),
+) {
+    const GROUPS: [&str; 11] = [
+        "any", "mainhand", "offhand", "hand", "feet", "legs", "chest", "head", "armor", "body",
+        "saddle",
+    ];
+    let groups: &[i32] = match slot {
+        0 => &[0, 1, 3],
+        1 => &[0, 2, 3],
+        2 => &[0, 4, 8],
+        3 => &[0, 5, 8],
+        4 => &[0, 6, 8],
+        5 => &[0, 7, 8],
+        6 => &[0, 9],
+        _ => &[0, 10],
+    };
+    let ty = ComponentType::from_name("minecraft:attribute_modifiers").unwrap();
+    if let Some(replacement) = stack.patch().and_then(|patch| patch.get(ty)) {
+        return patched_modifiers(replacement, attribute, groups, |id, amount, operation| {
+            each(id.to_owned(), amount, operation);
+        });
+    }
+    let Some(list) = stack
+        .item()
+        .default_component("minecraft:attribute_modifiers")
+    else {
+        return;
+    };
+    for entry in list.as_array().into_iter().flatten() {
+        let group = entry["slot"].as_str().unwrap_or("any");
+        let operation = crate::entity::attributes::OPERATIONS
+            .iter()
+            .position(|&name| entry["operation"] == name);
+        if entry["type"] == attribute
+            && groups.iter().any(|&at| GROUPS[at as usize] == group)
+            && let Some(operation) = operation
+            && let (Some(id), Some(amount)) = (entry["id"].as_str(), entry["amount"].as_f64())
+        {
+            each(id.to_owned(), amount, operation as i32);
+        }
     }
 }
 
@@ -2106,6 +2759,101 @@ mod tests {
         for (age, baby) in [(-24_000, 1), (0, 0)] {
             calf.set_age(age);
             assert!(metadata(&calf, false).ends_with(&[16, 8, baby, 0xff]));
+        }
+    }
+    /// As vanilla does, whatever it drops leaves its body at once and the
+    /// rest stays on until it is gone.
+    #[test]
+    fn a_dying_mob_wears_only_what_it_kept() {
+        use crate::game::entity_chunks::tests::{TestWorld, load, open_game};
+        use crate::world::chunk::ChunkPos;
+        use glowberry_nbt::{Compound, Tag};
+
+        // One that fights and one that doesn't.
+        for kind in ["minecraft:zombie", "minecraft:pig"] {
+            let dir = TestWorld(
+                std::env::temp_dir().join(format!("glowberry-shed-{}", uuid::Uuid::new_v4())),
+            );
+            let mut game = open_game(&dir.0);
+            load(&mut game, ChunkPos { x: 0, z: 0 });
+            let gear = |id: &str| Tag::compound(Compound::new().with("id", id).with("count", 1));
+            let data = Compound::new()
+                .with("NoAI", true)
+                .with(
+                    "equipment",
+                    Compound::new()
+                        .with("head", gear("minecraft:golden_helmet"))
+                        .with("chest", gear("minecraft:iron_chestplate")),
+                )
+                .with(
+                    "drop_chances",
+                    Compound::new().with("head", 2_f32).with("chest", 0_f32),
+                );
+            let mob = game.summon(kind, [8.5, -60., 8.5], data).unwrap();
+            game.damage_mob(mob, 100., "minecraft:generic", None, 0, false);
+            game.tick_entities();
+
+            let slot = game.entities.mob_slots().next().unwrap();
+            let mob = game.entities.mob(slot);
+            assert!(mob.health <= 0.);
+            let worn = mob.equipped().map(|(slot, ..)| slot).collect::<Vec<_>>();
+            assert_eq!(worn, [4]);
+            assert_eq!(mob.equipment_drop_chance("head"), 2.);
+            let shown = encode(&play::SetEquipment {
+                entity_id: mob.id,
+                slots: &[(4, mob.equipment("chest"))],
+            });
+            assert!(pairing(mob).contains(&shown));
+
+            // A save leaves the body out, so the helmet on the ground is the only
+            // one there is.
+            game.shutdown();
+            let mut game = open_game(&dir.0);
+            load(&mut game, ChunkPos { x: 0, z: 0 });
+            let items = game.entities.slots().map(|slot| game.entities.item(slot));
+            let items = items.map(|item| item.stack.item().name().to_owned());
+            let gear = items
+                .filter(|name| name.contains("golden_") || name.contains("iron_"))
+                .collect::<Vec<_>>();
+            assert_eq!(gear, ["minecraft:golden_helmet"]);
+            assert_eq!(game.entities.mob_slots().count(), 0);
+            game.shutdown();
+        }
+    }
+
+    /// The young of a mob that grows up keep even what is sure to drop.
+    #[test]
+    fn only_mobs_that_grow_up_are_too_young_to_drop_their_gear() {
+        use glowberry_nbt::{Compound, Tag};
+
+        for (kind, drops) in [
+            ("pig", false),
+            ("hoglin", false),
+            ("strider", false),
+            ("zombie", true),
+            ("piglin", true),
+        ] {
+            let mut mob = Mob::new(test_type(kind), 1, [0.; 3]);
+            let gem = Compound::new()
+                .with("id", "minecraft:diamond")
+                .with("count", 1);
+            let extra = Compound::new()
+                .with(
+                    "equipment",
+                    Compound::new().with("offhand", Tag::compound(gem)),
+                )
+                .with("drop_chances", Compound::new().with("offhand", 2_f32));
+            mob.extra = Some(std::sync::Arc::new(extra));
+            mob.set_age(-24_000);
+            let mut rng = crate::rng::Rng::seeded(1);
+            let left = loot::mob_equipment_drops(&mob, 0., &mut rng);
+            assert_eq!(!left.is_empty(), drops, "{kind}");
+            mob.set_age(0);
+            assert_eq!(
+                loot::mob_equipment_drops(&mob, 0., &mut rng).len(),
+                1,
+                "{kind}"
+            );
         }
     }
 }

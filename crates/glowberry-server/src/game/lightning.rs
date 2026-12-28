@@ -13,9 +13,9 @@ use glowberry_protocol::{
 use glowberry_terrain::random::{Legacy, Rng};
 use smallvec::SmallVec;
 
-use super::{Game, redstone::Present};
+use super::{Game, fixtures::Force};
 use crate::{
-    block::{BlockWorld, Precipitation, burning_at, flags, relative, strike_rod},
+    block::{Precipitation, burning_at, flags, relative, strike_rod},
     entity::{
         ITEMS, ORBS, Slot, intersects,
         mob::{
@@ -204,10 +204,17 @@ impl Game {
                 {
                     bolt.fires += self.flash(pos, Some(&mut bolt.random));
                 }
+                self.world.game_event(
+                    &self.rules,
+                    glowberry_data::game_event::LIGHTNING_STRIKE,
+                    bolt.position,
+                    false,
+                    None,
+                );
                 let [x, y, z] = bolt.position;
                 let base = block_at([x, y - 1.0e-6, z]);
                 let state = self.world.block(base);
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                let mut level = blocks!(self);
                 if tags::block::LIGHTNING_RODS.contains(state.block().0) {
                     strike_rod(&mut level, base, state);
                 }
@@ -299,6 +306,10 @@ impl Game {
                 _ if slot.is_mob() => {
                     self.strike_mob(slot, first);
                 }
+                _ if slot.is_fixture() => {
+                    let blow = self.blow_by(None, Force::Hit);
+                    self.knock(slot, blow);
+                }
                 _ => {}
             }
         }
@@ -375,12 +386,7 @@ impl Game {
     }
 
     fn flash(&mut self, pos: BlockPos, scatter: Option<&mut Legacy>) -> u8 {
-        let view = Present {
-            entities: &self.entities,
-            players: &self.players,
-        };
-        let mut level =
-            BlockWorld::new(&mut self.world, &self.rules, &mut self.changes).with_entities(&view);
+        let mut level = blocks!(self);
         if !level.can_spread_fire(pos) {
             return 0;
         }

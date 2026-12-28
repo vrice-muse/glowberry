@@ -15,7 +15,7 @@ use glowberry_anvil::{
     ChunkData, Compression, GameRules, RegionStorage, RuleValue, WeatherData, WorldClocks,
     gamerules::find_rule,
 };
-use glowberry_data::{ItemId, block};
+use glowberry_data::{ItemId, block, property::SulfurVentPhase};
 use glowberry_protocol::{item::ItemStack, packets::block::BlockPos};
 
 use super::{
@@ -26,10 +26,11 @@ use super::{
     portals::Portals,
     scheduled::Kind,
     tests::{load_all, temp_world},
+    wait::Wait,
 };
 use crate::{
     block_entity::{
-        BlockEntityData, StorageBlockEntity, StorageKind,
+        BlockEntityData, StorageBlockEntity, StorageKind, TickerKind,
         furnace::{Furnace, FurnaceKind},
     },
     config::{Config, LevelType},
@@ -60,11 +61,11 @@ fn there(pos: ChunkPos) -> BlockPos {
     BlockPos::new(pos.x * 16 + 9, -50, 9)
 }
 
+#[track_caller]
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
-    let start = Instant::now();
+    let wait = Wait::new(what);
     while !done() {
-        assert!(start.elapsed() < Duration::from_secs(60), "{what}");
-        std::thread::sleep(Duration::from_millis(2));
+        wait.on_thread();
     }
 }
 
@@ -228,7 +229,7 @@ fn a_stalled_io_thread_never_holds_the_game_up() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "embedded")]
+#[cfg(any(test, feature = "embedded"))]
 #[test]
 fn embedded_flush_pumps_copies_past_the_byte_limit() {
     use super::embedded::Files;
@@ -352,7 +353,7 @@ fn a_save_leaves_the_portal_list_to_the_io_thread() {
     drop(resume);
     stopping.join().unwrap();
 
-    let portals = Portals::read(&dir, Dimension::Overworld);
+    let portals = Portals::read(&dir, Dimension::Overworld, |_| {});
     for pos in [here(ORIGIN), there(ORIGIN)] {
         assert_eq!(portals.nearest(pos, 0), Some(pos));
     }
@@ -666,6 +667,45 @@ fn occupied_hives_and_playing_jukeboxes_keep_the_paced_save_clock() {
     assert_eq!(clocks(), (59, 33));
     world.shutdown();
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// The seconds left go by without touching the chunk, but the next save still
+/// has to write them.
+#[test]
+fn a_springs_clock_is_saved_each_time() {
+    for spring in [SulfurVentPhase::Dormant, SulfurVentPhase::Erupting] {
+        let dir = temp_world("save-spring");
+        let mut world = World::open(&flat(&dir)).unwrap();
+        load_all(&mut world, &[ORIGIN]);
+        let pos = here(ORIGIN);
+        world.set_block(pos, block::POTENT_SULFUR);
+        while world.game_time() % 20 != 0 {
+            world.tick();
+        }
+        assert!(!world.count_down(pos, spring, Some(4)));
+        let left = |world: &World| {
+            let data = &world.block_entity(pos).unwrap().data;
+            (data.save_nbt(pos, world.game_time())).int("countdown")
+        };
+        let start = left(&world).unwrap();
+        world.begin_save();
+        finish_save(&mut world);
+        assert!(!world.chunks[&ORIGIN].is_unsaved(world.game_time()));
+        for second in 1..=2 {
+            for _ in 0..20 {
+                world.tick();
+            }
+            assert!(!world.count_down(pos, spring, Some(4)));
+            assert_eq!(left(&world), Some(start - second));
+        }
+        world.shutdown();
+
+        let mut world = World::open(&flat(&dir)).unwrap();
+        load_all(&mut world, &[ORIGIN]);
+        assert_eq!(left(&world), Some(start - 2));
+        world.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 /// A waiting cooldown advances with the game clock. A paced save still
@@ -1600,4 +1640,206 @@ fn imported_lodestones_are_checked_without_loading_the_chunk() {
         assert_eq!(world.loaded_chunks(), 0);
     }
     world.shutdown();
+}
+
+/// A spawner, a trial spawner and a vault in one chunk, by position.
+fn place_tickers(world: &mut World) -> [(BlockPos, TickerKind); 3] {
+    let placed = [
+        (block::SPAWNER, TickerKind::Spawner),
+        (block::TRIAL_SPAWNER, TickerKind::TrialSpawner),
+        (block::VAULT, TickerKind::Vault),
+    ];
+    let mut x = 3;
+    placed.map(|(state, kind)| {
+        x += 2;
+        let pos = BlockPos::new(x, -50, 3);
+        world.set_block(pos, state);
+        if kind == TickerKind::Spawner {
+            let nbt = glowberry_nbt::Compound::new().with("id", "minecraft:mob_spawner");
+            world.set_block_entity(pos, BlockEntityData::from_nbt(Box::new(nbt)));
+        }
+        (pos, kind)
+    })
+}
+
+#[test]
+fn a_chunk_back_before_the_next_tick_lists_its_spawners_and_vaults_once() {
+    let dir = temp_world("save-tickers");
+    let mut world = World::open(&flat(&dir)).unwrap();
+    load_all(&mut world, &[ORIGIN]);
+    let placed = place_tickers(&mut world);
+    world.unload_unless(|_| false);
+    load_all(&mut world, &[ORIGIN]);
+    let mut listed = world.nbt_ticker_positions();
+    listed.sort_by_key(|(pos, _)| pos.x);
+    assert_eq!(listed, placed);
+    world.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quiet_ticker_notes_neither_copy_nor_dirty_a_chunk() {
+    let dir = temp_world("save-quiet-notes");
+    let mut world = World::open(&flat(&dir)).unwrap();
+    load_all(&mut world, &[ORIGIN]);
+    let [.., (vault, kind)] = place_tickers(&mut world);
+    world.begin_save();
+    assert!(world.ticker_nbt_quietly(vault, kind).is_none());
+    assert_eq!(world.chunks.early_copies(), 0);
+    finish_save(&mut world);
+    world
+        .ticker_nbt_quietly(vault, kind)
+        .unwrap()
+        .insert("note", 1);
+    assert!(!world.chunks[&ORIGIN].is_unsaved(world.game_time()));
+    world.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn closing_releases_a_lock_even_if_a_child_inherited_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = super::lock(dir.path()).unwrap();
+    let _child = lock.0.try_clone().unwrap();
+    drop(lock);
+    super::lock(dir.path()).unwrap();
+}
+
+#[test]
+fn unreadable_world_files_are_copied_once_at_first_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        inline_io: true,
+        ..flat(dir.path())
+    };
+    World::open(&config).unwrap().shutdown();
+    let folder = Dimension::Overworld.folder(dir.path());
+    let paths = [
+        dir.path().join("data/minecraft/game_rules.dat"),
+        dir.path().join("data/minecraft/world_clocks.dat"),
+        dir.path().join("data/minecraft/weather.dat"),
+        folder.join("data/glowberry/portals.dat"),
+        folder.join(super::claims::FILE),
+        folder.join(super::lodestones::FILE),
+    ];
+    for path in &paths {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"damaged").unwrap();
+    }
+    let mut world = World::open(&config).unwrap();
+    for path in &paths {
+        assert!(!path.with_extension("dat.unreadable-1").exists());
+    }
+    world.add_test_chunk(ORIGIN, 0);
+    world.set_block(here(ORIGIN), block::NETHER_PORTAL);
+    world.set_block(there(ORIGIN), block::LODESTONE);
+    world.save_claims(vec![[1, 2]]);
+    world.begin_save();
+    world.save_level_files();
+    world.shutdown();
+    for path in &paths {
+        assert_ne!(fs::read(path).unwrap(), b"damaged");
+        assert_eq!(
+            fs::read(path.with_extension("dat.unreadable-1")).unwrap(),
+            b"damaged",
+            "{path:?}"
+        );
+        assert!(!path.with_extension("dat.unreadable-2").exists());
+    }
+}
+
+#[test]
+fn a_failed_copy_keeps_the_unreadable_weather_file_guarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        inline_io: true,
+        ..flat(dir.path())
+    };
+    World::open(&config).unwrap().shutdown();
+    let path = dir.path().join("data/minecraft/weather.dat");
+    let target = dir.path().join("broken");
+    fs::create_dir(&target).unwrap();
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let mut world = World::open(&config).unwrap();
+    world.save_level_files();
+    world.flush_save().recv().unwrap();
+    assert_eq!(fs::read_link(&path).unwrap(), target);
+    fs::remove_dir(&target).unwrap();
+    fs::write(&target, b"original").unwrap();
+    world.shutdown();
+    assert_eq!(
+        fs::read(path.with_added_extension("unreadable-1")).unwrap(),
+        b"original"
+    );
+    assert!(WeatherData::read(dir.path()).unwrap().is_some());
+}
+
+#[test]
+fn invalid_portal_data_is_kept_even_when_the_nbt_decodes() {
+    use glowberry_nbt::{Compound, Tag};
+    for root in [
+        Tag::string("invalid"),
+        Tag::compound(Compound::new()),
+        Tag::compound(Compound::new().with("blocks", 3)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            inline_io: true,
+            ..flat(dir.path())
+        };
+        World::open(&config).unwrap().shutdown();
+        let path = Dimension::Overworld
+            .folder(dir.path())
+            .join(super::portals::FILE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        glowberry_nbt::write_disk_gzip(&mut bytes, "", &root).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        let mut world = World::open(&config).unwrap();
+        world.add_test_chunk(ORIGIN, 0);
+        world.set_block(here(ORIGIN), block::NETHER_PORTAL);
+        world.shutdown();
+        assert_eq!(
+            fs::read(path.with_added_extension("unreadable-1")).unwrap(),
+            bytes
+        );
+        assert_ne!(fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn unreadable_tickets_and_raids_wait_for_the_first_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        inline_io: true,
+        ..flat(dir.path())
+    };
+    World::open(&config).unwrap().shutdown();
+    let folder = Dimension::Overworld.folder(dir.path());
+    let paths = [
+        folder.join(super::forced::FILE),
+        folder.join(super::raids::FILE),
+    ];
+    for path in &paths {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"damaged").unwrap();
+    }
+    let mut world = World::open(&config).unwrap();
+    world.begin_save();
+    world.flush_save().recv().unwrap();
+    for path in &paths {
+        assert!(!path.with_added_extension("unreadable-1").exists());
+        assert_eq!(fs::read(path).unwrap(), b"damaged");
+    }
+    world.forced.set(ORIGIN, true);
+    world.raids.tick();
+    world.shutdown();
+    for path in &paths {
+        assert_eq!(
+            fs::read(path.with_added_extension("unreadable-1")).unwrap(),
+            b"damaged"
+        );
+        assert_ne!(fs::read(path).unwrap(), b"damaged");
+    }
 }

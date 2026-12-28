@@ -9,7 +9,7 @@ use glowberry_nbt::Tag;
 use std::sync::Arc;
 
 pub(in crate::game) fn egg_data(stack: &ItemStack) -> Option<(EntityTypeId, Compound)> {
-    match enchanting::component(stack, "minecraft:entity_data") {
+    let (kind, mut data) = match enchanting::component(stack, "minecraft:entity_data") {
         Some(Some(Component::EntityData(entity))) => Some((
             EntityTypeId(entity.kind.try_into().ok()?),
             entity.data.as_compound().clone(),
@@ -22,10 +22,28 @@ pub(in crate::game) fn egg_data(stack: &ItemStack) -> Option<(EntityTypeId, Comp
             ))
         }
         _ => None,
+    }?;
+    if let Some(patch) = stack.patch() {
+        for (ty, value) in patch.added() {
+            let Some((mob, field @ ("variant" | "sound_variant"))) = ty.name().rsplit_once('/')
+            else {
+                continue;
+            };
+            if mob == kind.name()
+                && let Component::Other(glowberry_protocol::item::ComponentValue::VarInt(id)) =
+                    value
+                && let Some(registry) =
+                    glowberry_data::SyncedRegistry::get(&format!("{mob}_{field}"))
+                && let Some(&name) = registry.entries.get(*id as usize)
+            {
+                data.insert(field, name);
+            }
+        }
     }
+    Some((kind, data))
 }
 
-fn name(stack: &ItemStack) -> Option<&Tag> {
+pub(in crate::game) fn name(stack: &ItemStack) -> Option<&Tag> {
     match enchanting::component(stack, "minecraft:custom_name") {
         Some(Some(Component::Text(name))) => Some(name),
         _ => None,
@@ -60,10 +78,32 @@ impl Game {
             return false;
         }
         match self.rules.item_action(held.item()) {
+            Some(ItemAction::ToggleGrowth) => {
+                let mob = self.entities.mob_mut(slot);
+                if !mob.toggle_growth() {
+                    return false;
+                }
+                let locked = mob.flags.age_locked();
+                let pos = mob.pos.map(|v| v.floor() + 0.5);
+                let sound = if locked {
+                    "minecraft:item.golden_dandelion.use"
+                } else {
+                    "minecraft:item.golden_dandelion.unuse"
+                };
+                let id = mob.id;
+                self.broadcast_entity(
+                    id,
+                    encode(&play::SetEntityData {
+                        entity_id: id,
+                        values: &[(play::MOB_AGE_LOCKED, EntityData::Bool(locked))],
+                    }),
+                );
+                self.entity_sound_from(sound, pos, 1., 1., play::SoundSource::Players as i32);
+            }
             Some(ItemAction::NameTag) => {
                 let Some(text) = name(held) else { return false };
                 let mob = self.entities.mob_mut(slot);
-                rename(mob, text, true);
+                rename(mob, text, !mob.ty.hooks.lifeless);
                 let id = mob.id;
                 let name = custom_name(mob);
                 if mob.ty.hooks.boss_bar.is_some() {
@@ -86,10 +126,13 @@ impl Game {
                     return false;
                 };
                 let parent = self.entities.mob(slot);
-                if parent.type_id != kind {
+                if parent.type_id != kind || parent.ty.hooks.no_young {
                     return false;
                 }
                 let ty = self.world.mob_registry().get(kind).unwrap();
+                if !ty.can_hatch(self.world.difficulty()) {
+                    return false;
+                }
                 let mut child = Mob::new(ty, crate::host::uuid().as_u128(), parent.pos);
                 if let Some(breeding) = &parent.ty.breeding {
                     let biome = self.world.biome(parent.pos.map(|v| v.floor() as i32));
@@ -106,9 +149,14 @@ impl Game {
                 if let Some(text) = name(held) {
                     rename(&mut child, text, false);
                 }
+                if let Some(raised) = child.ty.hooks.raised {
+                    raised(&mut child, self.players[index].uuid.as_u128());
+                }
                 self.add_bred_mob(child);
             }
-            None => return false,
+            _ => {
+                return false;
+            }
         }
         self.spend_utility(index, hand);
         true
@@ -124,7 +172,7 @@ impl Game {
     ) {
         let p = &self.players[index];
         let held = p.inventory.slot(hand_slot(p, hand));
-        if !p.game_mode.may_build() || p.vitals.is_dead() || p.cooldowns.blocks(held) {
+        if !p.can_place(&self.world, hit, held) || p.vitals.is_dead() || p.cooldowns.blocks(held) {
             return;
         }
         let held = held.clone();
@@ -155,11 +203,13 @@ impl Game {
             return false;
         };
         if state.block() == blocks::TRIAL_SPAWNER.block() {
-            // Both trial configurations need updating together. Neither is modelled yet.
-            return false;
+            return face.is_some() && self.change_trial_spawner(hit, kind);
         }
         if face.is_some() && state == blocks::SPAWNER {
             return self.change_spawner(hit, kind);
+        }
+        if !ty.can_hatch(self.world.difficulty()) {
+            return false;
         }
         let pos = match face {
             None if ![blocks::WATER, blocks::LAVA].contains(&state) => return false,
@@ -195,6 +245,12 @@ impl Game {
             at[1] += 1. + physics::collide(&self.world, &bounds, [0., drop, 0.]).delta[1];
         }
 
+        if let Some(key) = ty.hooks().egg_colour
+            && let Some(Some(Component::Other(ComponentValue::VarInt(colour)))) =
+                enchanting::component(held, key)
+        {
+            data.insert("Color", *colour as i8);
+        }
         let named = data.contains("CustomName");
         let yaw = self.rng.next_f32() * 360. - 180.;
         let slot = if data.is_empty() {
@@ -202,7 +258,7 @@ impl Game {
         } else {
             data.remove("UUID");
             data.remove("Passengers");
-            if !data.contains("Rotation") {
+            if ty.hooks().anchored.is_none() && !data.contains("Rotation") {
                 data.insert("Rotation", vec![Tag::Float(yaw), Tag::Float(0.)]);
             }
             let Ok(slot) = self.summon(kind.name(), at, data) else {
@@ -210,6 +266,15 @@ impl Game {
             };
             slot
         };
+        // From the middle of the block, whatever stands in it.
+        let heard = self.entities.mob(slot).pos.map(|axis| axis.floor() + 0.5);
+        self.world.game_event(
+            &self.rules,
+            glowberry_data::game_event::ENTITY_PLACE,
+            heard,
+            false,
+            None,
+        );
         if !named && let Some(text) = name(held) {
             rename(self.entities.mob_mut(slot), text, false);
         }

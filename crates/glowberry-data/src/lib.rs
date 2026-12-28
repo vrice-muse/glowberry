@@ -5,29 +5,38 @@
 
 mod bake;
 mod block_data;
+pub mod definitions;
+mod generation;
 pub mod loot;
 mod mining;
 pub mod packs;
 mod properties;
 pub mod recipe_book;
 pub mod recipes;
+pub mod registries;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod reload;
 mod resource_hash;
 pub mod spawns;
 #[cfg(test)]
 mod tests;
 pub mod villagers;
 
-pub use bake::{DeathMessage, IMAGE, advancements, brewing, name_translation, transform};
+pub use bake::{
+    DeathMessage, IMAGE, TestInfo, advancements, archetypes, brewing, game_tests, name_translation,
+    test_info, transform, trial_spawner,
+};
 pub use block_data::{
     Aabb, BlockData, BlockEntityTypeId, BlockId, BlockStateData, Blocking, DamageReduction,
     EntityTypeId, EquipmentSlot, FireProperties, FluidId, FluidState, Instrument, ItemData, ItemId,
     MeleeData, PistonResponse, ShapeId, SoundEventId, SoundGroup, SoundGroupId, Spear, ToolBlocks,
     ToolData, ToolRule,
 };
-pub use mining::{
-    MiningModifiers, destroy_progress_per_tick, destroy_progress_with_attributes, mining_time_ticks,
-};
+use generation::{RegistryTags, Tag};
+pub use generation::{TagKey, swaps};
+pub use mining::{MiningModifiers, destroy_progress_with_attributes};
 pub use properties::{ParseBlockStateError, Property, PropertyValue, property};
+pub use registries::SyncedRegistry;
 
 /// A block state's global id, as used in the global palette and on the wire.
 #[derive(
@@ -95,42 +104,98 @@ pub fn potion_effects(potion: u16) -> &'static [(u8, u16, u8)] {
     &POTION_EFFECTS[usize::from(start)..usize::from(end)]
 }
 
-/// A data-driven registry the client receives during configuration.
-#[derive(Debug)]
-pub struct SyncedRegistry {
-    pub name: &'static str,
-    /// Sorted entry names. An entry's network id is its index.
-    pub entries: &'static [&'static str],
-    /// Where its entries start in the data image's table of entry contents.
-    first: usize,
-}
-
-impl SyncedRegistry {
-    /// An entry's full contents as network NBT, for clients without the
-    /// vanilla data pack. Read from the data image.
-    pub fn entry_nbt(&self, index: usize) -> &'static [u8] {
-        assert!(
-            index < self.entries.len(),
-            "{} has no entry {index}",
-            self.name
-        );
-        let content = bake::content();
-        content.slice(content.slice(content.registry_nbt)[self.first + index])
-    }
-
-    pub fn get(name: &str) -> Option<&'static Self> {
-        SYNCED_REGISTRIES.iter().find(|r| r.name == name)
-    }
-
-    pub fn id_of(&self, entry: &str) -> Option<u32> {
-        self.entries.binary_search(&entry).ok().map(|i| i as u32)
-    }
-}
-
 /// Width and height in blocks, indexed by the synced painting variant id.
 pub fn painting_sizes() -> &'static [[u8; 2]] {
     let data = bake::content();
     data.slice(data.paintings)
+}
+
+/// Metadata for a timeline entry in `minecraft:timeline`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimelineInfo {
+    pub id: &'static str,
+    pub clock_id: u32,
+    pub period_ticks: Option<u32>,
+}
+
+/// A named time marker belonging to a timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeMarkerInfo {
+    pub id: &'static str,
+    pub ticks: u32,
+    pub period_ticks: Option<u32>,
+    pub show_in_commands: bool,
+}
+
+/// All registered world clock ids, indexed by their network id.
+pub fn world_clocks() -> &'static [&'static str] {
+    SyncedRegistry::get("minecraft:world_clock")
+        .expect("vanilla has world clocks")
+        .entries
+}
+
+/// Looks up a world clock's registry index by full id (e.g. `minecraft:overworld`).
+pub fn world_clock_id(id: &str) -> Option<u32> {
+    SyncedRegistry::get("minecraft:world_clock")?.id_of(id)
+}
+
+/// Looks up a timeline's metadata by full id (e.g. `minecraft:day`).
+pub fn timeline(id: &str) -> Option<TimelineInfo> {
+    let reg = SyncedRegistry::get("minecraft:timeline")?;
+    let index = reg.id_of(id)? as usize;
+    let data = bake::content();
+    let record = data.slice(data.timelines)[index];
+    Some(TimelineInfo {
+        id: reg.entries[index],
+        clock_id: record.clock,
+        period_ticks: std::num::NonZeroU32::new(record.period_ticks).map(u32::from),
+    })
+}
+
+/// Iterates the timeline ids that track `clock_id`.
+pub fn clock_timelines(clock_id: u32) -> impl Iterator<Item = &'static str> {
+    let reg = SyncedRegistry::get("minecraft:timeline").expect("vanilla has timelines");
+    let data = bake::content();
+    let records = data.slice(data.timelines);
+    reg.entries
+        .iter()
+        .enumerate()
+        .filter_map(move |(i, &id)| (records[i].clock == clock_id).then_some(id))
+}
+
+/// Finds a time marker by full id on any timeline bound to `clock_id`.
+pub fn find_time_marker(clock_id: u32, marker_id: &str) -> Option<TimeMarkerInfo> {
+    let data = bake::content();
+    for record in data.slice(data.timelines) {
+        if record.clock != clock_id {
+            continue;
+        }
+        let markers = data.slice(record.markers);
+        if let Ok(idx) = markers.binary_search_by_key(&marker_id, |m| data.str(m.id)) {
+            let marker = markers[idx];
+            return Some(TimeMarkerInfo {
+                id: data.str(marker.id),
+                ticks: marker.ticks,
+                period_ticks: std::num::NonZeroU32::new(record.period_ticks).map(u32::from),
+                show_in_commands: marker.show_in_commands != 0,
+            });
+        }
+    }
+    None
+}
+
+/// Iterates command-visible time marker ids on all timelines bound to `clock_id`.
+pub fn command_time_markers(clock_id: u32) -> impl Iterator<Item = &'static str> {
+    let data = bake::content();
+    data.slice(data.timelines)
+        .iter()
+        .filter(move |record| record.clock == clock_id)
+        .flat_map(move |record| {
+            data.slice(record.markers)
+                .iter()
+                .filter(|m| m.show_in_commands != 0)
+                .map(move |m| data.str(m.id))
+        })
 }
 
 /// Index in the same registry clients use for damage events.
@@ -183,6 +248,13 @@ impl DamageKind {
         )
     }
 
+    /// What others hear when this hurts a player.
+    pub fn player_hurt_sound(self) -> &'static str {
+        let data = bake::content();
+        let record = data.slice(data.damage)[usize::from(self.index())];
+        bake::HURT_SOUNDS[usize::from(record.effect)]
+    }
+
     pub fn scales(self, mob: bool) -> bool {
         let data = bake::content();
         let record = data.slice(data.damage)[usize::from(self.index())];
@@ -192,12 +264,6 @@ impl DamageKind {
             bake::Scaling::Never => false,
         }
     }
-}
-
-/// Every tag of one registry, flattened to entry ids and sorted by name.
-struct RegistryTags {
-    registry: &'static str,
-    tags: &'static [Tag],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -219,118 +285,6 @@ impl BiomeClimate {
     }
 }
 
-/// Where a tag's name and members sit in the shared tables. Offsets, not
-/// slices: three slices a tag would be as many relocations, which the loader
-/// writes at startup whether or not the tag is ever read.
-struct Tag {
-    name: u32,
-    name_len: u16,
-    len: u16,
-    /// The members in vanilla's order.
-    ordered: u32,
-    /// The same members ascending. The same offset when the orders agree.
-    sorted: u32,
-}
-
-impl Tag {
-    fn name(&self) -> &'static str {
-        let start = self.name as usize;
-        &TAG_NAMES[start..start + usize::from(self.name_len)]
-    }
-
-    #[inline]
-    fn members(&self, start: u32) -> &'static [u16] {
-        let start = start as usize;
-        &TAG_MEMBERS[start..start + usize::from(self.len)]
-    }
-}
-
-/// A tag of one registry. Readers hold the key, never the members: what the
-/// key leads to is looked up on each read, so nothing is left holding a list
-/// that a data pack could replace. Vanilla's tags have consts in [`tags`];
-/// [`TagKey::lookup`] is for names that arrive in data or commands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TagKey {
-    registry: u8,
-    index: u16,
-}
-
-impl TagKey {
-    const fn new(registry: u8, index: u16) -> Self {
-        Self { registry, index }
-    }
-
-    /// Finds a tag by its registry and its name, without the `#`.
-    pub fn lookup(registry: &str, name: &str) -> Option<Self> {
-        let (registry_index, tags) = TAGS
-            .iter()
-            .enumerate()
-            .find(|(_, tags)| tags.registry == registry)?;
-        let index = tags
-            .tags
-            .binary_search_by(|tag| tag.name().cmp(name))
-            .ok()?;
-        Some(Self::new(registry_index as u8, index as u16))
-    }
-
-    /// Every tag of every registry the client is told about, by registry.
-    pub fn registries()
-    -> impl ExactSizeIterator<Item = (&'static str, impl ExactSizeIterator<Item = Self>)> {
-        TAGS.iter().enumerate().map(|(registry, tags)| {
-            let keys =
-                (0..tags.tags.len()).map(move |index| Self::new(registry as u8, index as u16));
-            (tags.registry, keys)
-        })
-    }
-
-    #[inline]
-    fn tag(self) -> &'static Tag {
-        &TAGS[usize::from(self.registry)].tags[usize::from(self.index)]
-    }
-
-    pub fn name(self) -> &'static str {
-        self.tag().name()
-    }
-
-    /// The indices used by a compiled mod within this build.
-    pub fn indices(self) -> (u8, u16) {
-        (self.registry, self.index)
-    }
-
-    pub fn from_indices(registry: u8, index: u16, expected: &str) -> Option<Self> {
-        let tags = TAGS.get(usize::from(registry))?;
-        (tags.registry == expected && usize::from(index) < tags.tags.len())
-            .then_some(Self::new(registry, index))
-    }
-
-    /// The members in vanilla's order: what the client is sent, and what a
-    /// pick by index counts through.
-    pub fn ids(self) -> &'static [u16] {
-        let tag = self.tag();
-        tag.members(tag.ordered)
-    }
-
-    /// Whether the entry with this id is in the tag.
-    #[inline]
-    pub fn contains(self, id: impl Into<u32>) -> bool {
-        let Ok(id) = u16::try_from(id.into()) else {
-            return false;
-        };
-        let tag = self.tag();
-        // Ore targets often match the first member or miss the entire
-        // range. Only search the interior when the endpoints leave a gap.
-        match tag.members(tag.sorted) {
-            [] => false,
-            [only] => id == *only,
-            [first, rest @ .., last] => {
-                id == *first
-                    || id == *last
-                    || (*first < id && id < *last && rest.binary_search(&id).is_ok())
-            }
-        }
-    }
-}
-
 pub mod enchantments;
 pub mod food;
 
@@ -342,7 +296,9 @@ pub struct DimensionType {
     pub coordinate_scale: f64,
     pub logical_height: i32,
     pub has_fixed_time: bool,
+    pub default_clock: Option<&'static str>,
     pub water_evaporates: bool,
+    pub can_start_raid: bool,
     pub snow_golem_melts: bool,
     pub fast_lava: bool,
     pub infiniburn: TagKey,
@@ -380,13 +336,14 @@ mod registry_tests {
     #[test]
     fn block_tag_membership_matches_the_ordered_entries() {
         let blocks = StaticRegistry::get("minecraft:block").unwrap();
-        let (_, keys) = TagKey::registries()
+        let (_, tags) = TagKey::registries()
             .find(|(name, _)| *name == "minecraft:block")
             .unwrap();
         let mut expected = vec![false; blocks.entries.len()];
-        for key in keys {
+        for (name, ids) in tags {
+            let key = TagKey::lookup("minecraft:block", name).unwrap();
             expected.fill(false);
-            for &id in key.ids() {
+            for &id in ids {
                 expected[usize::from(id)] = true;
             }
             for (id, &member) in expected.iter().enumerate() {

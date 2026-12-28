@@ -86,15 +86,93 @@ jobs:
         run: |
           data=data/datagen-work
           classpath="$(find "$data/versions" -name 'server-*.jar' -print -quit):$(find "$data/libraries" -name '*.jar' | sort | paste -sd :)"
-          for source in tools/*/*.java; do
-            javac -nowarn -cp "$classpath" -d "target/tools-check/$(basename "$source" .java)" "$source"
-          done
+          java .github/scripts/CheckProbes.java "$classpath" tools/*/*.java
 
       - name: Check the server's default features and run Clippy
         run: |
           cargo tree --locked --workspace \
             --invert glowberry-server --depth 0 --format '{f}' | grep -Fx 'default,plugins'
           cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Record vanilla loot
+        run: tools/run-java.sh tools/loot-probe/LootProbe.java "$RUNNER_TEMP/loot"
+
+      - name: Run tests
+        # The integration tests already build the server. Use the same source
+        # settings as the release workflow so the scan covers mod build inputs.
+        env:
+          GLOWBERRY_LOOT_TRACE: ${{ runner.temp }}/loot
+          GLOWBERRY_BUILD_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          GLOWBERRY_BUILD_SOURCE_REV: ${{ github.sha }}
+        run: cargo test --locked --workspace
+
+      - name: Check the server for embedded generator output
+        run: python3 .github/scripts/check-release-data.py target/debug/glowberry
+
+  # Each comparison starts a vanilla server and then ours, so they take minutes
+  # without needing anything from the other tests.
+  compare:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v5
+        with: *cargo-cache
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Generate vanilla data
+        run: cargo xtask datagen
+
+      - name: Build the server
+        run: cargo build --locked -p glowberry-server
+
+      - name: Compare game modes with vanilla
+        run: |
+          python3 tools/admin-probe/modes.py "$RUNNER_TEMP/modes"
+          GLOWBERRY_MODE_TRACE="$RUNNER_TEMP/modes" python3 tools/admin-probe/modes.py target/debug/glowberry
+
+      - name: Compare game rules with vanilla
+        run: |
+          python3 tools/admin-probe/gamerules.py "$RUNNER_TEMP/gamerules"
+          GLOWBERRY_GAMERULE_TRACE="$RUNNER_TEMP/gamerules" python3 tools/admin-probe/gamerules.py target/debug/glowberry
+
+      - name: Compare remote administration with vanilla
+        run: |
+          python3 tools/remote-probe/remote.py "$RUNNER_TEMP/remote"
+          GLOWBERRY_REMOTE_TRACE="$RUNNER_TEMP/remote" python3 tools/remote-probe/remote.py target/debug/glowberry
+
+  # Keep the standalone and embedded builds off the native tests' critical path.
+  platforms:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v5
+        with: *cargo-cache
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Generate vanilla data
+        run: cargo xtask datagen
 
       - name: Check the standalone block simulator
         run: |
@@ -139,21 +217,6 @@ jobs:
           cargo build --locked --target wasm32-unknown-unknown -p glowberry-rtp
           cargo check --locked -p glowberry-server --no-default-features
 
-      - name: Record vanilla loot
-        run: tools/run-java.sh tools/loot-probe/LootProbe.java "$RUNNER_TEMP/loot"
-
-      - name: Run tests
-        # The integration tests already build the server. Use the same source
-        # settings as the release workflow so the scan covers mod build inputs.
-        env:
-          GLOWBERRY_LOOT_TRACE: ${{ runner.temp }}/loot
-          GLOWBERRY_BUILD_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}.git
-          GLOWBERRY_BUILD_SOURCE_REV: ${{ github.sha }}
-        run: cargo test --locked --workspace
-
-      - name: Check the server for embedded generator output
-        run: python3 .github/scripts/check-release-data.py target/debug/glowberry
-
   # Pushes to main only run the checks: the pull request already ran the rest
   # on the same code, and main's cache keeps the Cargo downloads warm for PRs.
   # Pull requests labelled `experiment` collect work to cherry-pick and are
@@ -169,7 +232,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        run: rustup toolchain install stable --profile minimal
+        run: rustup toolchain install --profile minimal
 
       - name: Cache Cargo downloads
         uses: actions/cache@v5
@@ -186,19 +249,25 @@ jobs:
       - name: Build Glowberry
         run: cargo build --locked --release -p glowberry-server
 
-      - name: Build the Timber server
-        env:
-          GLOWBERRY_EULA: 'true'
-          GLOWBERRY_SOURCE: ${{ github.workspace }}
-        run: |
-          root=$PWD
-          work=$(mktemp -d)
-          trap 'rm -rf "$work"' EXIT
-          mkdir "$work/mods"
-          cp -R examples/mods/timber "$work/mods/"
-          cd "$work"
-          binary=$("$root/target/release/glowberry" build | tail -n 1)
-          install -D -m 755 "$binary" "$root/e2e-bin/glowberry-timber"
+      - name: Stage the server
+        run: install -D -m 755 target/release/glowberry e2e-bin/glowberry
+
+      - name: Save the server
+        uses: actions/cache/save@v5
+        with:
+          path: &e2e-path e2e-bin
+          # A failed-job rerun reuses the original build and keeps the same run ID.
+          key: &e2e-key e2e-binaries-${{ github.run_id }}
+
+  # Pushes to main run this too, so new pull requests find the bot in its cache.
+  bot:
+    needs: changes
+    if: >-
+      needs.changes.outputs.code == 'true'
+      && !contains(github.event.pull_request.labels.*.name, 'experiment')
+    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
+    steps:
+      - uses: actions/checkout@v4
 
       # The bot holds no vanilla data and rarely changes, so its binary is
       # cached on its own sources. A hit skips nightly, Azalea and its build.
@@ -206,8 +275,8 @@ jobs:
         id: bot
         uses: actions/cache@v5
         with:
-          path: tools/azbot/target/release/azbot
-          key: azbot-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/azbot/Cargo.*', 'tools/azbot/rust-toolchain.toml', 'tools/azbot/src/**', 'tools/azbot/tests/**', 'tools/azbot/azalea/**') }}
+          path: &bot-path tools/azbot/target/release/azbot
+          key: &bot-key azbot-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/azbot/Cargo.*', 'tools/azbot/rust-toolchain.toml', 'tools/azbot/src/**', 'tools/azbot/tests/**', 'tools/azbot/azalea/**') }}
 
       - name: Fetch the patched Azalea checkout
         if: steps.bot.outputs.cache-hit != 'true'
@@ -221,44 +290,61 @@ jobs:
           cargo build --locked --release
           cargo test --locked --release --test dimension_chunks
 
-      - name: Stage the test binaries
-        run: |
-          install -D -m 755 target/release/glowberry e2e-bin/glowberry
-          install -D -m 755 tools/azbot/target/release/azbot e2e-bin/azbot
-
-      - name: Save the test binaries
-        uses: actions/cache/save@v5
-        with:
-          path: &e2e-path e2e-bin
-          # A failed-job rerun reuses the original build and keeps the same run ID.
-          key: &e2e-key e2e-binaries-${{ github.run_id }}
-
   e2e:
     name: e2e shard ${{ strategy.job-index }}
-    needs: build
+    needs: [build, bot]
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        # Runners bill each job by the minute, rounded up, and most modes take
-        # well under one, so the modes run in turn across five shards balanced
-        # on their measured times (about 85 seconds each).
+        # Balance by elapsed time. Brewing and guardian each take over a minute, and
+        # Timber builds a server of its own first.
         shard:
-          - village-mobs villager-breed end portal-entities gravity piston-entities craft stats advancements loot special-crafting maps decor timber slime fire storm
-          - fortress skeleton hostiles end-eye villager village breed path throw projectiles fish aquatic utility brew combat damage glide execute
-          - spawning piglin hopper crafter storage copper wither zombie zombie-variants creeper mob bucket sleep bees effects enchant-effects chat scoreboard admin
-          - enderman nether survival walk-seed-42 plants strider ride companions wildlife minecart boat recipe workstations beacon signs interact consume border
-          - special-mobs brush shelves smelt bundles mounts spider redstone walk-flat ghast illagers cauldron farm farm-animals transform growth trees spread natural
+          - village-mobs raid villager-breed end portal-entities gravity piston-entities craft stats advancements loot special-crafting maps decor cushions slime fire storm warden goat-fox
+          - fortress skeleton hostiles end-eye villager village breed path throw projectiles fish aquatic utility combat damage glide execute functions client-config happy-ghast
+          - spawning piglin hopper crafter storage copper wither zombie zombie-variants creeper mob bucket sulphur-cube sleep bees effects enchant-effects chat scoreboard admin remote tick mannequin structure-blocks brew
+          - shulkers dragon enderman nether survival walk-seed-42 plants strider ride companions wildlife minecart boat recipe workstations beacon signs interact consume border trials locations far-mobs sulphur-spring world-edit guardian
+          - special-mobs brush shelves smelt bundles mounts spider redstone sculk walk-flat sea-life ghast illagers cauldron farm farm-animals allay-sniffer transform adventure growth trees spread natural armour-stands command-blocks displays data datapacks settings
+          - timber
     steps:
       - uses: actions/checkout@v4
 
-      - name: Restore the test binaries
+      - name: Restore the server
         uses: actions/cache/restore@v5
         with:
           path: *e2e-path
           key: *e2e-key
           fail-on-cache-miss: true
+
+      - name: Restore the bot
+        uses: actions/cache/restore@v5
+        with:
+          path: *bot-path
+          key: *bot-key
+          fail-on-cache-miss: true
+
+      - uses: actions/setup-java@v4
+        if: matrix.shard == 'timber'
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Build the Timber server
+        if: matrix.shard == 'timber'
+        env:
+          GLOWBERRY_EULA: 'true'
+          GLOWBERRY_SOURCE: ${{ github.workspace }}
+        run: |
+          rustup toolchain install --profile minimal
+          root=$PWD
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          mkdir "$work/mods"
+          cp -R examples/mods/timber "$work/mods/"
+          cd "$work"
+          binary=$("$root/e2e-bin/glowberry" build | tail -n 1)
+          install -D -m 755 "$binary" "$root/e2e-bin/glowberry-timber"
 
       # Each shard downloads and verifies the pinned jar itself. Fork workflows
       # can restore caches saved on main, so nothing from Mojang is cached.
@@ -276,7 +362,7 @@ jobs:
             if [[ $mode == timber ]]; then
               server=e2e-bin/glowberry-timber
             fi
-            if ! tools/azbot/run-e2e.sh "$mode" "$server" e2e-bin/azbot; then
+            if ! tools/azbot/run-e2e.sh "$mode" "$server" tools/azbot/target/release/azbot; then
               failed+=("$mode")
               echo "::error title=e2e ($mode)::Bot mode $mode failed"
             fi
@@ -287,40 +373,23 @@ jobs:
             exit 1
           fi
 
-  # Fork workflows can restore caches saved on the default branch, so drop
-  # the test binaries once every bot mode has passed. A failed run keeps
-  # them so its failed jobs can be rerun; the cache expires within a week.
-  # On Blacksmith the cache lives in Blacksmith's store rather than GitHub's,
-  # so a missing entry here is expected and only noted.
-  drop-binaries:
-    name: Drop test binaries
-    needs: e2e
-    if: ${{ success() }}
+  gate:
+    name: CI passed
+    needs: [changes, check, compare, platforms, build, bot, e2e, docs]
+    if: ${{ !cancelled() }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     permissions:
       actions: write
-    steps:
-      - name: Delete the run's binary cache
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KEY: e2e-binaries-${{ github.run_id }}
-        run: |
-          if ! gh cache delete "$KEY" --repo "$GITHUB_REPOSITORY"; then
-            echo "::notice::No GitHub cache entry $KEY to delete"
-          fi
-
-  gate:
-    name: CI passed
-    needs: [changes, check, build, e2e, docs]
-    if: ${{ !cancelled() }}
-    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     steps:
       - name: Require all checks and bot modes to pass
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
           CODE: ${{ needs.changes.outputs.code }}
           CHECK_RESULT: ${{ needs.check.result }}
+          COMPARE_RESULT: ${{ needs.compare.result }}
+          PLATFORMS_RESULT: ${{ needs.platforms.result }}
           BUILD_RESULT: ${{ needs.build.result }}
+          BOT_RESULT: ${{ needs.bot.result }}
           E2E_RESULT: ${{ needs.e2e.result }}
           DOCS_RESULT: ${{ needs.docs.result }}
           EXPERIMENT: ${{ contains(github.event.pull_request.labels.*.name, 'experiment') }}
@@ -328,11 +397,14 @@ jobs:
           test "$CHANGES_RESULT" = success
           if [[ $CODE == true ]]; then
             test "$CHECK_RESULT" = success
+            test "$COMPARE_RESULT" = success
+            test "$PLATFORMS_RESULT" = success
             # Stays red so an experiment can't be merged without its bot run.
             if [[ $EXPERIMENT == true ]]; then
               echo "::error::Experiment: checks passed, the build and bot modes were skipped"
               exit 1
             fi
+            test "$BOT_RESULT" = success
             if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
               test "$BUILD_RESULT" = success
               test "$E2E_RESULT" = success
@@ -340,6 +412,17 @@ jobs:
           fi
           if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
             test "$DOCS_RESULT" = success
+          fi
+
+      # Reuse the gate runner for cleanup. Failed shards need the cache for retries.
+      - name: Delete the run's binary cache
+        if: ${{ !cancelled() && needs.e2e.result == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: e2e-binaries-${{ github.run_id }}
+        run: |
+          if ! gh cache delete "$KEY" --repo "$GITHUB_REPOSITORY"; then
+            echo "::notice::No GitHub cache entry $KEY to delete"
           fi
 
   docs:

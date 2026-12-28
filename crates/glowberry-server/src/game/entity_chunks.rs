@@ -1,15 +1,26 @@
 //! Entity chunk residency and snapshots on the game thread. Live entities
 //! stay in their simulation pools. Only chunks with saved state need an entry.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use glowberry_data::spawns::Counts;
 use glowberry_nbt::Compound;
 
-use super::{Game, Player};
+use super::{
+    Game, Player,
+    portals::{Crossing, Travel},
+};
 use crate::{
     entity::{Entities, Slot, saved::StoredEntity},
-    world::{World, chunk::ChunkPos, entity_storage::EntityWrite},
+    world::{
+        Dimension, View, World,
+        chunk::ChunkPos,
+        entity_storage::{EntityRead, EntityWrite, WriteMode},
+        forced::Forced,
+    },
 };
 
 #[derive(Default)]
@@ -20,6 +31,8 @@ pub(super) struct EntityChunkState {
     /// A previous save may still contain live entities that have since left.
     saved_live: bool,
     failed: bool,
+    /// A failed read only needs probing while a live entity waits to unload.
+    probe: Option<Box<std::sync::mpsc::Receiver<bool>>>,
 }
 
 impl EntityChunkState {
@@ -28,10 +41,47 @@ impl EntityChunkState {
     }
 }
 
+/// Everything that keeps chunks loaded. A chunk and its entities have to
+/// leave together: a chunk that stayed without them would save over the
+/// ones it handed to the disk.
+struct Holds {
+    spectators: bool,
+    dimension: Dimension,
+    fight: Option<View>,
+    crossings: Vec<Crossing>,
+    travels: Vec<Travel>,
+    commands: Vec<View>,
+    forced: Forced,
+}
+
+impl Holds {
+    fn contain(&self, players: &[Player], entities: &Entities, pos: ChunkPos) -> bool {
+        players
+            .iter()
+            .any(|p| p.loads_chunks(self.spectators) && p.view.contains(pos))
+            || self.forced.holds(pos)
+            || self.commands.iter().any(|view| view.contains(pos))
+            || entities.guide_view.is_some_and(|view| view.contains(pos))
+            || entities.held_by_pearl(pos)
+            || entities.exit_views().any(|view| view.contains(pos))
+            || self.fight.is_some_and(|view| view.contains(pos))
+            || self.crossings.iter().any(|t| t.holds(self.dimension, pos))
+            || self.travels.iter().any(|t| t.holds(self.dimension, pos))
+    }
+}
+
 impl Game {
     pub(super) fn install_entities(&mut self) {
-        for (pos, result) in self.world.entity_reads() {
-            let mut state = EntityChunkState::default();
+        let mut reads = self.world.entity_reads();
+        self.drop_stored_copies(&mut reads);
+        for (pos, result) in reads {
+            let mut state = EntityChunkState {
+                saved_live: self
+                    .entity_chunks
+                    .get(&pos)
+                    .is_some_and(|state| state.saved_live),
+                ..Default::default()
+            };
             match result {
                 Err(()) => state.failed = true,
                 Ok(read) => {
@@ -44,13 +94,80 @@ impl Game {
                         if let StoredEntity::Raw(bytes) = entry {
                             state.raw.push((id, bytes));
                         } else {
-                            self.install_entity(entry, id);
+                            self.restore_entity(entry, id);
                             state.saved_live = true;
                         }
                     }
                 }
             }
             self.entity_chunks.insert(pos, state);
+        }
+    }
+
+    /// A crash can leave an entity stored in two chunks, even of different
+    /// dimensions. The copy that is live already wins, as in vanilla. If that
+    /// one has unloaded again by the time the other loads, both stay: nothing
+    /// remembers which entities are in the chunks on disk. The copies a save
+    /// makes for a chunk that isn't loaded never get here, as the IO thread
+    /// knows the game has those entities.
+    fn drop_stored_copies(&mut self, reads: &mut [(ChunkPos, Result<Box<EntityRead>, ()>)]) {
+        let mut arriving = Vec::new();
+        for read in reads.iter().filter_map(|(_, read)| read.as_ref().ok()) {
+            read.entries.iter().for_each(|e| e.uuids(&mut arriving));
+        }
+        if arriving.is_empty() {
+            return;
+        }
+        arriving.sort_unstable();
+        let mut taken: HashSet<_> = self
+            .entity_worlds()
+            .flat_map(|(_, pool)| pool.all_slots().map(|slot| pool.identity(slot).1))
+            .filter(|uuid| arriving.binary_search(uuid).is_ok())
+            .collect();
+        self.world.homes().returned(&arriving);
+        if taken.is_empty() && arriving.windows(2).all(|pair| pair[0] != pair[1]) {
+            return;
+        }
+        for (pos, read) in reads {
+            let Ok(read) = read else { continue };
+            let mut dropped = false;
+            let mut kept = Vec::with_capacity(read.entries.len());
+            for entry in std::mem::take(&mut read.entries) {
+                let mut keep = |uuid| {
+                    let keep = taken.insert(uuid);
+                    if !keep {
+                        tracing::warn!(
+                            x = pos.x,
+                            z = pos.z,
+                            uuid = %uuid::Uuid::from_u128(uuid),
+                            "dropped a stored copy of a live entity"
+                        );
+                    }
+                    dropped |= !keep;
+                    keep
+                };
+                entry.keep(&mut keep, &mut kept);
+            }
+            read.entries = kept;
+            if dropped {
+                // The next save has to take the copy off the disk.
+                self.entity_chunks.entry(*pos).or_default().saved_live = true;
+            }
+        }
+    }
+
+    /// The chunks that the End keeps for its dragon fight.
+    pub(super) fn fight_view(&self) -> Option<View> {
+        if self.pace.paused() {
+            return None;
+        }
+        self.world.fight.as_ref()?.holds()
+    }
+
+    pub(super) fn restore_entity(&mut self, entry: StoredEntity, id: i32) {
+        let slot = self.install_entity(entry, id);
+        if slot.pool() == crate::entity::FRAMES {
+            self.frame_loaded(slot);
         }
     }
 
@@ -96,6 +213,10 @@ impl Game {
                 entity.id = id;
                 self.entities.add_painting(entity)
             }
+            StoredEntity::Cushion(mut entity) => {
+                entity.id = id;
+                self.entities.add_cushion(entity)
+            }
             StoredEntity::Frame(mut entity) => {
                 entity.id = id;
                 self.entities.add_frame(entity)
@@ -108,9 +229,21 @@ impl Game {
                 entity.id = id;
                 self.entities.add_fangs(entity)
             }
+            StoredEntity::OminousItem(mut entity) => {
+                entity.id = id;
+                self.entities.add_ominous_item(entity)
+            }
             StoredEntity::Eye(mut entity) => {
                 entity.id = id;
                 self.entities.add_eye(entity)
+            }
+            StoredEntity::Stand(mut entity) => {
+                entity.id = id;
+                self.entities.add_stand(entity)
+            }
+            StoredEntity::Prop(mut entity) => {
+                entity.id = id;
+                self.install_prop(entity)
             }
             StoredEntity::Mob(mut mob) => {
                 crate::entity::mob::vanilla::mounts::start_pose(&mut mob, self.world.game_time());
@@ -119,6 +252,8 @@ impl Game {
                 }
                 self.prepare_loaded_bastion_mob(&mut mob);
                 mob.id = id;
+                let parts = mob.ty.hooks.parts.map_or(0, |parts| parts.count);
+                self.next_entity_id = self.next_entity_id.max(id + 1 + i32::from(parts));
                 self.entities.add_mob(mob, self.world.mob_registry())
             }
             StoredEntity::Tree(tree) => self.install_tree(*tree, id),
@@ -126,24 +261,102 @@ impl Game {
         }
     }
 
+    /// Saves every live entity, including those in chunks that aren't loaded
+    /// or are still loading: a kill right after must not lose them.
     pub(super) fn save_entities(&mut self) {
-        self.persist_entities(false, |world, _, _, pos| world.has_entity_chunk(pos));
+        self.persist_entities(false, |_, _, _, _| true);
     }
 
-    pub(super) fn unload_entities(&mut self) {
-        // An in-flight load may already have read this position. Wait for
-        // it before saving anything that has crossed over into that chunk.
-        let crossings = std::mem::take(&mut self.crossings);
-        self.persist_entities(true, |world, players, entities, pos| {
-            !crossings
-                .iter()
-                .any(|trip| trip.holds(world.dimension(), pos))
-                && !world.is_loading(pos)
-                && (!world.has_entity_chunk(pos) || !players.iter().any(|p| p.view.contains(pos)))
-                && !entities.held_by_pearl(pos)
-                && !entities.exit_views().any(|view| view.contains(pos))
+    /// Ends a save of every open dimension's players and entities, once all
+    /// of it is sent. The copies that entities left behind can go when each
+    /// dimension has written its part.
+    pub(super) fn entities_saved(&self) {
+        let worlds = || self.entity_worlds().map(|(world, _)| world);
+        let save = self.world.homes().begin(worlds().map(World::dimension));
+        worlds().for_each(|world| world.entities_saved(save));
+    }
+
+    /// Every UUID the game still has, in any dimension, or has let go of
+    /// without it being on disk yet. A mount that a player's file will hold
+    /// is one of them.
+    fn live_uuids(&self) -> Vec<u128> {
+        let entities = || self.entity_worlds().map(|(_, entities)| entities);
+        let mut live = Vec::with_capacity(entities().map(Entities::len).sum());
+        for entities in entities() {
+            let slots = entities.all_slots().filter(|&slot| !entities.removed(slot));
+            live.extend(slots.map(|slot| entities.identity(slot).1));
+        }
+        self.world.homes().add_released(&mut live);
+        live
+    }
+
+    /// Clears the copies left behind that a flush has made redundant, so the
+    /// disk holds each entity once.
+    pub(super) fn drop_left_copies(&mut self) {
+        let left = |game: &Self| {
+            let mut worlds = game.entity_worlds();
+            worlds.any(|(world, _)| world.homes().has_left_copies())
+        };
+        if !left(self) {
+            return;
+        }
+        for (world, _) in self.entity_worlds() {
+            world.save_entities(Vec::new(), self.live_uuids());
+        }
+        self.flush_dimensions();
+    }
+
+    /// Unloads the chunks nothing holds any more, along with their entities.
+    pub(super) fn unload_chunks(&mut self) {
+        let dimension = self.dimension();
+        let commands = self.later.iter().flat_map(|c| c.views(dimension));
+        let holds = Holds {
+            spectators: self.spectators_generate_chunks(),
+            dimension,
+            fight: self.fight_view(),
+            commands: commands.chain(self.sleeping_joins()).collect(),
+            crossings: std::mem::take(&mut self.crossings),
+            travels: std::mem::take(&mut self.travels),
+            forced: std::mem::take(&mut self.world.forced),
+        };
+        // An unreadable chunk can't take what wandered in, so that stays in
+        // the game.
+        let failed = self.entity_chunks.iter().filter(|(_, state)| state.failed);
+        let mut unreadable: Vec<_> = failed.map(|(&pos, _)| pos).collect();
+        unreadable.retain(|&pos| {
+            self.entities.all_slots().any(|slot| {
+                let [x, _, z] = self.entities.identity(self.entities.root(slot)).2;
+                !self.entities.removed(slot) && ChunkPos::containing(x, z) == pos
+            })
         });
-        self.crossings = crossings;
+        unreadable.retain(|pos| {
+            if holds.contain(&self.players, &self.entities, *pos) || self.world.is_loading(*pos) {
+                return true;
+            }
+            let state = self.entity_chunks.get_mut(pos).unwrap();
+            if let Some(probe) = &state.probe {
+                match probe.try_recv() {
+                    Ok(true) => return false,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                    _ => (),
+                }
+            }
+            state.probe = Some(Box::new(self.world.probe_entities(*pos)));
+            true
+        });
+        // An in-flight load may already have read this position. Wait for
+        // it before letting go of anything that crossed into that chunk.
+        self.persist_entities(true, |world, players, entities, pos| {
+            !world.is_loading(pos)
+                && !unreadable.contains(&pos)
+                && !holds.contain(players, entities, pos)
+        });
+        let (players, entities) = (&self.players, &self.entities);
+        self.world
+            .unload_unless(|pos| holds.contain(players, entities, pos));
+        self.crossings = holds.crossings;
+        self.travels = holds.travels;
+        self.world.forced = holds.forced;
     }
 
     pub(super) fn shutdown_entities(&mut self) {
@@ -159,7 +372,9 @@ impl Game {
         let mut mounted: smallvec::SmallVec<[_; 4]> = self
             .players
             .iter()
-            .filter_map(|p| self.player_tree(p).map(|s| self.entities.identity(s).0))
+            .filter_map(|p| {
+                Self::player_tree(&self.entities, p).map(|s| self.entities.identity(s).0)
+            })
             .collect();
         mounted.sort_unstable();
         let world = &self.world;
@@ -201,45 +416,44 @@ impl Game {
                 chunks.entry(pos).or_default();
             }
         }
-        for (pos, mut entries) in chunks {
-            if self
-                .entity_chunks
-                .get(&pos)
-                .is_some_and(|state| state.failed)
-            {
-                tracing::error!(
-                    x = pos.x,
-                    z = pos.z,
-                    entities = entries.len(),
-                    "cannot save live entities to an unreadable entity chunk"
-                );
-                continue;
+        if unload {
+            let mut released = Vec::new();
+            for (_, entry) in chunks.values().flatten() {
+                entry.uuids(&mut released);
             }
-            let append = !self.world.has_entity_chunk(pos);
-            let extra = if append {
-                None
-            } else {
-                let state = self.entity_chunks.entry(pos).or_default();
-                state.saved_live = !entries.is_empty();
+            self.world.homes().release(released);
+        }
+        let mut writes = Vec::with_capacity(chunks.len());
+        for (pos, mut entries) in chunks {
+            let state = self.entity_chunks.entry(pos).or_default();
+            state.saved_live = !entries.is_empty();
+            let (mode, extra) = if self.world.has_entity_chunk(pos) && !state.failed {
                 entries.extend(
                     state
                         .raw
                         .iter()
                         .map(|(id, bytes)| (*id, StoredEntity::Raw(bytes.clone()))),
                 );
-                state.extra.clone()
+                (WriteMode::Whole, state.extra.clone())
+            } else if unload {
+                (WriteMode::HandOver, None)
+            } else {
+                (WriteMode::Spare, None)
             };
             for (_, entry) in &entries {
                 self.world.collect_claims(pos, entry, &mut claims);
             }
-            self.world.save_entities(
-                pos,
-                EntityWrite {
-                    entries,
-                    extra,
-                    append,
-                },
-            );
+            let write = EntityWrite {
+                entries,
+                extra,
+                mode,
+            };
+            writes.push((pos, write));
+        }
+        // Whatever these writes leave out, the IO thread keeps the last
+        // stored copy of an entity that is still live.
+        if !writes.is_empty() || self.world.homes().has_left_copies() {
+            self.world.save_entities(writes, self.live_uuids());
         }
         self.entity_chunks.retain(|&pos, state| {
             if unload {
@@ -259,6 +473,7 @@ impl Game {
 #[cfg(test)]
 pub(super) mod tests {
     mod movement;
+    mod unloaded;
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -281,6 +496,7 @@ pub(super) mod tests {
             item::NEVER_PICK_UP,
             mob::{MobHooks, MobRegistry, MobSounds, MobType},
         },
+        world::wait::Wait,
     };
 
     const ORIGIN: ChunkPos = ChunkPos { x: 0, z: 0 };
@@ -294,8 +510,15 @@ pub(super) mod tests {
         }
     }
 
+    /// A flat world whose IO runs as it ticks, over the files in `dir`.
     pub(in crate::game) fn open_game(dir: &Path) -> Game {
         open_game_with_mobs(dir, MobRegistry::vanilla(), true)
+    }
+
+    /// The same world with its real IO and worldgen threads, for a test
+    /// about saves, crashes or what order the threads do things in.
+    pub(in crate::game) fn open_game_on_threads(dir: &Path) -> Game {
+        open_as_configured(flat(dir, true), MobRegistry::vanilla())
     }
 
     pub(in crate::game) fn open_game_with_mobs(
@@ -303,30 +526,56 @@ pub(super) mod tests {
         mobs: MobRegistry,
         generate_structures: bool,
     ) -> Game {
-        let config = Config {
+        open_config(flat(dir, generate_structures), mobs)
+    }
+
+    fn flat(dir: &Path, generate_structures: bool) -> Config {
+        Config {
             world: dir.to_owned(),
             level_type: LevelType::Flat,
             generate_structures,
             seed: Some(42),
             online_mode: false,
             ..Config::default()
-        };
-        let world = World::open_with_mobs(&config, mobs).unwrap();
-        let shared = Arc::new(Shared {
-            config,
-            online: 0.into(),
-            session_id: Uuid::new_v4(),
-            admin: RwLock::new(AdminLists::load(dir, false)),
-            shutdown: Default::default(),
-        });
-        Game::new(shared, world)
+        }
     }
 
+    /// Any other world, with its IO running as it ticks.
+    pub(in crate::game) fn open_config(config: Config, mobs: MobRegistry) -> Game {
+        let inline_io = true;
+        open_as_configured(
+            Config {
+                inline_io,
+                ..config
+            },
+            mobs,
+        )
+    }
+
+    /// With threads, unless the config says otherwise.
+    pub(in crate::game) fn open_as_configured(config: Config, mobs: MobRegistry) -> Game {
+        let world = World::open_with_mobs(&config, mobs).unwrap();
+        let shared = Arc::new(Shared {
+            online: 0.into(),
+            listed: Default::default(),
+            icon: None,
+            session_id: Uuid::new_v4(),
+            admin: RwLock::new(AdminLists::load(&config.world, false).unwrap()),
+            config,
+            shutdown: Default::default(),
+        });
+        let mut game = Game::new(shared, world);
+        crate::game::commands::functions::load(&mut game);
+        game
+    }
+
+    /// Ticks the world until `pos` and its entities are in.
+    #[track_caller]
     pub(in crate::game) fn load(game: &mut Game, pos: ChunkPos) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let what = format!("{pos:?}");
+        let mut wait = Wait::new(&what);
         while game.world.chunk(pos).is_none() {
-            assert!(Instant::now() < deadline, "waiting for {pos:?}");
-            std::thread::sleep(Duration::from_millis(1));
+            wait.on_world(&game.world);
             game.world.tick();
             game.install_entities();
         }
@@ -335,10 +584,10 @@ pub(super) mod tests {
 
     #[test]
     fn registered_mob_can_be_summoned_and_reloaded() {
-        const TYPE: &str = "minecraft:goat";
+        const TYPE: &str = "minecraft:shulker";
         static TEST_MOB: MobType = MobType {
             attributes: &[],
-            translation: "entity.minecraft.goat",
+            translation: "entity.minecraft.shulker",
             max_health: 12.0,
             width: 0.9,
             height: 1.3,
@@ -355,16 +604,16 @@ pub(super) mod tests {
             tempt_item: None,
             tracking_range: 80.0,
             riding: &crate::entity::riding::Riding::DEFAULT,
-            fall_damage: true,
             descent_scale: None,
             appearance: None,
             voice: None,
             initial_state: [0; 5],
             sounds: &MobSounds {
-                ambient: "minecraft:entity.goat.ambient",
-                hurt: "minecraft:entity.goat.hurt",
-                death: "minecraft:entity.goat.death",
-                step: "minecraft:entity.goat.step",
+                ambient: "minecraft:entity.pig.ambient",
+                hurt: "minecraft:entity.pig.hurt",
+                death: "minecraft:entity.pig.death",
+                step: "minecraft:entity.pig.step",
+                ..MobSounds::OWN
             },
             hooks: MobHooks {
                 read_field: Some(|mob, key, value| {
@@ -382,7 +631,7 @@ pub(super) mod tests {
         };
 
         fn registry() -> MobRegistry {
-            let mut mobs = MobRegistry::vanilla();
+            let mut mobs = MobRegistry::empty();
             mobs.register(TYPE, &TEST_MOB);
             mobs
         }
@@ -418,7 +667,7 @@ pub(super) mod tests {
         super::super::commands::execute(
             &mut game,
             0,
-            r#"summon goat 0.5 -60 0.5 {NoAI:1b,"test:mark":19b}"#,
+            r#"summon shulker 0.5 -60 0.5 {NoAI:1b,"test:mark":19b}"#,
         );
         let slot = game
             .entities
@@ -446,7 +695,152 @@ pub(super) mod tests {
         game.world.shutdown();
     }
 
-    fn copy_folder(from: &Path, to: &Path) {
+    /// Everything a new player is sent as they join the debug world, by UUID.
+    fn seen_on_joining(game: &mut Game) -> Vec<Uuid> {
+        use glowberry_protocol::{
+            Reader,
+            packets::{Clientbound, config::ClientInformation, play},
+        };
+
+        let (out, mut packets) = crate::net::play_channel();
+        game.join(
+            super::super::Joining {
+                conn: 1,
+                ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                uuid: Uuid::new_v4(),
+                name: "Visitor".into(),
+                properties: Vec::new(),
+                client: ClientInformation {
+                    view_distance: 6,
+                    ..Default::default()
+                },
+                out,
+            },
+            Ok(None),
+        );
+        let near: Vec<_> = (-3..=2)
+            .flat_map(|x| (-3..=2).map(move |z| ChunkPos { x, z }))
+            .collect();
+        let mut wait = Wait::new("the chunks around the spawn");
+        let mut seen = Vec::new();
+        let mut settled = 0;
+        while settled < 40 {
+            wait.on_world(&game.world);
+            game.tick();
+            settled += i32::from(near.iter().all(|&pos| game.world.chunk(pos).is_some()));
+            let mut batches = 0;
+            while let Ok(body) = packets.try_recv() {
+                let mut body = Reader::new(&body);
+                match body.varint().unwrap() {
+                    play::AddEntity::ID => {
+                        body.varint().unwrap();
+                        seen.push(Uuid::from_slice(body.bytes(16).unwrap()).unwrap());
+                    }
+                    play::ChunkBatchFinished::ID => batches += 1,
+                    _ => {}
+                }
+            }
+            for _ in 0..batches {
+                let chunks_per_tick = 64.0;
+                let taken = play::Serverbound::ChunkBatchReceived { chunks_per_tick };
+                game.handle_packet(0, taken);
+            }
+        }
+        seen
+    }
+
+    /// The debug world's entities are live from the first visit, once each,
+    /// and its blocks are left as they are.
+    #[test]
+    fn a_new_player_sees_the_debug_worlds_entities() {
+        let dir =
+            TestWorld(std::env::temp_dir().join(format!("glowberry-debug-{}", Uuid::new_v4())));
+        let config = Config {
+            world: dir.0.clone(),
+            level_type: LevelType::Debug,
+            bonus_chest: true,
+            online_mode: false,
+            ..Config::default()
+        };
+        let mut game = open_config(config.clone(), MobRegistry::vanilla());
+        let first = seen_on_joining(&mut game);
+        // Only in the chunks a visit waits for.
+        let near = |game: &Game| {
+            let slots = game.entities.all_slots();
+            let mut live: Vec<_> = slots
+                .map(|slot| game.entities.identity(slot))
+                .filter(|(_, _, [x, _, z])| x.min(*z) >= -48.0)
+                .map(|(_, uuid, _)| Uuid::from_u128(uuid))
+                .collect();
+            live.sort_unstable();
+            live
+        };
+        let live = near(&game);
+        for name in ["acacia_boat", "allay", "armor_stand", "chicken"] {
+            let kind = EntityTypeId::from_name(&format!("minecraft:{name}")).unwrap();
+            let grown = Uuid::from_u128(crate::world::debug::uuid(
+                crate::world::Dimension::Overworld,
+                usize::from(kind.0),
+                false,
+            ));
+            assert!(live.contains(&grown), "{name} is live");
+            assert!(first.contains(&grown), "{name} is sent");
+        }
+        // Water beside a torch, a floating door: nothing reacts.
+        let shown = |x: i32, z: i32| game.world.block(BlockPos::new(x, 70, z));
+        for x in 1..32 {
+            for z in 1..32 {
+                assert_eq!(shown(x, z), crate::world::debug::state_at(x, z), "{x} {z}");
+                assert_eq!(game.world.block(BlockPos::new(x, 71, z)), block::AIR);
+            }
+        }
+
+        // The entities reach the disk before most of the chunks do.
+        game.save();
+        let killed = TestWorld(dir.0.with_extension("killed"));
+        game.shutdown_entities();
+        game.world.shutdown();
+        copy_folder(&dir.0, &killed.0);
+        fs::remove_dir_all(killed.0.join("dimensions/minecraft/overworld/region")).unwrap();
+
+        for world in [&dir.0, &killed.0] {
+            let config = Config {
+                world: world.clone(),
+                ..config.clone()
+            };
+            let mut game = open_config(config, MobRegistry::vanilla());
+            seen_on_joining(&mut game);
+            assert_eq!(near(&game), live, "{}", world.display());
+            game.world.shutdown();
+        }
+    }
+
+    #[test]
+    fn debug_regeneration_keeps_one_copy_of_unsupported_mobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            world: dir.path().to_owned(),
+            level_type: LevelType::Debug,
+            online_mode: false,
+            ..Config::default()
+        };
+        // Boats are live here, but without mob registrations the allay stays encoded.
+        let pos = ChunkPos { x: -1, z: -1 };
+        let visit = || {
+            let mut game = open_config(config.clone(), MobRegistry::empty());
+            load(&mut game, pos);
+            let count = game.entity_chunks[&pos].raw.len();
+            game.shutdown_entities();
+            game.world.shutdown();
+            count
+        };
+        let first = visit();
+        assert!(first > 0);
+        fs::remove_dir_all(dir.path().join("dimensions/minecraft/overworld/region")).unwrap();
+        assert_eq!(visit(), first);
+    }
+
+    pub(in crate::game) fn copy_folder(from: &Path, to: &Path) {
         fs::create_dir_all(to).unwrap();
         for entry in fs::read_dir(from).unwrap() {
             let entry = entry.unwrap();
@@ -467,7 +861,7 @@ pub(super) mod tests {
     fn save_all_flush_answers_once_its_save_is_on_disk() {
         let dir =
             TestWorld(std::env::temp_dir().join(format!("glowberry-flush-{}", Uuid::new_v4())));
-        let mut game = open_game(&dir.0);
+        let mut game = open_game_on_threads(&dir.0);
         // More chunks than a paced save hands over in a tick.
         let positions: Vec<_> = (0..12).map(|x| ChunkPos { x, z: 0 }).collect();
         for &pos in &positions {
@@ -501,7 +895,7 @@ pub(super) mod tests {
         game.shutdown_entities();
         game.world.shutdown();
 
-        let mut game = open_game(&killed.0);
+        let mut game = open_game_on_threads(&killed.0);
         for &pos in &positions {
             load(&mut game, pos);
             assert_eq!(game.world.block(glass(pos)), block::GLASS, "{pos:?}");
@@ -549,13 +943,13 @@ pub(super) mod tests {
             assert_eq!((parent.age, parent.goals.in_love()), (5999, 0));
         }
         assert_eq!(game.entities.mob(game.entities.at(2)).goals.in_love(), 541);
-        let calf = game.entities.mob(game.entities.at(4));
+        let calf = game.entities.mob(game.entities.at(3));
         assert_eq!(calf.age, -24_000);
         assert_eq!(
             calf.ty.variant_name(calf.variant, false),
             Some("minecraft:warm")
         );
-        let orb = game.entities.orb(game.entities.at(3));
+        let orb = game.entities.orb(game.entities.at(4));
         assert_eq!(orb.count, 1);
         assert!((1..=7).contains(&orb.points));
         game.world.shutdown();
@@ -563,7 +957,7 @@ pub(super) mod tests {
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[allow(unsafe_code)]
-    fn heap_bytes() -> usize {
+    pub(in crate::game) fn heap_bytes() -> usize {
         #[repr(C)]
         struct MallocInfo {
             values: [usize; 10],
@@ -577,7 +971,7 @@ pub(super) mod tests {
     }
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    fn benchmark_phase(
+    pub(in crate::game) fn benchmark_phase(
         game: &mut Game,
         mut prepare: impl FnMut(&mut Game, usize),
     ) -> (f64, u128, u128) {
@@ -1292,7 +1686,7 @@ pub(super) mod tests {
         storage.write(1, 0, &existing.to_bytes().unwrap()).unwrap();
         storage.close_all();
 
-        let mut game = open_game(&dir.0);
+        let mut game = open_game_on_threads(&dir.0);
         load(&mut game, ORIGIN);
         game.spawn_item(
             [15.9, -58.0, 0.5],
@@ -1311,13 +1705,12 @@ pub(super) mod tests {
         game.tick_entities();
         assert!(game.entities.item(slot).pos[0] > 16.0);
         assert!(game.world.loaded(EAST).is_none());
-        game.unload_entities();
-        game.world.unload_unless(|_| false);
+        game.unload_chunks();
         assert_eq!(game.entities.len(), 0);
         assert!(game.entities.orb_slots().next().is_none());
         game.world.shutdown();
 
-        let mut game = open_game(&dir.0);
+        let mut game = open_game_on_threads(&dir.0);
         load(&mut game, ORIGIN);
         assert_eq!(game.entities.len(), 1);
         let orb_slot = game.entities.orb_slots().next().unwrap();
@@ -1350,7 +1743,7 @@ pub(super) mod tests {
         let dir = TestWorld(
             std::env::temp_dir().join(format!("glowberry-entity-clean-{}", Uuid::new_v4())),
         );
-        let mut game = open_game(&dir.0);
+        let mut game = open_game_on_threads(&dir.0);
         load(&mut game, ORIGIN);
         game.shutdown();
 
@@ -1361,7 +1754,7 @@ pub(super) mod tests {
         let mtime_before = fs::metadata(&region).unwrap().modified().unwrap();
         std::thread::sleep(Duration::from_millis(20));
 
-        let mut game = open_game(&dir.0);
+        let mut game = open_game_on_threads(&dir.0);
         load(&mut game, ORIGIN);
         game.spawn_item(
             [4.5, -59.0, 4.5],
@@ -1383,7 +1776,7 @@ pub(super) mod tests {
         );
         assert_eq!(fs::read(&region).unwrap(), bytes_before);
 
-        let mut reopened = open_game(&dir.0);
+        let mut reopened = open_game_on_threads(&dir.0);
         load(&mut reopened, ORIGIN);
         assert_eq!(reopened.entities.len(), 1);
         let slot = reopened.entities.slots().next().unwrap();

@@ -2,6 +2,16 @@ use super::*;
 use CommandArgument as A;
 use vanilla::{ENTITIES, ENTITY};
 
+pub(in crate::game::commands) fn storage(name: &'static str) -> Builder {
+    Builder::argument(name, A::ResourceId).suggests(|game, _, prefix| {
+        game.world
+            .command_storage_ids()
+            .filter(|id| id.starts_with(prefix))
+            .map(|id| suggestion(&id))
+            .collect()
+    })
+}
+
 pub(crate) fn register(commands: &mut Dispatcher) {
     let lit = Builder::literal;
     let arg = Builder::argument;
@@ -12,15 +22,6 @@ pub(crate) fn register(commands: &mut Dispatcher) {
         resume(node)
     };
     let holder = |name, multiple| arg(name, A::ScoreHolder { multiple }).suggests(suggest_entities);
-    let storage = |name| {
-        arg(name, A::ResourceId).suggests(|game, _, prefix| {
-            game.world
-                .command_storage_ids()
-                .filter(|id| id.starts_with(prefix))
-                .map(|id| suggestion(&id))
-                .collect()
-        })
-    };
     let condition = |keyword| {
         let mut objective = arg("targetObjective", A::Objective);
         for op in ["=", "<", "<=", ">", ">="] {
@@ -57,7 +58,10 @@ pub(crate) fn register(commands: &mut Dispatcher) {
             .then(test(lit("masked")));
         lit(keyword)
             .then(lit("block").then(pos().then(test(arg("block", A::BlockPredicate)))))
-            .then(lit("biome").then(pos().then(test(arg("biome", A::Biome)))))
+            .then(lit("biome").then(pos().then(test(arg(
+                "biome",
+                A::ResourceOrTag("minecraft:worldgen/biome"),
+            )))))
             .then(lit("loaded").then(test(pos())))
             .then(lit("dimension").then(test(arg("dimension", A::Dimension))))
             .then(lit("score").then(holder("target", false).then(objective)))
@@ -68,12 +72,12 @@ pub(crate) fn register(commands: &mut Dispatcher) {
             .then(lit("entity").then(test(arg("entities", ENTITIES))))
             .then(lit("predicate").then(test(arg("predicate", A::LootPredicate))))
             .then(lit("function").then(resume(
-                arg("name", A::Function).suggests(|_, _, _| Vec::new()),
+                arg("name", A::Function).suggests(functions::suggest),
             )))
             .then(
                 lit("stopwatch").then(
                     arg("id", A::ResourceId)
-                        .suggests(|_, _, _| Vec::new())
+                        .suggests(stopwatch::suggest)
                         .then(test(arg("range", A::FloatRange))),
                 ),
             )
@@ -128,7 +132,7 @@ pub(crate) fn register(commands: &mut Dispatcher) {
     let anchor = || resume(arg("anchor", A::EntityAnchor));
     let mut summon =
         arg("entity", A::Resource("minecraft:entity_type")).suggests(summon::suggest_types);
-    summon.node.summonable = true;
+    summon.node.hints = Hints::Summonable;
     commands.register(
         lit("execute")
             .requires(2)

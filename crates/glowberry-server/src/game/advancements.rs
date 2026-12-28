@@ -7,16 +7,20 @@ mod tests;
 
 use super::{Game, Player, commands};
 use crate::advancements::{Bits, Date, Saved};
+use crate::game::tables::{self, Cast, Stage, Who};
 use glowberry_data::{ItemId, advancements as tree, recipe_book::book_recipe_at};
 use glowberry_protocol::{
     Text, encode,
-    packets::{
-        advancements::{Display, SelectAdvancementsTab, UpdateAdvancements},
-        play::SystemChat,
-    },
+    packets::advancements::{Display, SelectAdvancementsTab, UpdateAdvancements},
 };
-pub(super) use predicates::Event;
+pub(super) use predicates::{Event, block, in_sight, properties};
 use smallvec::SmallVec;
+
+#[derive(Clone, Copy)]
+pub(super) enum Victim {
+    Player(usize),
+    Entity(crate::entity::Slot),
+}
 
 pub(super) struct Progress {
     #[cfg(test)]
@@ -25,6 +29,8 @@ pub(super) struct Progress {
     complete: Bits,
     visible: Bits,
     changed: Vec<u16>,
+    /// A reload means the client needs all of it again.
+    pub resend: bool,
     tab: Option<u16>,
     slots: [(ItemId, u8); 41],
     age: u32,
@@ -34,15 +40,10 @@ pub(super) struct Progress {
 }
 
 impl Progress {
-    pub fn new(saved: Saved) -> Self {
-        let mut complete = Bits::new(tree::count());
-        if !saved.is_empty() {
-            for i in 0..tree::count() as u16 {
-                if saved.done(i) {
-                    complete.set(i, true);
-                }
-            }
-        }
+    /// Progress may have been read before the reload that is now in use.
+    pub fn new(mut saved: Saved) -> Self {
+        saved.renumber();
+        let complete = Self::completed(&saved);
         Self {
             #[cfg(test)]
             filled_bucket: false,
@@ -50,6 +51,7 @@ impl Progress {
             complete,
             visible: Bits::new(tree::count()),
             changed: Vec::new(),
+            resend: false,
             tab: None,
             slots: [(ItemId(0), 0); 41],
             age: 0,
@@ -58,8 +60,40 @@ impl Progress {
             levitating: None,
         }
     }
+    fn completed(saved: &Saved) -> Bits {
+        let mut complete = Bits::new(tree::count());
+        if !saved.is_empty() {
+            for i in 0..tree::count() as u16 {
+                if saved.done(i) {
+                    complete.set(i, true);
+                }
+            }
+        }
+        complete
+    }
+
+    /// Moves over to the advancements a reload has put in use.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn renumber(&mut self) {
+        let old = self.saved.tree();
+        if old == tree::Tree::current() {
+            return;
+        }
+        self.tab = self.tab.and_then(|tab| tree::find(old.get(tab).id()));
+        self.saved.renumber();
+        self.complete = Self::completed(&self.saved);
+        self.visible = Bits::new(tree::count());
+        self.changed.clear();
+        self.resend = true;
+    }
+
     pub fn done(&self, i: u16) -> bool {
         self.complete.has(i)
+    }
+
+    /// Whether a criterion has been met.
+    pub fn met(&self, criterion: u16) -> bool {
+        self.saved.has(criterion)
     }
 
     /// A completed branch exposes its ancestors and two further display
@@ -199,20 +233,53 @@ impl Game {
         true
     }
 
+    /// Gives a player the rewards that were stopped. The next tick does, or
+    /// before that `settle_now`.
+    pub(super) fn settle_rewards(&mut self, index: usize) {
+        for table in std::mem::take(&mut self.players[index].owed) {
+            self.award_loot(index, table, true);
+        }
+    }
+
+    /// Does it before a save or before they leave, which can't wait for the
+    /// next tick. A file only says that the advancement is done, not that
+    /// its reward is still to come.
+    pub(super) fn settle_now(&mut self, index: usize) {
+        if !self.players[index].owed.is_empty() {
+            tables::apart(|| self.settle_rewards(index));
+        }
+    }
+
+    /// Gives a player the loot of an advancement. If its table is stopped it
+    /// gets a second go in the next tick, which has steps of its own.
+    pub(super) fn award_loot(&mut self, index: usize, table: &'static str, again: bool) {
+        let rolled = crate::loot::command_roll(
+            &mut self.world,
+            table,
+            &glowberry_protocol::item::ItemStack::EMPTY,
+            None,
+            self.players[index].luck(),
+            Stage::when(|| {
+                let player = &self.players[index];
+                let cast = Cast::around(&self.players, &self.entities);
+                Stage::new(cast.by(Who::Player(player))).at(player.position)
+            }),
+        );
+        let stacks = match rolled {
+            Ok(stacks) => stacks,
+            Err(stock) if again => stock.take(),
+            Err(_) => return self.players[index].owed.push(table),
+        };
+        for stack in stacks {
+            let remainder = self.players[index].inventory.add(stack);
+            self.drop_given_item(index, remainder);
+        }
+    }
+
     fn reward(&mut self, index: usize, i: u16) {
         let entry = tree::get(i);
         for table in entry.loot() {
-            let luck = self.players[index].effects.luck();
-            for stack in crate::loot::command_roll(
-                &mut self.world,
-                table,
-                &glowberry_protocol::item::ItemStack::EMPTY,
-                None,
-                luck,
-            ) {
-                let remainder = self.players[index].inventory.add(stack);
-                self.drop_given_item(index, remainder);
-            }
+            self.award_loot(index, table, false);
         }
         let player = &mut self.players[index];
         if entry.experience() != 0 {
@@ -221,16 +288,6 @@ impl Game {
         }
         for recipe in entry.recipes() {
             player.inventory.recipe_book_mut().award(recipe);
-        }
-        static WARNED: std::sync::Mutex<std::collections::BTreeSet<&str>> =
-            std::sync::Mutex::new(std::collections::BTreeSet::new());
-        if let Some(function) = entry.function()
-            && WARNED.lock().unwrap().insert(function)
-        {
-            tracing::warn!(
-                function,
-                "advancement reward functions require data pack function support"
-            );
         }
         if !entry.display().is_empty()
             && self
@@ -252,10 +309,10 @@ impl Game {
                     display_name(i).into(),
                 ],
             );
-            self.broadcast(&SystemChat {
-                text: &text,
-                overlay: false,
-            });
+            self.announce(&text);
+        }
+        if let Some(function) = entry.function() {
+            commands::functions::reward(self, index, function);
         }
     }
 
@@ -282,8 +339,14 @@ impl Game {
 
     pub(super) fn trigger(&mut self, index: usize, trigger: &str, event: Event<'_>) {
         #[cfg(test)]
-        if trigger == "minecraft:filled_bucket" {
-            self.players[index].progress.filled_bucket = true;
+        {
+            if trigger == "minecraft:filled_bucket" {
+                self.players[index].progress.filled_bucket = true;
+            }
+            if let Some(trace) = &mut self.world.trace {
+                let id = self.players[index].entity_id;
+                trace.push(crate::world::Traced::Criterion(id, trigger.into()));
+            }
         }
         self.dispatch(index, tree::listeners(trigger), event);
     }
@@ -365,15 +428,19 @@ impl Game {
     }
 
     pub(super) fn tick_advancements(&mut self, index: usize, reset: bool) {
-        static TICK: std::sync::OnceLock<&[tree::Listener]> = std::sync::OnceLock::new();
-        let tick = *TICK.get_or_init(|| tree::listeners("minecraft:tick"));
+        let tick = *self
+            .tick_listeners
+            .get_or_insert_with(|| tree::listeners("minecraft:tick"));
         if !tick.is_empty() {
             self.dispatch(index, tick, Event::default());
         }
         self.inventory_criteria(index);
         self.tick_locations(index);
         self.flush_book(index);
-        self.flush_advancements(index, reset, true);
+        // Vanilla carries out several reloads in a row before it gets here.
+        let more = self.reloads.as_ref().is_some_and(|r| r.holds_load());
+        let resend = !more && std::mem::take(&mut self.players[index].progress.resend);
+        self.flush_advancements(index, reset || resend, true);
     }
 }
 
@@ -503,7 +570,7 @@ impl Game {
     pub(super) fn attack_criteria(
         &mut self,
         index: usize,
-        mob: Option<crate::entity::Slot>,
+        victim: Victim,
         source: &str,
         direct: Option<i32>,
         amount: f32,
@@ -514,7 +581,7 @@ impl Game {
             .map(|slot| self.entities.description(slot).0)
             .unwrap_or("minecraft:player");
         let event = || Event {
-            mob,
+            victim: Some(victim),
             entity: Some("minecraft:player"),
             damage: Some(source),
             direct: Some(direct),
@@ -523,16 +590,17 @@ impl Game {
         };
         self.trigger(index, "minecraft:player_hurt_entity", event());
         if killed {
-            let kind = mob.map_or("minecraft:player", |slot| {
-                self.entities.mob(slot).type_id.name()
-            });
+            let kind = match victim {
+                Victim::Player(_) => "minecraft:player",
+                Victim::Entity(slot) => self.entities.mob(slot).type_id.name(),
+            };
             self.players[index]
                 .statistics
                 .kill(glowberry_data::EntityTypeId::from_name(kind).unwrap());
             self.dispatch(index, tree::for_kill(kind), event());
             // The registered captain trigger is separate from the stock
             // advancement, which tests the banner on player_killed_entity.
-            if let Some(slot) = mob
+            if let Victim::Entity(slot) = victim
                 && !tree::listeners("minecraft:voluntary_exile").is_empty()
             {
                 let victim = self.entities.mob(slot);

@@ -36,7 +36,7 @@ impl Game {
     /// nobody can bypass protection, so vanilla leaves spawn open.
     pub(super) fn spawn_protects(&self, index: usize, pos: BlockPos) -> bool {
         let [x, _, z] = self.world.spawn().pos;
-        let radius = self.shared.config.spawn_protection;
+        let radius = self.shared.config.spawn_protection.get();
         if radius == 0
             || self.world.dimension() != crate::world::Dimension::Overworld
             || pos.x.abs_diff(x).max(pos.z.abs_diff(z)) > radius
@@ -70,7 +70,7 @@ impl Game {
         if bucket.is_none() && !surface_plant && !bottle && !egg && boat.is_none() {
             return;
         }
-        if !(player.game_mode.may_build() || (bottle && player.game_mode == GameMode::Adventure))
+        if player.game_mode == GameMode::Spectator
             || player.vitals.is_dead()
             || player.awaiting_teleport.is_some()
             || !packet.yaw.is_finite()
@@ -81,10 +81,53 @@ impl Game {
         // A click can carry a newer view direction than the last movement.
         player.yaw = packet.yaw % 360.0;
         player.pitch = packet.pitch.clamp(-90.0, 90.0);
+        if bottle {
+            let body = player.hitbox();
+            let reach = glowberry_data::Aabb {
+                min: body.min.map(|v| v - 2.),
+                max: body.max.map(|v| v + 2.),
+            };
+            // Ownership decides even while the cloud is waiting or has no custom particle.
+            let found = self.entities.clouds_in(reach).find_map(|(slot, cloud)| {
+                if cloud.owner == 0 {
+                    return None;
+                }
+                let owner = self.entities.find_mob_by_uuid(cloud.owner)?;
+                Some((slot, self.entities.mob(owner).ty.hooks.bottled_cloud?))
+            });
+            if let Some((slot, (item, sound))) = found {
+                let cloud = self.entities.cloud_mut(slot);
+                cloud.radius = (cloud.radius - 0.5).max(0.);
+                let pos = player.position;
+                let cloud_id = cloud.id;
+                let bottle = held.clone();
+                self.entity_sound(sound, pos, 1., 1.);
+                self.trigger(
+                    index,
+                    "minecraft:player_interacted_with_entity",
+                    super::advancements::Event {
+                        item: Some(&bottle),
+                        source_id: Some(cloud_id),
+                        ..Default::default()
+                    },
+                );
+                self.world.game_event(
+                    &self.rules,
+                    glowberry_data::game_event::FLUID_PICKUP,
+                    pos,
+                    false,
+                    None,
+                );
+                self.send_cloud_size(slot);
+                self.finish_bucket(index, hand, stack(item));
+                return;
+            }
+        }
         let actor = player.actor();
         let ray = ray::Ray::from_actor(&actor);
         if let Some(kind) = boat {
             if let Some((block, at)) = ray.boat_target(&self.world)
+                && player.can_place(&self.world, block, held)
                 && !self.spawn_protects(index, block)
             {
                 self.place_boat(index, hand, kind, at);
@@ -97,6 +140,10 @@ impl Game {
         ) else {
             return;
         };
+        // Eggs share their permission check with the direct block click.
+        if !bottle && !egg && !player.can_place(&self.world, hit, held) {
+            return;
+        }
         if self.spawn_protects(index, hit) {
             self.players[index].send(&play::SystemChat {
                 text: &spawn_protection_message(hit),
@@ -110,7 +157,7 @@ impl Game {
             return;
         }
         let player = &self.players[index];
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         if bottle {
             if level.is_water_source(hit) {
                 pickup_sound(&mut level, player, "minecraft:item.bottle.fill");
@@ -121,7 +168,7 @@ impl Game {
             return;
         }
         let Some(bucket) = bucket else {
-            let obstacles: Vec<Aabb> = self.players.iter().map(Player::hitbox).collect();
+            let obstacles = super::obstacles(&self.players, &self.entities, hit);
             let actor = player.actor();
             let item = if hand == Hand::Off {
                 actor.off_hand
@@ -141,6 +188,11 @@ impl Game {
         let mut release = None;
         let result = if bucket == Bucket::Empty {
             pick_up(&mut level, hit).map(|(item, sound)| {
+                level.emit_game_event(
+                    hit,
+                    glowberry_data::game_event::FLUID_PICKUP,
+                    level.block(hit),
+                );
                 pickup_sound(&mut level, player, sound);
                 item
             })
@@ -154,6 +206,13 @@ impl Game {
                 player.entity_id,
             )
             .map(|pos| {
+                if !matches!(bucket, Bucket::Animal(kind) if !kind.wet) {
+                    level.emit_game_event(
+                        pos,
+                        glowberry_data::game_event::FLUID_PLACE,
+                        level.block(pos),
+                    );
+                }
                 if let Bucket::Animal(_) = bucket {
                     let held = player.inventory.slot(super::bows::hand_slot(player, hand));
                     release = Some((pos, held.clone()));
@@ -175,6 +234,11 @@ impl Game {
     pub(super) fn release_bucket(&mut self, pos: BlockPos, stack: &ItemStack) {
         let registry = self.world.mob_registry();
         if let Some(mut mob) = aquatic::release(stack, pos, registry, &mut self.rng) {
+            // A land animal let out into a wall goes on top of it.
+            if mob.ty.hooks.scoop.is_some() && self.rules.counts_as_solid(self.world.block(pos)) {
+                mob.pos[1] += 1.;
+                mob.sync.base = mob.pos;
+            }
             mob.id = self.next_entity_id;
             self.next_entity_id += 1;
             self.entities.add_mob(mob, registry);
@@ -182,6 +246,14 @@ impl Game {
     }
 
     pub(super) fn finish_bucket(&mut self, index: usize, hand: Hand, result: ItemStack) {
+        let player = &mut self.players[index];
+        let slot = super::bows::hand_slot(player, hand);
+        player.statistics.used(player.inventory.slot(slot).item());
+        self.exchange_bucket(index, hand, result);
+    }
+
+    /// Catching an animal doesn't count as using the bucket.
+    pub(super) fn exchange_bucket(&mut self, index: usize, hand: Hand, result: ItemStack) {
         if !result.is_empty() && result.item().name().ends_with("_bucket") {
             self.trigger(
                 index,
@@ -192,13 +264,6 @@ impl Game {
                 },
             );
         }
-        let player = &mut self.players[index];
-        player.statistics.used(
-            player
-                .inventory
-                .slot(super::bows::hand_slot(player, hand))
-                .item(),
-        );
         exchange(&mut self.players[index].inventory, hand, result);
         self.finish_item_exchange(index, hand);
     }
@@ -225,11 +290,7 @@ impl Game {
 
     fn finish_item_exchange(&mut self, index: usize, hand: Hand) {
         let player = &self.players[index];
-        let swing = encode(&HandSwing {
-            stab_ticks: None,
-            entity_id: player.entity_id,
-            hand,
-        });
+        let swing = encode(&HandSwing::whack(player.entity_id, hand));
         let chunk = ChunkPos::containing(player.position[0], player.position[2]);
         let entity_id = player.entity_id;
         for other in &self.players {
@@ -321,6 +382,105 @@ mod tests {
         fn set_block(&mut self, pos: BlockPos, state: BlockState) -> Option<BlockState> {
             Some(self.0.insert(pos, state).unwrap_or(blocks::AIR))
         }
+    }
+
+    fn fill(game: &mut Game) -> &'static str {
+        game.players[0]
+            .inventory
+            .set_slot(HOTBAR.start, stack("minecraft:glass_bottle"));
+        game.use_equipped_item(
+            0,
+            UseItem {
+                hand: Hand::Main,
+                sequence: 1,
+                yaw: 0.,
+                pitch: 0.,
+            },
+        );
+        game.players[0].inventory.main_hand().item().name()
+    }
+
+    #[test]
+    fn dragon_breath_reach_matches_vanilla() {
+        use crate::entity::{cloud, mob::vanilla::dragon, saved};
+        use crate::game::entity_chunks::tests::{join_probe, load, open_game};
+        use glowberry_nbt::Compound;
+        let Some(path) = std::env::var_os("GLOWBERRY_SHULKER_TRACE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = open_game(dir.path());
+        load(&mut game, ChunkPos { x: 0, z: 0 });
+        let at = [8.5, 100., 4.5];
+        join_probe(&mut game, at);
+        game.players[0].awaiting_teleport = None;
+        let owner = game.summon(dragon::NAME, at, Compound::new()).unwrap();
+        let id = game.entities.mob(owner).uuid.as_u128();
+        let mut rows = 0;
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let Some(row) = line.strip_prefix("reach ") else {
+                continue;
+            };
+            let (gap, radius) = row.split_once(' ').unwrap();
+            let pos = [at[0] + gap.parse::<f64>().unwrap(), at[1], at[2]];
+            let slot = game
+                .summon(
+                    cloud::NAME,
+                    pos,
+                    Compound::new().with("Owner", saved::uuid_words(id)),
+                )
+                .unwrap();
+            fill(&mut game);
+            let cloud = game.entities.cloud_mut(slot);
+            assert_eq!(
+                cloud.radius,
+                radius.trim_end_matches('f').parse::<f32>().unwrap(),
+                "{line}"
+            );
+            cloud.removed = true;
+            rows += 1;
+        }
+        assert_eq!(rows, 4);
+    }
+
+    #[test]
+    fn dragon_breath_needs_a_dragon_owner_even_before_the_first_dose() {
+        use crate::entity::{cloud, mob::vanilla::dragon};
+        use crate::game::entity_chunks::tests::{join_probe, load, open_game};
+        use glowberry_nbt::Compound;
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = open_game(dir.path());
+        load(&mut game, ChunkPos { x: 0, z: 0 });
+        let at = [8.5, 100., 4.5];
+        join_probe(&mut game, at);
+        game.players[0].awaiting_teleport = None;
+        let owner = game.summon(dragon::NAME, at, Compound::new()).unwrap();
+        let id = game.entities.mob(owner).uuid.as_u128();
+        let mut mist = cloud::Cloud::new(37, at, 0, ItemStack::EMPTY);
+        mist.breath = true;
+        let slot = game.entities.add_cloud(mist);
+        assert_eq!(fill(&mut game), "minecraft:glass_bottle");
+        let mist = game.entities.cloud_mut(slot);
+        mist.breath = false;
+        mist.owner = id;
+        game.world.trace = Some(Vec::new());
+        assert_eq!(fill(&mut game), "minecraft:dragon_breath");
+        assert!(game.world.trace.as_ref().unwrap().iter().any(|entry|
+            matches!(entry, crate::world::Traced::Criterion(_, name) if name.as_ref() == "minecraft:player_interacted_with_entity")
+        ));
+        assert_eq!(game.entities.cloud(slot).radius, 2.5);
+        game.players[0].inventory.set_creative_mode(true);
+        game.players[0].game_mode = GameMode::Creative;
+        game.entities.cloud_mut(slot).radius = 0.4;
+        assert_eq!(fill(&mut game), "minecraft:glass_bottle");
+        assert_eq!(game.entities.cloud(slot).radius, 0.);
+        assert!(!game.entities.cloud(slot).removed);
+        assert!(
+            HOTBAR
+                .chain(MAIN)
+                .any(|i| game.players[0].inventory.slot(i).item().name()
+                    == "minecraft:dragon_breath")
+        );
     }
 
     #[test]
@@ -447,8 +607,12 @@ mod tests {
             main_hand: &empty,
             off_hand: &empty,
             creative: false,
+            reach: 4.5,
             hungry: false,
             may_build: true,
+            can_edit: true,
+            operator: false,
+            text_filtering: false,
         };
         let ray = ray::Ray::from_actor(&actor);
         assert_eq!(ray.target(&world, true), Some((source, Direction::North)));
@@ -571,8 +735,12 @@ mod tests {
             main_hand: &bucket,
             off_hand: &ItemStack::EMPTY,
             creative: false,
+            reach: 4.5,
             hungry: false,
             may_build: true,
+            can_edit: true,
+            operator: false,
+            text_filtering: false,
         };
         let powdered = glowberry_protocol::packets::block::BlockHit {
             pos: hit,

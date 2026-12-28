@@ -1,6 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use glowberry_data::{BlockId, BlockState, EntityTypeId, ItemId, StaticRegistry, TagKey};
+use glowberry_data::{Aabb, BlockId, BlockState, EntityTypeId, ItemId, StaticRegistry, TagKey};
 use glowberry_nbt::{Compound, Tag};
 use glowberry_protocol::{
     Text,
@@ -10,10 +10,15 @@ use glowberry_protocol::{
 use smallvec::SmallVec;
 use uuid::Uuid;
 
-use super::{CommandError, ConnId, Dimension, Game, Player, Sender};
+use super::{
+    CommandError, ConnId, Dimension, Game, Player, Sender, Suggestion, edit,
+    filters::{self, Filters, Found},
+    locate, snbt, suggestion,
+};
 use crate::{
-    entity::{Entities, Slot},
-    game::effects::Living,
+    entity::{Entities, Slot, Window},
+    game::{effects::Living, storage::lock::subset},
+    world::{World, chunk::ChunkPos},
 };
 
 pub(super) struct Cursor<'a> {
@@ -67,6 +72,15 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn string(&mut self) -> Result<String, CommandError> {
+        self.text(false)
+    }
+
+    /// A string as SNBT writes it, which has more escapes than an argument.
+    pub fn snbt_string(&mut self) -> Result<String, CommandError> {
+        self.text(true)
+    }
+
+    fn text(&mut self, snbt: bool) -> Result<String, CommandError> {
         let Some(quote @ ('\'' | '"')) = self.peek() else {
             return Ok(self.word().to_owned());
         };
@@ -77,6 +91,7 @@ impl<'a> Cursor<'a> {
                 ch if ch == quote => return Ok(value),
                 '\\' => match self.read() {
                     Some(ch) if ch == quote || ch == '\\' => value.push(ch),
+                    Some(ch) if snbt && let Some(ch) = self.escape(ch) => value.push(ch),
                     Some(ch) => {
                         return Err(CommandError::with_args(
                             "parsing.quote.escape",
@@ -90,6 +105,66 @@ impl<'a> Cursor<'a> {
             }
         }
         Err(self.error("parsing.quote.expected.end"))
+    }
+
+    /// What a letter after a backslash stands for in SNBT.
+    fn escape(&mut self, letter: char) -> Option<char> {
+        let digits = match letter {
+            'b' => return Some('\u{8}'),
+            'f' => return Some('\u{c}'),
+            'n' => return Some('\n'),
+            'r' => return Some('\r'),
+            's' => return Some(' '),
+            't' => return Some('\t'),
+            '\'' | '"' => return Some(letter),
+            'x' => 2,
+            'u' => 4,
+            'U' => 8,
+            _ => return None,
+        };
+        let mut code = self.hex(digits)?;
+        if digits == 4 && matches!(code, 0xd800..0xe000) {
+            // Half of a character that takes two. One on its own is nothing.
+            let at = self.pos;
+            let low = (code < 0xdc00 && self.eat('\\') && self.eat('u'))
+                .then(|| self.hex(4))
+                .flatten()
+                .filter(|low| matches!(low, 0xdc00..0xe000));
+            code = match low {
+                Some(low) => 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00),
+                None => {
+                    self.pos = at;
+                    char::REPLACEMENT_CHARACTER.into()
+                }
+            };
+        }
+        char::from_u32(code)
+    }
+
+    fn hex(&mut self, digits: usize) -> Option<u32> {
+        let code = self.rest().get(..digits)?;
+        if !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        self.pos += digits;
+        u32::from_str_radix(code, 16).ok()
+    }
+
+    /// A whole number, as an index is written.
+    pub(super) fn whole(&mut self) -> Result<i32, CommandError> {
+        let start = self.pos;
+        let rest = self.rest();
+        let end = rest
+            .find(|ch: char| !ch.is_ascii_digit() && !matches!(ch, '-' | '.'))
+            .unwrap_or(rest.len());
+        self.pos += end;
+        let text = &rest[..end];
+        if text.is_empty() {
+            return Err(self.error("parsing.int.expected"));
+        }
+        text.parse().map_err(|_| {
+            CommandError::with_args("parsing.int.invalid", [text.to_owned().into()], Some(start))
+        })
     }
 
     pub fn error(&self, key: &'static str) -> CommandError {
@@ -190,11 +265,16 @@ impl<const N: usize> Coordinates<N> {
 
     pub fn parse_block_pos(reader: &mut Cursor<'_>) -> Result<Self, CommandError> {
         let start = reader.pos;
-        let local = N == 3 && reader.peek() == Some('^');
+        let local = reader.peek() == Some('^');
+        let incomplete = if N == 3 {
+            "argument.pos3d.incomplete"
+        } else {
+            "argument.pos2d.incomplete"
+        };
         let mut axes = [Axis::default(); N];
         for (index, axis) in axes.iter_mut().enumerate() {
             if index > 0 && !reader.eat(' ') {
-                return Err(CommandError::at("argument.pos3d.incomplete", start));
+                return Err(CommandError::at(incomplete, start));
             }
             let Some(ch) = reader.peek() else {
                 return Err(reader.error("argument.pos.missing.int"));
@@ -227,6 +307,20 @@ impl<const N: usize> Coordinates<N> {
 }
 
 impl Coordinates<3> {
+    /// Two whole block coordinates, for a column.
+    pub fn parse_column(reader: &mut Cursor<'_>) -> Result<Self, CommandError> {
+        let flat = Coordinates::<2>::parse_block_pos(reader)?;
+        let [x, z] = flat.axes;
+        let y = Axis {
+            value: 0.0,
+            relative: true,
+        };
+        Ok(Self {
+            axes: [x, y, z],
+            local: flat.local,
+        })
+    }
+
     pub fn position(self, origin: [f64; 3], yaw: f32, pitch: f32) -> [f64; 3] {
         if !self.local {
             return std::array::from_fn(|axis| self.axes[axis].apply(origin[axis]));
@@ -287,16 +381,30 @@ enum Order {
 pub(in crate::game) enum Origin<'a> {
     Player(&'a Player),
     Branch([f64; 3], Option<i32>),
+    /// An entity still being put in the world. Only `@s` finds it, and it has
+    /// no place of its own yet.
+    Arriving(i32),
     Block(BlockPos),
     Position([f64; 3]),
 }
 
 impl Origin<'_> {
+    /// Who `@s` is.
+    pub(super) fn actor(self) -> Option<i32> {
+        match self {
+            Self::Player(player) => Some(player.entity_id),
+            Self::Branch(_, id) => id,
+            Self::Arriving(id) => Some(id),
+            Self::Block(_) | Self::Position(_) => None,
+        }
+    }
+
     pub(super) fn position(self) -> [f64; 3] {
         match self {
             Self::Player(player) => player.position,
             Self::Block(pos) => [pos.x, pos.y, pos.z].map(|n| f64::from(n) + 0.5),
             Self::Position(pos) | Self::Branch(pos, _) => pos,
+            Self::Arriving(_) => [0.0; 3],
         }
     }
 }
@@ -328,6 +436,7 @@ pub(super) struct Query {
     types: SmallVec<[TypeFilter; 1]>,
     origin: [Option<f64>; 3],
     distance: Option<(f64, f64)>,
+    filters: Option<Box<Filters>>,
 }
 
 #[derive(Clone, Copy)]
@@ -401,7 +510,45 @@ pub(super) const SELECTORS: [(&str, &str); 6] = [
     ("@n", "argument.entity.selector.nearestEntity"),
 ];
 
+/// What a selector can ask for, in the order `Query::options` numbers them.
+const OPTIONS: [&str; 21] = [
+    "name",
+    "x",
+    "y",
+    "z",
+    "distance",
+    "limit",
+    "sort",
+    "type",
+    "team",
+    "scores",
+    "tag",
+    "dx",
+    "dy",
+    "dz",
+    "level",
+    "y_rotation",
+    "x_rotation",
+    "gamemode",
+    "advancements",
+    "nbt",
+    "predicate",
+];
+
+/// What a search is gathered into, and whether the order makes a difference.
+trait Gather<T>: FromIterator<T> {
+    const ORDERED: bool;
+}
+
+impl<T> Gather<T> for Vec<T> {
+    const ORDERED: bool = true;
+}
+
 struct Count(usize);
+
+impl Gather<Target> for Count {
+    const ORDERED: bool = false;
+}
 
 impl FromIterator<Target> for Count {
     fn from_iter<I: IntoIterator<Item = Target>>(targets: I) -> Self {
@@ -450,7 +597,7 @@ impl Selector {
 
     pub fn select(&self, game: &Game, source: Sender) -> Vec<usize> {
         self.resolve(
-            game.world.board(),
+            game,
             source.origin(game),
             game.players.iter().enumerate(),
             std::iter::empty(),
@@ -459,7 +606,7 @@ impl Selector {
 
     pub fn select_living(&self, game: &Game, source: Sender) -> Vec<Living> {
         self.resolve(
-            game.world.board(),
+            game,
             source.origin(game),
             game.players
                 .iter()
@@ -467,17 +614,13 @@ impl Selector {
                 .map(|(i, p)| (Living::Player(i), p)),
             game.entities
                 .mob_slots()
-                .map(|slot| (Living::Mob(slot), &game.entities, slot)),
+                .map(|slot| (Living::Mob(slot), &game.entities, slot))
+                .chain(
+                    game.entities
+                        .stand_slots()
+                        .map(|slot| (Living::Stand(slot), &game.entities, slot)),
+                ),
         )
-    }
-
-    /// Explicit selector coordinates override the sign's position one axis at a time.
-    pub fn set_origin(&mut self, position: [f64; 3]) {
-        if let Self::Query(query) = self {
-            for (axis, fallback) in query.origin.iter_mut().zip(position) {
-                axis.get_or_insert(fallback);
-            }
-        }
     }
 
     pub fn select_players(&self, game: &Game, source: Sender) -> Vec<ConnId> {
@@ -498,10 +641,11 @@ impl Selector {
         self.collect_entities::<Count>(game, source).0
     }
 
-    fn collect_entities<C: FromIterator<Target>>(&self, game: &Game, source: Origin<'_>) -> C {
+    fn collect_entities<C: Gather<Target>>(&self, game: &Game, source: Origin<'_>) -> C {
         // An explicit origin or distance (even 0..) limits the search to this dimension.
         let local = matches!(self, Self::Query(q) if q.distance.is_some()
-            || q.origin.iter().any(Option::is_some));
+            || q.origin.iter().any(Option::is_some)
+            || q.area(source).is_some());
         let worlds = || {
             game.entity_sets()
                 .filter(|(dim, _, _)| !local || *dim == game.dimension())
@@ -509,16 +653,51 @@ impl Selector {
         let players = worlds()
             .flat_map(|(_, players, _)| players.iter().map(|p| (Target::Player(p.conn), p)));
         if matches!(self, Self::Query(q) if q.source_only) {
-            let actor = match source {
-                Origin::Branch(_, id) => id,
-                Origin::Player(p) => Some(p.entity_id),
-                _ => None,
-            };
+            let actor = source.actor();
             let entities = worlds().filter_map(|(dim, _, pool)| {
                 let slot = pool.by_id(actor?)?;
                 Some((Target::Entity(dim, slot), pool, slot))
             });
-            return self.resolve(game.world.board(), source, players, entities);
+            return self.resolve(game, source, players, entities);
+        }
+        let arriving = match source {
+            Origin::Arriving(id) => Some(id),
+            _ => None,
+        };
+        let present = move |id| arriving != Some(id);
+        let selectable = move |world: &World, entities: &Entities, slot: Slot| {
+            let (id, _, [x, _, z]) = entities.identity(slot);
+            present(id) && world.loaded(ChunkPos::containing(x, z)).is_some()
+        };
+        if let Self::Query(query) = self
+            && !query.only_players
+            && let Some(area) = query.area(source)
+        {
+            // Everybody in a section comes out together, players among them. A
+            // section is in one chunk, so that is only looked up once.
+            let (dim, pool) = (game.dimension(), &game.entities);
+            let mut found: Vec<_> = players
+                .map(|(target, player)| {
+                    let rank = Entities::section_rank(player.position);
+                    (rank, Some((target, Found::Player(player))), &[][..])
+                })
+                .collect();
+            for (rank, chunk, slots) in pool.sections_near(&area) {
+                if game.world.loaded(chunk).is_some() {
+                    found.push((rank, None, slots));
+                }
+            }
+            if C::ORDERED {
+                found.sort_by_key(|&(rank, ..)| rank);
+            }
+            let found = found.into_iter().flat_map(|(_, player, slots)| {
+                let entities = slots
+                    .iter()
+                    .filter(|&&slot| !pool.removed(slot) && present(pool.identity(slot).0))
+                    .map(move |&slot| (Target::Entity(dim, slot), Found::Entity(pool, slot)));
+                player.into_iter().chain(entities)
+            });
+            return query.pick(game, source, found);
         }
         let entities = game
             .entity_worlds()
@@ -527,21 +706,16 @@ impl Selector {
                 let dim = world.dimension();
                 entities
                     .all_slots()
-                    .filter(move |&slot| {
-                        let [x, _, z] = entities.identity(slot).2;
-                        world
-                            .loaded(crate::world::chunk::ChunkPos::containing(x, z))
-                            .is_some()
-                    })
+                    .filter(move |&slot| selectable(world, entities, slot))
                     .map(move |slot| (Target::Entity(dim, slot), entities, slot))
             });
-        self.resolve(game.world.board(), source, players, entities)
+        self.resolve(game, source, players, entities)
     }
 
     /// Each command supplies just the kinds of target it can act on.
-    fn resolve<'a, T, C: FromIterator<T>>(
+    fn resolve<'a, T, C: Gather<T>>(
         &self,
-        board: &crate::world::scoreboard::Board,
+        game: &Game,
         source: Origin<'_>,
         mut players: impl Iterator<Item = (T, &'a Player)>,
         entities: impl Iterator<Item = (T, &'a Entities, Slot)>,
@@ -563,7 +737,7 @@ impl Selector {
                 })
                 .into_iter()
                 .collect(),
-            Self::Query(query) => query.select(board, source, players, entities),
+            Self::Query(query) => query.select(game, source, players, entities),
         }
     }
 }
@@ -603,6 +777,7 @@ impl Query {
             types: SmallVec::new(),
             origin: [None; 3],
             distance: None,
+            filters: None,
         };
         if reader.eat('[') {
             query.options(reader)?;
@@ -611,7 +786,8 @@ impl Query {
     }
 
     fn options(&mut self, reader: &mut Cursor<'_>) -> Result<(), CommandError> {
-        let mut seen = 0u16;
+        let mut seen = 0u32;
+        let mut moded = false;
         loop {
             reader.skip_whitespace();
             if reader.eat(']') {
@@ -622,25 +798,12 @@ impl Query {
             }
             let start = reader.pos;
             let key = reader.string()?;
-            let option = match key.as_str() {
-                "name" => 0,
-                "x" => 1,
-                "y" => 2,
-                "z" => 3,
-                "distance" => 4,
-                "limit" => 5,
-                "sort" => 6,
-                "type" => 7,
-                "team" => 8,
-                "scores" => 9,
-                "tag" => 10,
-                _ => {
-                    return Err(CommandError::with_args(
-                        "argument.entity.options.unknown",
-                        [key.into()],
-                        Some(start),
-                    ));
-                }
+            let Some(option) = OPTIONS.iter().position(|option| *option == key) else {
+                return Err(CommandError::with_args(
+                    "argument.entity.options.unknown",
+                    [key.into()],
+                    Some(start),
+                ));
             };
             if seen & (1 << option) != 0 || (self.source_only && matches!(option, 5 | 6)) {
                 return Err(CommandError::with_args(
@@ -649,7 +812,7 @@ impl Query {
                     Some(start),
                 ));
             }
-            if !matches!(option, 7 | 10) {
+            if !matches!(option, 7 | 10 | 17 | 19 | 20) {
                 seen |= 1 << option;
             }
             reader.skip_whitespace();
@@ -717,10 +880,12 @@ impl Query {
                 }
                 10 => {
                     let inverted = reader.eat('!');
+                    reader.skip_whitespace();
                     self.tags.push((reader.word().to_owned(), inverted));
                 }
                 8 => {
                     let inverted = reader.eat('!');
+                    reader.skip_whitespace();
                     self.team = Some((reader.word().into(), inverted));
                 }
                 9 => {
@@ -758,7 +923,32 @@ impl Query {
                     }
                     self.types.push(filter);
                 }
-                _ => unreachable!(),
+                _ => {
+                    let filters = self.filters.get_or_insert_default();
+                    match option {
+                        11..=13 => filters.extend(option - 11, reader.number()?),
+                        14 => filters.level(reader)?,
+                        15 | 16 => filters.rotation(option - 15, reader)?,
+                        17 => {
+                            // Any number of modes can be ruled out, or one asked for.
+                            let first = !std::mem::replace(&mut moded, true);
+                            if filters.mode(reader)? {
+                                if !first {
+                                    return Err(CommandError::with_args(
+                                        "argument.entity.options.inapplicable",
+                                        [key.into()],
+                                        Some(start),
+                                    ));
+                                }
+                                seen |= 1 << option;
+                            }
+                        }
+                        18 => filters.advancements(reader)?,
+                        19 => filters.nbt(reader)?,
+                        _ => filters.predicate(reader)?,
+                    }
+                    self.only_players |= filters.players_only();
+                }
             }
             reader.skip_whitespace();
             if reader.eat(']') {
@@ -770,15 +960,52 @@ impl Query {
         }
     }
 
-    fn select<'a, T, C: FromIterator<T>>(
+    /// The part of the dimension it can only find anything in, if it says.
+    fn area(&self, source: Origin<'_>) -> Option<Aabb> {
+        let origin = self.corner(source);
+        if let Some(volume) = self.filters.as_ref().and_then(|f| f.volume(origin)) {
+            return Some(volume);
+        }
+        let (_, max) = self.distance.filter(|(_, max)| max.is_finite())?;
+        Some(Aabb {
+            min: origin.map(|n| n - max),
+            max: origin.map(|n| n + max),
+        })
+    }
+
+    fn corner(&self, source: Origin<'_>) -> [f64; 3] {
+        let position = source.position();
+        std::array::from_fn(|i| self.origin[i].unwrap_or(position[i]))
+    }
+
+    fn select<'a, T, C: Gather<T>>(
         &self,
-        board: &crate::world::scoreboard::Board,
+        game: &Game,
         source: Origin<'_>,
         players: impl Iterator<Item = (T, &'a Player)>,
         entities: impl Iterator<Item = (T, &'a Entities, Slot)>,
     ) -> C {
-        let position = source.position();
-        let origin: [f64; 3] = std::array::from_fn(|i| self.origin[i].unwrap_or(position[i]));
+        let include_entities =
+            !self.only_players && (!self.source_only || source.actor().is_some());
+        let found = players
+            .map(|(target, player)| (target, Found::Player(player)))
+            .chain(
+                entities
+                    .take(if include_entities { usize::MAX } else { 0 })
+                    .map(|(target, pool, slot)| (target, Found::Entity(pool, slot))),
+            );
+        self.pick(game, source, found)
+    }
+
+    /// Keeps whatever passes every test, in the order and number asked for.
+    fn pick<'a, T, C: Gather<T>>(
+        &self,
+        game: &Game,
+        source: Origin<'_>,
+        found: impl Iterator<Item = (T, Found<'a>)>,
+    ) -> C {
+        let board = game.world.board();
+        let origin = self.corner(source);
         let distance = |position: [f64; 3]| {
             position
                 .into_iter()
@@ -786,8 +1013,11 @@ impl Query {
                 .map(|(a, b)| (a - b).powi(2))
                 .sum::<f64>()
         };
-        let (min, max) = self.distance.unwrap_or((0.0, f64::INFINITY));
-        let range = min.powi(2)..=max.powi(2);
+        // Without a distance to keep to, even a place that is no number is in reach.
+        let in_reach = |dist: f64| {
+            self.distance
+                .is_none_or(|(min, max)| (min.powi(2)..=max.powi(2)).contains(&dist))
+        };
         let matches_holder = |name: &str| {
             self.team.as_ref().is_none_or(|(wanted, inverted)| {
                 (board.team(name).map_or("", |t| t.name()) == wanted) != *inverted
@@ -810,61 +1040,80 @@ impl Query {
             })
         };
         let matches_type = |kind: &str| self.types.iter().all(|filter| filter.matches(kind));
-        let players = players.filter_map(|(target, player)| {
-            if self.source_only
-                && !matches!(source, Origin::Player(p) if p.conn == player.conn)
-                && !matches!(source,Origin::Branch(_,Some(id)) if id == player.entity_id)
-                || self.alive_only && player.vitals.is_dead()
-            {
-                return None;
-            }
-            let dist = distance(player.position);
-            (range.contains(&dist)
-                && matches_type("minecraft:player")
-                && matches_holder(&player.name)
-                && matches_tags(player.data.as_ref().map(|d| &d.data))
-                && self
-                    .name
-                    .as_ref()
-                    .is_none_or(|(name, inverted)| (player.name == *name) != *inverted))
-            .then_some((target, dist))
+        let volume = self.filters.as_ref().and_then(|f| f.volume(origin));
+        // Players alone, or `@s`, don't go through sections.
+        let window = (!self.only_players && !self.source_only)
+            .then(|| self.area(source))
+            .flatten()
+            .map(|area| Window::around(&area));
+        let near = |position| window.is_none_or(|window| window.holds(position));
+        let candidates = found.filter_map(|(target, found)| {
+            let dist = match found {
+                Found::Player(player) => {
+                    if self.source_only && source.actor() != Some(player.entity_id)
+                        || self.alive_only && player.vitals.is_dead()
+                    {
+                        return None;
+                    }
+                    let dist = distance(player.position);
+                    let passes = in_reach(dist)
+                        && near(player.position)
+                        && matches_type("minecraft:player")
+                        && matches_holder(&player.name)
+                        && matches_tags(player.data.as_ref().map(|d| &d.data))
+                        && self
+                            .name
+                            .as_ref()
+                            .is_none_or(|(name, inverted)| (player.name == *name) != *inverted);
+                    passes.then_some(dist)?
+                }
+                Found::Entity(pool, slot) => {
+                    if self.source_only && source.actor() != Some(pool.identity(slot).0) {
+                        return None;
+                    }
+                    if self.alive_only && slot.is_mob() && pool.mob(slot).health <= 0.0 {
+                        return None;
+                    }
+                    let dist = distance(pool.identity(slot).2);
+                    let holder = || Uuid::from_u128(pool.identity(slot).1).to_string();
+                    let passes = in_reach(dist)
+                        && near(pool.identity(slot).2)
+                        && (self.types.is_empty() || matches_type(pool.description(slot).0))
+                        && (self.tags.is_empty() || matches_tags(pool.saved_fields(slot).1))
+                        && ((self.team.is_none() && self.scores.is_empty())
+                            || matches_holder(&holder()))
+                        && self.name.as_ref().is_none_or(|(name, inverted)| {
+                            super::names::entity_name_matches(pool, slot, name) != *inverted
+                        });
+                    passes.then_some(dist)?
+                }
+            };
+            self.filters
+                .as_ref()
+                .is_none_or(|filters| filters.admits(found, volume.as_ref()))
+                .then_some((target, found, dist))
         });
-        let include_entities = !self.only_players
-            && (!self.source_only || matches!(source, Origin::Branch(_, Some(_))));
-        let entities = entities
-            .take(if include_entities { usize::MAX } else { 0 })
-            .filter_map(|(target, pool, slot)| {
-                if self.source_only
-                    && !matches!(source,Origin::Branch(_,Some(id)) if id == pool.identity(slot).0)
-                {
-                    return None;
-                }
-                if self.alive_only && slot.is_mob() && pool.mob(slot).health <= 0.0 {
-                    return None;
-                }
-                let dist = distance(pool.identity(slot).2);
-                (range.contains(&dist)
-                    && (self.types.is_empty() || matches_type(pool.description(slot).0))
-                    && (self.tags.is_empty() || matches_tags(pool.saved_fields(slot).1))
-                    && ((self.team.is_none() && self.scores.is_empty())
-                        || matches_holder(&Uuid::from_u128(pool.identity(slot).1).to_string()))
-                    && self.name.as_ref().is_none_or(|(name, inverted)| {
-                        super::names::entity_name_matches(pool, slot, name) != *inverted
-                    }))
-                .then_some((target, dist))
-            });
-        let candidates = players.chain(entities);
-        if matches!(self.order, Order::Arbitrary) {
-            return candidates
+        // Predicates and saved data cost the most to work out, so only as many
+        // as it takes to reach the limit are asked about them.
+        let first = |candidates: &mut dyn Iterator<Item = (T, Found<'a>, f64)>| {
+            candidates
+                .filter(|&(_, found, _)| {
+                    self.filters
+                        .as_ref()
+                        .is_none_or(|filters| filters.asked_last(game, found))
+                })
                 .take(self.limit)
-                .map(|(target, _)| target)
-                .collect();
+                .map(|(target, ..)| target)
+                .collect()
+        };
+        if !C::ORDERED || matches!(self.order, Order::Arbitrary) {
+            return first(&mut { candidates });
         }
         let mut candidates: Vec<_> = candidates.collect();
         match self.order {
             Order::Arbitrary => unreachable!(),
-            Order::Nearest => candidates.sort_by(|a, b| a.1.total_cmp(&b.1)),
-            Order::Furthest => candidates.sort_by(|a, b| b.1.total_cmp(&a.1)),
+            Order::Nearest => candidates.sort_by(|a, b| a.2.total_cmp(&b.2)),
+            Order::Furthest => candidates.sort_by(|a, b| b.2.total_cmp(&a.2)),
             Order::Random => {
                 for i in (1..candidates.len()).rev() {
                     let Ok(random) = crate::host::entropy() else {
@@ -874,48 +1123,14 @@ impl Query {
                 }
             }
         }
-        candidates.truncate(self.limit);
-        candidates.into_iter().map(|(target, _)| target).collect()
+        first(&mut candidates.into_iter())
     }
 }
 
 fn distance_range(reader: &mut Cursor<'_>) -> Result<(f64, f64), CommandError> {
-    let start = reader.pos;
-    let bound = |reader: &mut Cursor<'_>| {
-        let start = reader.pos;
-        while reader.peek().is_some_and(|ch| {
-            ch.is_ascii_digit() || ch == '-' || (ch == '.' && !reader.rest().starts_with(".."))
-        }) {
-            reader.read();
-        }
-        let value = &reader.input[start..reader.pos];
-        if value.is_empty() {
-            return Ok(None);
-        }
-        value.parse::<f64>().map(Some).map_err(|_| {
-            CommandError::with_args(
-                "parsing.double.invalid",
-                [value.to_owned().into()],
-                Some(start),
-            )
-        })
-    };
-    let min = bound(reader)?;
-    let max = if reader.rest().starts_with("..") {
-        reader.pos += 2;
-        bound(reader)?
-    } else {
-        min
-    };
-    let key = match (min, max) {
-        (None, None) => "argument.range.empty",
-        (Some(min), Some(max)) if min > max => "argument.range.swapped",
-        (min, max) if min.or(max).is_some_and(|n| n < 0.0) => {
-            "argument.entity.options.distance.negative"
-        }
-        (min, max) => return Ok((min.unwrap_or(0.0), max.unwrap_or(f64::INFINITY))),
-    };
-    Err(CommandError::at(key, start))
+    let key = "argument.entity.options.distance.negative";
+    let (min, max) = filters::range(reader, "parsing.double.invalid", key)?;
+    Ok((min.unwrap_or(0.0), max.unwrap_or(f64::INFINITY)))
 }
 
 pub(super) fn parse_bool(reader: &mut Cursor<'_>) -> Result<bool, CommandError> {
@@ -941,7 +1156,7 @@ pub(super) fn parse_int(
     let start = reader.pos;
     while reader
         .peek()
-        .is_some_and(|ch| ch.is_ascii_digit() || ch == '-')
+        .is_some_and(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '.'))
     {
         reader.read();
     }
@@ -978,23 +1193,27 @@ pub(super) fn parse_float(
     min: Option<f32>,
     max: Option<f32>,
 ) -> Result<f32, CommandError> {
+    // A number too long for a float reads as infinity, which no argument takes.
+    let (min, max) = (min.unwrap_or(f32::MIN), max.unwrap_or(f32::MAX));
     let start = reader.pos;
-    let value = reader.number()? as f32;
-    if let Some(min) = min
-        && value < min
-    {
+    let value = reader.number().map_err(|mut error| {
+        error.key = match error.key {
+            "parsing.double.expected" => "parsing.float.expected",
+            _ => "parsing.float.invalid",
+        };
+        error
+    })? as f32;
+    if value < min {
         return Err(CommandError::with_args(
             "argument.float.low",
-            [format!("{min:?}").into(), format!("{value:?}").into()],
+            [min.into(), value.into()],
             Some(start),
         ));
     }
-    if let Some(max) = max
-        && value > max
-    {
+    if value > max {
         return Err(CommandError::with_args(
             "argument.float.big",
-            [format!("{max:?}").into(), format!("{value:?}").into()],
+            [max.into(), value.into()],
             Some(start),
         ));
     }
@@ -1002,7 +1221,6 @@ pub(super) fn parse_float(
 }
 
 pub(super) fn parse_time(reader: &mut Cursor<'_>, min: i32) -> Result<i32, CommandError> {
-    let start = reader.pos;
     let amount = reader.number()?;
     let unit = match reader.peek() {
         Some(ch) if ch.is_ascii_alphabetic() => {
@@ -1015,13 +1233,21 @@ pub(super) fn parse_time(reader: &mut Cursor<'_>, min: i32) -> Result<i32, Comma
         'd' => 24_000.0,
         's' => 20.0,
         't' => 1.0,
-        _ => return Err(CommandError::at("argument.time.invalid_unit", start)),
+        _ => return Err(CommandError::at("argument.time.invalid_unit", reader.pos)),
     };
-    let ticks = (amount * scale).round() as i32;
+    let ticks = (amount * scale).round();
+    if ticks > f64::from(i32::MAX) {
+        return Err(CommandError::with_args(
+            "argument.time.tick_count_too_high",
+            [i32::MAX.into(), (ticks as i64).into()],
+            Some(reader.pos),
+        ));
+    }
+    let ticks = ticks as i32;
     if ticks < min {
         return Err(CommandError::with_args(
             "argument.time.tick_count_too_low",
-            [min.into(), ticks.into()],
+            [min.into(), i64::from(ticks).into()],
             Some(reader.pos),
         ));
     }
@@ -1032,104 +1258,207 @@ pub(super) fn parse_resource_location<'a>(
     reader: &mut Cursor<'a>,
 ) -> Result<&'a str, CommandError> {
     let start = reader.pos;
+    let id = read_id(reader)?;
+    if id.is_empty() {
+        return Err(CommandError::at("argument.id.invalid", start));
+    }
+    Ok(id)
+}
+
+/// A function's name, or a tag's after a `#`. Vanilla lets either be empty.
+pub(super) fn parse_function(reader: &mut Cursor<'_>) -> Result<String, CommandError> {
+    let mark = if reader.eat('#') { "#" } else { "" };
+    let id = read_id(reader)?;
+    Ok(format!("{mark}{}", normalise_id(id)))
+}
+
+pub(super) fn read_id<'a>(reader: &mut Cursor<'a>) -> Result<&'a str, CommandError> {
+    let start = reader.pos;
     while reader.peek().is_some_and(|ch| {
         ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '-' | '.' | ':' | '/')
     }) {
         reader.read();
     }
     let id = &reader.input[start..reader.pos];
-    if id.is_empty() || id.matches(':').count() > 1 {
+    if id.matches(':').count() > 1 {
         return Err(CommandError::at("argument.id.invalid", start));
     }
     Ok(id)
 }
 
-pub(super) fn normalise_id(raw: &str) -> std::borrow::Cow<'_, str> {
-    if raw.contains(':') {
-        std::borrow::Cow::Borrowed(raw)
-    } else {
-        std::borrow::Cow::Owned(format!("minecraft:{raw}"))
+pub(crate) fn normalise_id(raw: &str) -> std::borrow::Cow<'_, str> {
+    match raw.split_once(':') {
+        Some(("", path)) => std::borrow::Cow::Owned(format!("minecraft:{path}")),
+        Some(_) => std::borrow::Cow::Borrowed(raw),
+        None => std::borrow::Cow::Owned(format!("minecraft:{raw}")),
     }
 }
 
-fn parse_block_properties(reader: &mut Cursor<'_>) -> Result<Vec<(String, String)>, CommandError> {
-    if !reader.eat('[') {
-        return Ok(Vec::new());
+/// What could finish the block in `text`, and how far in that starts. With
+/// `tags` it may be a tag.
+pub(super) fn suggest_block(text: &str, tags: bool, out: &mut Vec<Suggestion>) -> usize {
+    let end = text.find(['[', '{']).unwrap_or(text.len());
+    let (name, rest) = text.split_at(end);
+    let tag = name.strip_prefix('#').filter(|_| tags);
+    let blocks: Vec<BlockId> = match tag {
+        Some(tag) => TagKey::lookup("minecraft:block", &normalise_id(tag))
+            .map_or(&[][..], TagKey::ids)
+            .iter()
+            .map(|&id| BlockId(id))
+            .collect(),
+        None => BlockId::from_name(&normalise_id(name))
+            .into_iter()
+            .collect(),
+    };
+    if blocks.is_empty() {
+        if rest.is_empty() && tags {
+            locate::suggest("minecraft:block", name, out);
+        } else if rest.is_empty() {
+            locate::suggest_ids("minecraft:block", name, out);
+        }
+        return 0;
     }
-    let mut props = Vec::new();
+    let mut add = |text: &str| out.push(suggestion(text));
+    let holds_data = |block: &BlockId| block.data().block_entity_type().is_some();
+    let mut properties: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (key, values) in blocks.iter().flat_map(|block| block.property_values()) {
+        properties.entry(key).or_default().extend(values);
+    }
+    let Some(list) = rest.strip_prefix('[') else {
+        if rest.is_empty() {
+            if !properties.is_empty() {
+                add("[");
+            }
+            if blocks.iter().any(holds_data) {
+                add("{");
+            }
+        }
+        return text.len();
+    };
+    if let Some((_, after)) = list.split_once(']') {
+        if after.is_empty() && blocks.iter().any(holds_data) {
+            add("{");
+        }
+        return text.len();
+    }
+    let (given, last) = list.rsplit_once(',').unwrap_or(("", list));
+    for set in given.split(',') {
+        properties.remove(set.split('=').next().unwrap_or(set).trim());
+    }
+    let Some((key, value)) = last.split_once('=') else {
+        let key = last.trim_start();
+        if properties.contains_key(key) {
+            add("=");
+            return text.len();
+        }
+        if list.is_empty() {
+            add("]");
+        }
+        for name in properties.keys().filter(|name| name.starts_with(key)) {
+            add(&format!("{name}="));
+        }
+        return text.len() - key.len();
+    };
+    let value = value.trim_start();
+    let values = properties.remove(key.trim()).unwrap_or_default();
+    let done = values.contains(value);
+    // A tag takes any value, so even none could be the end of one.
+    if done || (tag.is_some() && value.is_empty()) {
+        add("]");
+        if !properties.is_empty() {
+            add(",");
+        }
+    }
+    if done {
+        return text.len();
+    }
+    values.iter().for_each(|value| add(value));
+    text.len() - value.len()
+}
+
+/// Reads `[name=value,...]`. With a `block` the names and values have to be
+/// ones it has.
+fn parse_block_properties(
+    reader: &mut Cursor<'_>,
+    block: Option<BlockId>,
+) -> Result<Vec<(String, String)>, CommandError> {
+    let mut props: Vec<(String, String)> = Vec::new();
+    if !reader.eat('[') {
+        return Ok(props);
+    }
     reader.skip_whitespace();
     if reader.eat(']') {
         return Ok(props);
     }
+    let unclosed = |at| CommandError::at("argument.block.property.unclosed", at);
     loop {
         reader.skip_whitespace();
-        let key_start = reader.pos;
+        let start = reader.pos;
         let key = reader.string()?;
         if key.is_empty() {
-            return Err(CommandError::at(
-                "argument.block.property.unclosed",
-                key_start,
-            ));
+            return Err(unclosed(start));
+        }
+        if let Some(block) = block {
+            let name = block.name().to_owned();
+            if block.default_state().get_str(&key).is_none() {
+                return Err(CommandError::with_args(
+                    "argument.block.property.unknown",
+                    [name.into(), key.into()],
+                    Some(start),
+                ));
+            }
+            if props.iter().any(|(seen, _)| *seen == key) {
+                return Err(CommandError::with_args(
+                    "argument.block.property.duplicate",
+                    [key.into(), name.into()],
+                    Some(start),
+                ));
+            }
         }
         reader.skip_whitespace();
         if !reader.eat('=') {
-            return Err(CommandError::at(
-                "argument.block.property.unclosed",
-                reader.pos,
-            ));
+            return Err(unclosed(reader.pos));
         }
         reader.skip_whitespace();
-        let val = reader.string()?;
-        props.push((key, val));
+        let start = reader.pos;
+        let value = reader.string()?;
+        if let Some(block) = block
+            && block.default_state().with_str(&key, &value).is_none()
+        {
+            return Err(CommandError::with_args(
+                "argument.block.property.invalid",
+                [block.name().to_owned().into(), value.into(), key.into()],
+                Some(start),
+            ));
+        }
+        props.push((key, value));
         reader.skip_whitespace();
         if reader.eat(']') {
             return Ok(props);
         }
         if !reader.eat(',') {
-            return Err(CommandError::at(
-                "argument.block.property.unclosed",
-                reader.pos,
-            ));
+            return Err(unclosed(reader.pos));
         }
     }
 }
 
-/// Skips an optional `{...}` SNBT block entity suffix without interpreting it.
-fn skip_optional_nbt(reader: &mut Cursor<'_>) -> Result<(), CommandError> {
+fn parse_block_data(reader: &mut Cursor<'_>) -> Result<Option<Box<Compound>>, CommandError> {
     if reader.peek() != Some('{') {
-        return Ok(());
+        return Ok(None);
     }
-    let start = reader.pos;
-    let mut depth = 0usize;
-    let mut in_quote: Option<char> = None;
-    while let Some(ch) = reader.read() {
-        if let Some(q) = in_quote {
-            if ch == '\\' {
-                reader.read();
-            } else if ch == q {
-                in_quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '"' | '\'' => in_quote = Some(ch),
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Ok(());
-                }
-            }
-            _ => {}
-        }
-    }
-    Err(CommandError::at("parsing.expected.end_of_compound", start))
+    Ok(Some(Box::new(snbt::parse_compound(reader)?)))
 }
 
 /// A block id with its properties, and the `{...}` block entity data after it if given.
-pub(super) fn parse_block_state(
-    reader: &mut Cursor<'_>,
-) -> Result<(BlockState, Option<Box<Compound>>), CommandError> {
+#[derive(Clone)]
+pub(super) struct BlockInput {
+    pub state: BlockState,
+    pub data: Option<Box<Compound>>,
+    /// The properties that were written out. An edit never reshapes those.
+    pub given: Vec<(String, String)>,
+}
+
+pub(super) fn parse_block_state(reader: &mut Cursor<'_>) -> Result<BlockInput, CommandError> {
     let start = reader.pos;
     if reader.peek() == Some('#') {
         return Err(CommandError::at("argument.block.tag.disallowed", start));
@@ -1143,50 +1472,29 @@ pub(super) fn parse_block_state(
             Some(start),
         )
     })?;
-    let props = parse_block_properties(reader)?;
-    let nbt = if reader.peek() == Some('{') {
-        Some(Box::new(parse_compound(reader)?))
-    } else {
-        None
-    };
-    let mut state = block.default_state();
-    let mut seen: Vec<&str> = Vec::new();
-    for (key, val) in &props {
-        if seen.contains(&key.as_str()) {
-            return Err(CommandError::with_args(
-                "argument.block.property.duplicate",
-                [key.clone().into(), block.name().to_owned().into()],
-                Some(start),
-            ));
-        }
-        if state.get_str(key).is_none() {
-            return Err(CommandError::with_args(
-                "argument.block.property.unknown",
-                [block.name().to_owned().into(), key.clone().into()],
-                Some(start),
-            ));
-        }
-        state = state.with_str(key, val).ok_or_else(|| {
-            CommandError::with_args(
-                "argument.block.property.invalid",
-                [
-                    block.name().to_owned().into(),
-                    val.clone().into(),
-                    key.clone().into(),
-                ],
-                Some(start),
-            )
-        })?;
-        seen.push(key.as_str());
-    }
-    Ok((state, nbt))
+    let given = parse_block_properties(reader, Some(block))?;
+    let nbt = parse_block_data(reader)?;
+    let state = given
+        .iter()
+        .fold(block.default_state(), |state, (key, value)| {
+            state.with_str(key, value).unwrap_or(state)
+        });
+    Ok(BlockInput {
+        state,
+        data: nbt,
+        given,
+    })
 }
 
+#[derive(Clone)]
 pub(super) struct BlockPredicate {
     target: BlockPredicateTarget,
     properties: Vec<(String, String)>,
+    /// What the block's data has to include.
+    data: Option<Box<Compound>>,
 }
 
+#[derive(Clone, Copy)]
 enum BlockPredicateTarget {
     Block(BlockId),
     Tag(TagKey),
@@ -1218,12 +1526,28 @@ impl BlockPredicate {
             })?;
             BlockPredicateTarget::Block(block)
         };
-        let properties = parse_block_properties(reader)?;
-        skip_optional_nbt(reader)?;
-        Ok(Self { target, properties })
+        let block = match target {
+            BlockPredicateTarget::Block(block) => Some(block),
+            BlockPredicateTarget::Tag(_) => None,
+        };
+        Ok(Self {
+            target,
+            properties: parse_block_properties(reader, block)?,
+            data: parse_block_data(reader)?,
+        })
     }
 
-    pub fn matches(&self, state: BlockState) -> bool {
+    pub fn matches(&self, world: &World, pos: BlockPos) -> bool {
+        self.fits(world.block(pos))
+            && self.data.as_ref().is_none_or(|data| {
+                edit::contents(world, pos).is_some_and(|held| {
+                    data.iter()
+                        .all(|(key, value)| held.get(key).is_some_and(|held| subset(value, held)))
+                })
+            })
+    }
+
+    fn fits(&self, state: BlockState) -> bool {
         let block_ok = match self.target {
             BlockPredicateTarget::Block(id) => state.block() == id,
             BlockPredicateTarget::Tag(tag) => tag.contains(state.block().0),
@@ -1238,34 +1562,46 @@ impl BlockPredicate {
 
 pub(super) fn parse_component(reader: &mut Cursor<'_>) -> Result<Text, CommandError> {
     let start = reader.pos;
-    let rest = reader.rest();
-    if rest.is_empty() {
-        return Err(CommandError::with_args(
-            "argument.component.invalid",
-            ["expected component".to_owned().into()],
-            Some(start),
-        ));
-    }
-    let mut stream = serde_json::Deserializer::from_str(rest).into_iter::<serde_json::Value>();
-    let value = match stream.next() {
-        Some(Ok(value)) => value,
-        Some(Err(err)) => {
-            return Err(CommandError::with_args(
-                "argument.component.invalid",
-                [err.to_string().into()],
-                Some(start),
-            ));
+    let mut tag = snbt::parse(reader).map_err(|mut error| {
+        // The component argument reports the first alternative at the
+        // furthest cursor, including a possible operation after a word.
+        match error.key {
+            "parsing.quote.expected.end" => error.key = "snbt.parser.invalid_string_contents",
+            "parsing.quote.escape" => {
+                error.key = "argument.literal.incorrect";
+                error.args = vec!["b".into()];
+            }
+            "argument.literal.incorrect"
+                if matches!(error.args.as_slice(),
+                [super::TranslationArg::String(s)] if matches!(s.as_ref(), "}" | "]")) =>
+            {
+                let end = reader.input[start..reader.pos].trim_end();
+                let word = end.rsplit([':', '[', ',', ' ']).next().unwrap_or_default();
+                let expected = if word.parse::<i64>().is_ok() {
+                    "."
+                } else if end.ends_with(['"', '\'', '}', ']', ')'])
+                    || word.starts_with(|c: char| c.is_ascii_digit())
+                {
+                    ","
+                } else {
+                    "("
+                };
+                error.args = vec![expected.into()];
+            }
+            "snbt.parser.expected_unquoted_string"
+                if reader.input[start..reader.pos].ends_with('[') =>
+            {
+                error.key = "argument.literal.incorrect";
+                error.args = vec!["B".into()];
+            }
+            _ => {}
         }
-        None => {
-            return Err(CommandError::with_args(
-                "argument.component.invalid",
-                ["expected component".to_owned().into()],
-                Some(start),
-            ));
-        }
-    };
-    reader.pos += stream.byte_offset();
-    Ok(Text::from_nbt(json_to_nbt(&value)))
+        error
+    })?;
+    super::writing::command_text(&mut tag).map_err(|message| {
+        CommandError::with_args("argument.component.invalid", [message.into()], Some(start))
+    })?;
+    Ok(Text::from_nbt(tag))
 }
 
 pub(crate) fn json_to_nbt(value: &serde_json::Value) -> Tag {
@@ -1313,20 +1649,100 @@ pub(crate) fn json_to_nbt(value: &serde_json::Value) -> Tag {
     }
 }
 
-pub(super) fn parse_particle(reader: &mut Cursor<'_>) -> Result<(i32, String), CommandError> {
-    let start = reader.pos;
-    let raw = parse_resource_location(reader)?;
-    let full = normalise_id(raw);
-    let id = StaticRegistry::get("minecraft:particle_type")
-        .and_then(|registry| registry.id_of(&full))
-        .ok_or_else(|| {
-            CommandError::with_args(
-                "particle.notFound",
-                [full.as_ref().to_owned().into()],
-                Some(start),
-            )
-        })?;
-    Ok((id as i32, full.into_owned()))
+mod particle;
+pub(super) use particle::{Particle, parse_particle};
+
+/// Vanilla saves custom data predicates as SNBT strings, including those
+/// supplied as compounds in an item argument.
+fn encode_custom_data_predicates(tag: &mut Tag) -> Result<(), CommandError> {
+    let tests = match tag {
+        Tag::List(list) => list.as_mut(),
+        single => std::slice::from_mut(single),
+    };
+    for test in tests {
+        let Some(predicates) = test
+            .as_compound_mut()
+            .and_then(|test| test.compound_mut("predicates"))
+        else {
+            continue;
+        };
+        for (key, value) in predicates.iter_mut() {
+            if matches!(key, "custom_data" | "minecraft:custom_data")
+                && value.as_compound().is_some()
+            {
+                *value = snbt::write(value, 32_000)
+                    .ok_or_else(|| CommandError::new("parsing.nbt_too_complex"))?
+                    .into();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Expand command shorthand before the lossless stack reader compares a
+/// component with its saved form. Leave unrelated NBT, including custom data, alone.
+pub(super) fn item_names(data: &mut Compound) {
+    for key in ["Item", "item", "Book"] {
+        if let Some(item) = data.compound_mut(key) {
+            stack_names(item);
+        }
+    }
+    if let Some(Tag::List(items)) = data.get_mut("Items") {
+        for item in items.iter_mut().filter_map(Tag::as_compound_mut) {
+            stack_names(item);
+        }
+    }
+    if let Some(gear) = data.compound_mut("equipment") {
+        for (_, item) in gear.iter_mut() {
+            if let Some(item) = item.as_compound_mut() {
+                stack_names(item);
+            }
+        }
+    }
+}
+
+fn stack_names(stack: &mut Compound) {
+    let Some(parts) = stack.compound_mut("components") else {
+        return;
+    };
+    for (key, mut value) in std::mem::take(parts) {
+        let name = key.strip_prefix('!').unwrap_or(&key);
+        let Some(ty) = ComponentType::from_name(&normalise_id(name)) else {
+            parts.insert(key, value);
+            continue;
+        };
+        if key.starts_with('!') {
+            parts.insert(format!("!{}", ty.name()), value);
+            continue;
+        }
+        match (ty.name(), &mut value) {
+            ("minecraft:bundle_contents" | "minecraft:charged_projectiles", Tag::List(items)) => {
+                for item in items.iter_mut().filter_map(Tag::as_compound_mut) {
+                    stack_names(item);
+                }
+            }
+            ("minecraft:container", Tag::List(entries)) => {
+                for item in entries
+                    .iter_mut()
+                    .filter_map(Tag::as_compound_mut)
+                    .filter_map(|e| e.compound_mut("item"))
+                {
+                    stack_names(item);
+                }
+            }
+            ("minecraft:use_remainder", Tag::Compound(item)) => stack_names(item),
+            _ => {
+                parts.insert(ty.name(), value);
+                continue;
+            }
+        }
+        if let Some(full) = ty.canonical_nbt(&value)
+            && spells_out(&value, &full)
+        {
+            value = full;
+        }
+        parts.insert(ty.name(), value);
+    }
 }
 
 /// Parses a vanilla `minecraft:item_stack` argument such as `diamond_sword` or
@@ -1346,14 +1762,6 @@ pub(super) fn parse_item_stack(reader: &mut Cursor<'_>) -> Result<ItemStack, Com
             Some(id_start),
         ));
     };
-    if item.0 == 0 {
-        return Err(CommandError::with_args(
-            "argument.item.id.invalid",
-            [full_id.into()],
-            Some(id_start),
-        ));
-    }
-
     if !reader.eat('[') {
         return Ok(ItemStack::new(item, 1, None));
     }
@@ -1396,7 +1804,7 @@ pub(super) fn parse_item_stack(reader: &mut Cursor<'_>) -> Result<ItemStack, Com
                 }
                 reader.skip_whitespace();
                 let val_start = reader.pos;
-                let mut tag = parse_snbt(reader, 0)?;
+                let mut tag = snbt::parse(reader)?;
                 // Commands accept whole seconds. The lossless saved stack codec
                 // expects the float that vanilla writes to disk.
                 if full_comp == "minecraft:use_cooldown"
@@ -1404,6 +1812,23 @@ pub(super) fn parse_item_stack(reader: &mut Cursor<'_>) -> Result<ItemStack, Com
                     && let Some(seconds) = data.float("seconds")
                 {
                     data.insert("seconds", seconds);
+                }
+                if matches!(
+                    full_comp.as_str(),
+                    "minecraft:can_break" | "minecraft:can_place_on"
+                ) {
+                    encode_custom_data_predicates(&mut tag)?;
+                    let ty = ComponentType::from_name(&full_comp).unwrap();
+                    tag = ty.canonical_nbt(&tag).ok_or_else(|| {
+                        CommandError::at("arguments.item.component.malformed", val_start)
+                    })?;
+                }
+                // The saved form has every name and number written out.
+                if let Some(full) =
+                    ComponentType::from_name(&full_comp).and_then(|ty| ty.canonical_nbt(&tag))
+                    && spells_out(&tag, &full)
+                {
+                    tag = full;
                 }
                 components.insert(full_comp.clone(), tag);
                 added_keys.push((full_comp, val_start));
@@ -1427,15 +1852,21 @@ pub(super) fn parse_item_stack(reader: &mut Cursor<'_>) -> Result<ItemStack, Com
     if !components.is_empty() {
         nbt.insert("components", components);
     }
+    if item.0 == 0 {
+        return Ok(ItemStack::EMPTY);
+    }
     let stack = ItemStack::from_nbt(&nbt)
         .map_err(|_| CommandError::at("argument.item.id.invalid", id_start))?;
     // Reject components whose value didn't match our codec (which from_nbt puts in `kept`).
     if let Some(patch) = stack.patch() {
         for (key, val_start) in added_keys {
-            if patch.kept().get(&key).is_some() {
+            if let Some(tag) = patch.kept().get(&key) {
+                let problem = ComponentType::from_name(&key)
+                    .and_then(|ty| ty.missing_entry(tag))
+                    .unwrap_or_else(|| "invalid value".to_owned());
                 return Err(CommandError::with_args(
                     "arguments.item.component.malformed",
-                    [key.into(), "invalid value".to_owned().into()],
+                    [key.into(), problem.into()],
                     Some(val_start),
                 ));
             }
@@ -1444,203 +1875,42 @@ pub(super) fn parse_item_stack(reader: &mut Cursor<'_>) -> Result<ItemStack, Com
     Ok(stack)
 }
 
-/// Parses one SNBT tag value (compound, list, typed array, string, boolean,
-/// or numeric literal with optional type suffix).
-fn parse_snbt(reader: &mut Cursor<'_>, depth: usize) -> Result<Tag, CommandError> {
-    // SNBT runs on the game thread with its native stack.
-    if depth >= 128 {
-        return Err(reader.error("parsing.nbt_too_complex"));
+/// Whether `full` is what `given` says, with the namespaces written out,
+/// numbers of the right kind and without numbers that go without saying.
+fn spells_out(given: &Tag, full: &Tag) -> bool {
+    if given == full {
+        return true;
     }
-    reader.skip_whitespace();
-    match reader.peek() {
-        Some('{') => parse_snbt_compound(reader, depth).map(Tag::compound),
-        Some('[') => parse_snbt_list_or_array(reader, depth),
-        Some('"' | '\'') => Ok(Tag::string(reader.string()?)),
-        Some(_) => parse_snbt_scalar(reader),
-        None => Err(reader.error("parsing.expected.value")),
+    if let (Some(given), Some(full)) = (given.as_double(), full.as_double()) {
+        return given as f32 == full as f32;
     }
-}
-
-pub(super) fn parse_compound(reader: &mut Cursor<'_>) -> Result<Compound, CommandError> {
-    if reader.peek() != Some('{') {
-        return Err(reader.error("parsing.expected.compound"));
+    let items = |tag: &Tag| match tag {
+        Tag::List(items) => Some(items.to_vec()),
+        Tag::IntArray(items) => Some(items.iter().copied().map(Tag::Int).collect()),
+        _ => None,
+    };
+    if let (Some(given), Some(full)) = (items(given), items(full)) {
+        return given.len() == full.len()
+            && given
+                .iter()
+                .zip(&full)
+                .all(|(given, full)| spells_out(given, full));
     }
-    parse_snbt_compound(reader, 0)
-}
-
-fn parse_snbt_compound(reader: &mut Cursor<'_>, depth: usize) -> Result<Compound, CommandError> {
-    reader.eat('{');
-    let mut compound = Compound::new();
-    reader.skip_whitespace();
-    if reader.eat('}') {
-        return Ok(compound);
-    }
-    loop {
-        reader.skip_whitespace();
-        let start = reader.pos;
-        let key = reader.string()?;
-        if reader.pos == start {
-            return Err(reader.error("parsing.expected.key"));
+    match (given, full) {
+        (Tag::String(given), Tag::String(full)) => *normalise_id(given) == **full,
+        (Tag::Compound(given), Tag::Compound(full)) => given.iter().all(|(key, value)| match full
+            .get(key)
+            .or_else(|| full.get(&normalise_id(key)))
+        {
+            Some(full) => spells_out(value, full),
+            None => value.as_double().is_some(),
+        }),
+        // Text with nothing filtered out of it.
+        (_, Tag::Compound(full)) if full.len() == 1 => {
+            full.get("raw").is_some_and(|raw| spells_out(given, raw))
         }
-        reader.skip_whitespace();
-        if !reader.eat(':') {
-            return Err(reader.error("parsing.expected.colon"));
-        }
-        let value = parse_snbt(reader, depth + 1)?;
-        compound.insert(key, value);
-        reader.skip_whitespace();
-        if reader.eat(',') {
-            reader.skip_whitespace();
-            if reader.eat('}') {
-                break;
-            }
-            continue;
-        }
-        if reader.eat('}') {
-            break;
-        }
-        return Err(reader.error("parsing.expected.end"));
+        _ => false,
     }
-    Ok(compound)
-}
-
-fn parse_snbt_list_or_array(reader: &mut Cursor<'_>, depth: usize) -> Result<Tag, CommandError> {
-    reader.eat('[');
-    reader.skip_whitespace();
-    if reader.eat(']') {
-        return Ok(Tag::list(Vec::new()));
-    }
-    // Check for typed array prefix: B; I; L;
-    let rest = reader.rest();
-    if rest.len() >= 2 && rest.as_bytes()[1] == b';' {
-        let kind = rest.as_bytes()[0];
-        if matches!(kind, b'B' | b'I' | b'L') {
-            reader.pos += 2;
-            let mut items = Vec::new();
-            reader.skip_whitespace();
-            if !reader.eat(']') {
-                loop {
-                    items.push(parse_snbt(reader, depth + 1)?);
-                    reader.skip_whitespace();
-                    if reader.eat(',') {
-                        reader.skip_whitespace();
-                        if reader.eat(']') {
-                            break;
-                        }
-                        continue;
-                    }
-                    if reader.eat(']') {
-                        break;
-                    }
-                    return Err(reader.error("parsing.expected.end"));
-                }
-            }
-            return match kind {
-                b'B' => {
-                    let mut out = Vec::with_capacity(items.len());
-                    for t in items {
-                        let Tag::Byte(v) = t else {
-                            return Err(reader.error("parsing.array.invalid"));
-                        };
-                        out.push(v);
-                    }
-                    Ok(Tag::ByteArray(out.into()))
-                }
-                b'I' => {
-                    let mut out = Vec::with_capacity(items.len());
-                    for t in items {
-                        let Tag::Int(v) = t else {
-                            return Err(reader.error("parsing.array.invalid"));
-                        };
-                        out.push(v);
-                    }
-                    Ok(Tag::IntArray(out.into()))
-                }
-                _ => {
-                    let mut out = Vec::with_capacity(items.len());
-                    for t in items {
-                        let Tag::Long(v) = t else {
-                            return Err(reader.error("parsing.array.invalid"));
-                        };
-                        out.push(v);
-                    }
-                    Ok(Tag::LongArray(out.into()))
-                }
-            };
-        }
-    }
-
-    let mut list = Vec::new();
-    loop {
-        list.push(parse_snbt(reader, depth + 1)?);
-        reader.skip_whitespace();
-        if reader.eat(',') {
-            reader.skip_whitespace();
-            if reader.eat(']') {
-                break;
-            }
-            continue;
-        }
-        if reader.eat(']') {
-            break;
-        }
-        return Err(reader.error("parsing.expected.end"));
-    }
-    Ok(Tag::list(list))
-}
-
-fn parse_snbt_scalar(reader: &mut Cursor<'_>) -> Result<Tag, CommandError> {
-    let start = reader.pos;
-    while reader
-        .peek()
-        .is_some_and(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '+' | ':'))
-    {
-        reader.read();
-    }
-    let token = &reader.input[start..reader.pos];
-    if token.is_empty() {
-        return Err(reader.error("parsing.expected.value"));
-    }
-    if token == "true" {
-        return Ok(Tag::Byte(1));
-    }
-    if token == "false" {
-        return Ok(Tag::Byte(0));
-    }
-    if let Some(body) = token.strip_suffix(['b', 'B'])
-        && let Ok(v) = body.parse::<i8>()
-    {
-        return Ok(Tag::Byte(v));
-    }
-    if let Some(body) = token.strip_suffix(['s', 'S'])
-        && let Ok(v) = body.parse::<i16>()
-    {
-        return Ok(Tag::Short(v));
-    }
-    if let Some(body) = token.strip_suffix(['l', 'L'])
-        && let Ok(v) = body.parse::<i64>()
-    {
-        return Ok(Tag::Long(v));
-    }
-    if let Some(body) = token.strip_suffix(['f', 'F'])
-        && let Ok(v) = body.parse::<f32>()
-    {
-        return Ok(Tag::Float(v));
-    }
-    if let Some(body) = token.strip_suffix(['d', 'D'])
-        && let Ok(v) = body.parse::<f64>()
-    {
-        return Ok(Tag::Double(v));
-    }
-    if let Ok(v) = token.parse::<i32>() {
-        return Ok(Tag::Int(v));
-    }
-    if token.contains('.')
-        && let Ok(v) = token.parse::<f64>()
-    {
-        return Ok(Tag::Double(v));
-    }
-    Ok(Tag::string(token))
 }
 
 pub(super) fn int_range(
@@ -1655,11 +1925,13 @@ pub(super) fn int_range(
         if lo.is_empty() && hi.is_empty() {
             return Err(reader.error("argument.range.empty"));
         }
-        (if lo.is_empty() { i32::MIN } else { number(lo)? })..=(if hi.is_empty() {
-            i32::MAX
-        } else {
-            number(hi)?
-        })
+        let lo = if lo.is_empty() { i32::MIN } else { number(lo)? };
+        let hi = if hi.is_empty() { i32::MAX } else { number(hi)? };
+        if lo > hi {
+            let start = reader.pos - raw.len();
+            return Err(CommandError::at("argument.range.swapped", start));
+        }
+        lo..=hi
     } else {
         let n = number(raw)?;
         n..=n
@@ -1667,14 +1939,105 @@ pub(super) fn int_range(
     Ok(range)
 }
 
+/// `0.5..`, `..2` or `1..2.5`.
+pub(super) fn double_range(
+    reader: &mut Cursor<'_>,
+) -> Result<(Option<f64>, Option<f64>), CommandError> {
+    let start = reader.pos;
+    while reader
+        .peek()
+        .is_some_and(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '.'))
+    {
+        reader.read();
+    }
+    let raw = &reader.input[start..reader.pos];
+    let bound = |text: &str| {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let invalid = |_| {
+            CommandError::with_args(
+                "parsing.double.invalid",
+                [text.to_owned().into()],
+                Some(start),
+            )
+        };
+        text.parse::<f64>().map(Some).map_err(invalid)
+    };
+    let (min, max) = match raw.split_once("..") {
+        Some((min, max)) => (bound(min)?, bound(max)?),
+        None => (bound(raw)?, bound(raw)?),
+    };
+    if min.is_none() && max.is_none() {
+        return Err(CommandError::at("argument.range.empty", start));
+    }
+    if min.zip(max).is_some_and(|(min, max)| min > max) {
+        return Err(CommandError::at("argument.range.swapped", start));
+    }
+    Ok((min, max))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn component_errors_point_to_the_bad_syntax_or_the_whole_value() {
+        for (input, key, offset) in [
+            ("{text:}", "snbt.parser.expected_unquoted_string", 6),
+            ("{bad", "argument.literal.incorrect", 4),
+            ("{text:'oops", "snbt.parser.invalid_string_contents", 11),
+            ("[]", "argument.component.invalid", 0),
+            ("{text:42}", "argument.component.invalid", 0),
+            ("[hi,1]", "argument.component.invalid", 0),
+        ] {
+            let line = format!("tellraw @s {input}");
+            let start = line.len() - input.len();
+            let err = parse_component(&mut Cursor::new(&line, start))
+                .err()
+                .unwrap();
+            assert_eq!(
+                (err.key, err.cursor),
+                (key, Some(start + offset)),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stated_type_picks_the_content_of_a_component() {
+        let parse = |line: &str| parse_component(&mut Cursor::new(line, 0));
+        let text = parse("{type:translatable,translate:foo,text:bar}")
+            .ok()
+            .unwrap();
+        assert_eq!(
+            text.to_nbt(),
+            Tag::compound(Compound::new().with("translate", "foo"))
+        );
+        for line in ["{type:bogus,text:hi}", "{type:text,translate:foo}"] {
+            assert_eq!(
+                parse(line).err().unwrap().key,
+                "argument.component.invalid",
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_lists_obey_the_component_depth_limit() {
+        for depth in [63, 64] {
+            let line = format!("{}hi{}", "[".repeat(depth), "]".repeat(depth));
+            assert_eq!(
+                parse_component(&mut Cursor::new(&line, 0)).is_ok(),
+                depth < 64
+            );
+        }
+    }
+
+    #[test]
     fn deeply_nested_snbt_is_rejected() {
         let nested = format!("{}0{}", "{key:".repeat(512), "}".repeat(512));
-        assert!(parse_compound(&mut Cursor::new(&nested, 0)).is_err());
+        assert!(snbt::parse_compound(&mut Cursor::new(&nested, 0)).is_err());
     }
 
     #[test]
@@ -1683,7 +2046,7 @@ mod tests {
             r#"{Health:7.5f,NoAI:1b,Item:{id:"minecraft:egg",count:2}}"#,
             0,
         );
-        let tag = parse_compound(&mut input).unwrap_or_else(|e| panic!("{}", e.key));
+        let tag = snbt::parse_compound(&mut input).unwrap_or_else(|e| panic!("{}", e.key));
         assert_eq!(tag.float("Health"), Some(7.5));
         assert_eq!(tag.bool("NoAI"), Some(true));
         let item = tag.compound("Item").unwrap();
@@ -1820,11 +2183,11 @@ mod tests {
             "argument.time.tick_count_too_low"
         );
 
-        let (stone, _) = parse_block_state(&mut Cursor::new("stone", 0))
+        let BlockInput { state: stone, .. } = parse_block_state(&mut Cursor::new("stone", 0))
             .ok()
             .unwrap();
         assert_eq!(stone.block().name(), "minecraft:stone");
-        let (stairs, _) = parse_block_state(&mut Cursor::new(
+        let BlockInput { state: stairs, .. } = parse_block_state(&mut Cursor::new(
             "minecraft:oak_stairs[facing=north,half=top]",
             0,
         ))
@@ -1843,11 +2206,13 @@ mod tests {
         let pred = BlockPredicate::parse(&mut Cursor::new("#minecraft:planks", 0))
             .ok()
             .unwrap();
-        let (oak_planks, _) = parse_block_state(&mut Cursor::new("oak_planks", 0))
+        let BlockInput {
+            state: oak_planks, ..
+        } = parse_block_state(&mut Cursor::new("oak_planks", 0))
             .ok()
             .unwrap();
-        assert!(pred.matches(oak_planks));
-        assert!(!pred.matches(stone));
+        assert!(pred.fits(oak_planks));
+        assert!(!pred.fits(stone));
 
         let comp = parse_component(&mut Cursor::new(r#"{"text":"hello","color":"gold"}"#, 0))
             .ok()
@@ -1858,10 +2223,10 @@ mod tests {
                 .err()
                 .unwrap()
                 .key,
-            "argument.component.invalid"
+            "argument.literal.incorrect"
         );
 
-        let (id, name) = parse_particle(&mut Cursor::new("flame", 0)).ok().unwrap();
+        let Particle { id, name, .. } = parse_particle(&mut Cursor::new("flame", 0)).ok().unwrap();
         assert_eq!(name, "minecraft:flame");
         assert!(id >= 0);
         assert_eq!(
@@ -1870,6 +2235,28 @@ mod tests {
                 .unwrap()
                 .key,
             "particle.notFound"
+        );
+    }
+
+    #[test]
+    fn adventure_predicate_saves_custom_data_as_snbt() {
+        let mut cursor = Cursor::new(
+            r#"diamond_axe[can_break={blocks:"chest",predicates:{"minecraft:custom_data":{a:1b}}}]"#,
+            0,
+        );
+        let stack = parse_item_stack(&mut cursor).ok().unwrap();
+        let saved = stack.to_nbt(|_| panic!("skipped component")).unwrap();
+        let test = saved
+            .compound("components")
+            .unwrap()
+            .compound("minecraft:can_break")
+            .unwrap();
+        assert_eq!(test.str("blocks"), Some("minecraft:chest"));
+        assert_eq!(
+            test.compound("predicates")
+                .unwrap()
+                .str("minecraft:custom_data"),
+            Some("{a:1b}")
         );
     }
 
@@ -1884,20 +2271,29 @@ mod tests {
         );
         assert!(sword.has_unit_component("minecraft:unbreakable"));
 
+        let sword = |enchantment: &str| {
+            let text = format!("iron_sword[enchantments={{{enchantment}:3}}]");
+            let stack = parse_item_stack(&mut Cursor::new(&text, 0)).ok()?;
+            stack.to_nbt(|_| {})
+        };
+        assert!(sword("looting").is_some());
+        assert!(sword("looting") == sword("\"minecraft:looting\""));
+        assert!(sword("no_such_thing").is_none());
+
         let mut cursor = Cursor::new("minecraft:stone[max_stack_size=16,!minecraft:rarity]", 0);
         let stone = parse_item_stack(&mut cursor).ok().unwrap();
         assert_eq!(stone.max_stack_size(), 16);
 
-        // Unknown item, air, unknown component, duplicate component and malformed value all error.
+        // Air is an empty stack, whatever is written on it.
+        assert!(
+            parse_item_stack(&mut Cursor::new("air[damage=1]", 0))
+                .ok()
+                .unwrap()
+                .is_empty()
+        );
+        // Unknown item, unknown component, duplicate component and malformed value all error.
         assert_eq!(
             parse_item_stack(&mut Cursor::new("not_an_item", 0))
-                .err()
-                .unwrap()
-                .key,
-            "argument.item.id.invalid"
-        );
-        assert_eq!(
-            parse_item_stack(&mut Cursor::new("air", 0))
                 .err()
                 .unwrap()
                 .key,

@@ -91,18 +91,24 @@ impl Budget {
     /// Check variable-sized data in place before the save codecs allocate.
     /// Charge the larger of the live payload and its saved form, even if the
     /// requested path is missing or a component has no saved representation.
-    pub fn snapshot(&mut self, game: &Game, source: Source) -> Resolved<Tag> {
+    pub fn snapshot(&mut self, game: &Game, source: &Source) -> Resolved<Tag> {
         let mut live = Self { ..*self };
         let data = match source {
-            Source::Block(pos) => {
+            Source::Storage(id) => {
+                let empty = Compound::new();
+                let data = game.world.command_storage(id).unwrap_or(&empty);
+                live.fields(data, 0)?;
+                data.clone()
+            }
+            &Source::Block(pos) => {
                 if let Some(block) = game.world.block_entity(pos) {
                     live.block(&block.data)?;
-                    block.data.save_nbt(pos, game.world.game_time())
+                    block.data.view_nbt(pos, game.world.game_time())
                 } else {
                     Compound::new()
                 }
             }
-            Source::Position(conn) | Source::SelectedItem(conn) => {
+            &(Source::Position(conn) | Source::SelectedItem(conn)) => {
                 let mut data = Compound::new();
                 if let Some(player) = game.all_players().find(|player| player.conn == conn) {
                     if matches!(source, Source::Position(_)) {
@@ -117,6 +123,13 @@ impl Budget {
                 }
                 data
             }
+            // Its codecs write everything at once, so what is copied before
+            // the check below stops at what one entity can hold.
+            &Source::Player(conn) => game.snapshot_player(conn).unwrap_or_default(),
+            &Source::Entity(dim, slot) => (game.entity_sets())
+                .find(|&(dimension, ..)| dimension == dim)
+                .and_then(|(_, _, entities)| entities.snapshot_data(slot))
+                .unwrap_or_default(),
         };
         let root = Tag::compound(data);
         self.charge(&root)?;
@@ -158,12 +171,39 @@ impl Budget {
             }
             BlockEntityData::Brush(brush) => self.fields(&brush.data, 0),
             BlockEntityData::Hive(hive) => self.fields(&hive.data, 0),
+            BlockEntityData::Command(block) => {
+                self.fields(&block.save(glowberry_nbt::Compound::new()), 0)
+            }
+            BlockEntityData::Structure(block) => {
+                self.fields(&block.save(glowberry_nbt::Compound::new()), 0)
+            }
+            BlockEntityData::Instance(block) => {
+                self.fields(&block.save(glowberry_nbt::Compound::new()), 0)
+            }
+            BlockEntityData::Test(block) => {
+                self.fields(&block.save(glowberry_nbt::Compound::new()), 0)
+            }
+            BlockEntityData::Jigsaw(block) => {
+                self.fields(&block.save(glowberry_nbt::Compound::new()), 0)
+            }
             BlockEntityData::Beacon(beacon) => beacon
                 .extra
                 .as_ref()
                 .map_or(Ok(()), |extra| self.fields(extra, 0)),
             BlockEntityData::Conduit(data, _) | BlockEntityData::Unmodelled(data) => {
                 self.fields(data, 0)
+            }
+            BlockEntityData::Sensor(sensor) => {
+                sensor.extra().map_or(Ok(()), |extra| self.fields(extra, 0))
+            }
+            BlockEntityData::Catalyst(catalyst) => catalyst
+                .extra()
+                .map_or(Ok(()), |extra| self.fields(extra, 0)),
+            BlockEntityData::Gateway(gateway) => gateway
+                .extra()
+                .map_or(Ok(()), |extra| self.fields(extra, 0)),
+            BlockEntityData::Spring(spring) => {
+                spring.extra().map_or(Ok(()), |extra| self.fields(extra, 0))
             }
             BlockEntityData::Comparator(_)
             | BlockEntityData::Moving(_)

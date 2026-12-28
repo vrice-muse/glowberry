@@ -1,14 +1,20 @@
+use std::collections::HashMap;
+
 use super::*;
 use crate::{
     entity::{
-        mob::{MobRegistry, test_type, vanilla::storm},
+        mob::{
+            MobRegistry, test_type,
+            vanilla::{cube, storm},
+        },
         physics::tests::Grid,
-        riding::seat,
+        riding::{Post, seat},
         saved::{StoredEntity, uuid_words},
     },
     game::{
         entity_chunks::tests::{TestWorld, join_probe, load, open_game, open_game_with_mobs},
         leads,
+        trials::tests::{Plot, Replay, clear_plot, due, open_replay, plots},
     },
     world::chunk::ChunkPos,
 };
@@ -22,6 +28,58 @@ const EAST: ChunkPos = ChunkPos { x: 1, z: 0 };
 
 fn world() -> TestWorld {
     TestWorld(std::env::temp_dir().join(format!("glowberry-riding-{}", Uuid::new_v4())))
+}
+
+#[test]
+fn a_dragon_carries_passengers_below_its_back() {
+    let dir = world();
+    let mut game = open_game(&dir.0);
+    load(&mut game, WEST);
+    let rider = Compound::new()
+        .with("id", "minecraft:pig")
+        .with("NoAI", true);
+    let data = Compound::new()
+        .with("NoAI", true)
+        .with("NoGravity", true)
+        .with("Passengers", vec![Tag::compound(rider)]);
+    let dragon = game
+        .summon("minecraft:ender_dragon", [8.5, 100., 8.5], data)
+        .unwrap();
+    game.tick_entities();
+    let mount = game.entities.mob(dragon);
+    let rider = game.entities.links.riders(mount.id).next().unwrap();
+    let pig = game.entities.mob(game.entities.by_id(rider).unwrap());
+    assert_eq!(pig.pos[1] - mount.pos[1], 3.);
+}
+
+#[test]
+fn camel_seats_shift_for_animals_only_when_full() {
+    let dir = world();
+    let mut game = open_game(&dir.0);
+    load(&mut game, WEST);
+    for (riders, expected) in [
+        (&["cow"][..], &[13.][..]),
+        (&["pig", "cow"], &[13.2, 12.]),
+        (&["villager", "zombie"], &[13., 11.8]),
+    ] {
+        let passengers = riders
+            .iter()
+            .map(|&name| Tag::compound(Compound::new().with("id", name).with("NoAI", true)))
+            .collect::<Vec<_>>();
+        let nbt = Compound::new()
+            .with("NoAI", true)
+            .with("Passengers", passengers);
+        let root = game
+            .summon("minecraft:camel", [12.5, -60., 12.5], nbt)
+            .unwrap();
+        let camel = game.entities.mob(root);
+        let vehicle = Vehicle::of(root).unwrap();
+        for (i, &z) in expected.iter().enumerate() {
+            let id = game.entities.links.riders(camel.id).nth(i).unwrap();
+            let at = vehicle.seat(&game.entities, id);
+            assert!((at[2] - z).abs() < 1e-6, "{riders:?} {at:?}");
+        }
+    }
 }
 
 #[test]
@@ -253,6 +311,14 @@ fn stick_wear(mob: &Mob) -> u16 {
     *wear
 }
 
+fn player(yaw: f32) -> Leaver<'static> {
+    Leaver {
+        width: 0.6,
+        stances: &[1.8, 1.5, 0.6],
+        yaw,
+    }
+}
+
 #[test]
 fn riding_matches_vanilla() {
     let Some(path) = std::env::var_os("GLOWBERRY_RIDING_TRACE") else {
@@ -303,7 +369,7 @@ fn riding_matches_vanilla() {
                         grid.0.insert((x, y, z), block::STONE);
                     }
                 }
-                close(dismount_position(&grid, &mob, mob.yaw), at);
+                close(dismount_position(&grid, &mob, &player(mob.yaw)), at);
                 let pos = block_at(vector(at));
                 blocked.push((pos.x, pos.z));
                 if kind == "pig" && yaw == "0" {
@@ -314,7 +380,7 @@ fn riding_matches_vanilla() {
                 let mut grid = floor();
                 grid.0
                     .insert((7, 100 + h.parse::<i32>().unwrap(), 8), block::STONE);
-                close(dismount_position(&grid, &mob, 0.), at);
+                close(dismount_position(&grid, &mob, &player(0.)), at);
             }
             ["start", _, speed] => {
                 assert!(
@@ -351,7 +417,8 @@ fn riding_matches_vanilla() {
                 );
                 assert_eq!(intact, attached == "true", "{line}");
                 if intact {
-                    leads::pull(&mut cow, delta, 1.8);
+                    let player = Post::at(delta, 1.8);
+                    cow.vel = leads::pull(&Post::of(&cow), cow.vel, &player, 6., false).force;
                 }
                 close(cow.vel, velocity);
             }
@@ -516,6 +583,170 @@ fn player_file_owns_the_whole_tree_until_dismount() {
     game.shutdown();
 }
 
+/// Logs in from the player's own file, the way a restart does.
+fn return_to(dir: &std::path::Path, uuid: Uuid) -> (Game, crate::net::OutboundReceiver) {
+    let mut game = open_game(dir);
+    load(&mut game, WEST);
+    let data = glowberry_anvil::PlayerData::read(dir, uuid.as_u128())
+        .unwrap()
+        .unwrap();
+    let packets = login(&mut game, uuid, data);
+    (game, packets)
+}
+
+fn saddled(game: &mut Game, kind: &str, uuid: Uuid) -> i32 {
+    let gear = |id: &str| Tag::compound(Compound::new().with("id", id).with("count", 1));
+    let equipment = Compound::new()
+        .with("body", gear("minecraft:white_harness"))
+        .with("saddle", gear("minecraft:saddle"));
+    let data = Compound::new()
+        .with("Tame", true)
+        .with("Owner", uuid_words(uuid.as_u128()))
+        .with("equipment", equipment);
+    let pos = [8.5, -60., 4.5];
+    game.summon(&format!("minecraft:{kind}"), pos, data)
+        .unwrap();
+    let slot = game.entities.all_slots().next().unwrap();
+    game.entities.identity(slot).0
+}
+
+fn take_reins(game: &mut Game, index: usize, id: i32) {
+    let player = &mut game.players[index];
+    player.game_mode = GameMode::Survival;
+    for (slot, stick) in [(36, "carrot_on_a_stick"), (45, "warped_fungus_on_a_stick")] {
+        let stick = crate::loot::farm_stack(stick, 1);
+        player.inventory.set_slot(slot, stick);
+    }
+    game.climb_aboard(index, id);
+}
+
+fn motion(game: &Game, id: i32) -> ([f64; 3], [f64; 3]) {
+    match game.entities.by_id(id).and_then(Vehicle::of).unwrap() {
+        Vehicle::Boat(slot) => {
+            let boat = game.entities.boat(slot);
+            (boat.pos, boat.velocity)
+        }
+        vehicle => {
+            let mob = game.entities.mob(vehicle.slot());
+            (mob.pos, mob.vel)
+        }
+    }
+}
+
+/// Every mount in the handover plots stayed exactly where its rider's client
+/// last put it: through a shove, a logout and a change of driver.
+#[test]
+fn a_mount_rests_where_its_last_driver_left_it() {
+    for kind in [
+        "happy_ghast",
+        "horse",
+        "camel",
+        "nautilus",
+        "pig",
+        "strider",
+        "oak_boat",
+    ] {
+        let rise = if kind == "happy_ghast" { 0.8 } else { 0. };
+        let dir = world();
+        let uuid = Uuid::new_v4();
+        let mut game = open_game(&dir.0);
+        load(&mut game, WEST);
+        let data = glowberry_anvil::PlayerData::new(uuid.as_u128(), glowberry_data::WORLD_VERSION);
+        let _rx = login(&mut game, uuid, data);
+        let mut id = saddled(&mut game, kind, uuid);
+        take_reins(&mut game, 0, id);
+        let mut at = motion(&game, id).0;
+        let report = |game: &mut Game, index: usize, at: &mut [f64; 3]| {
+            at[1] += rise;
+            at[2] += 0.5;
+            let player = &mut game.players[index];
+            player.awaiting_teleport = None;
+            player.last_tick_position = player.position;
+            let report = play::VehiclePosition {
+                position: *at,
+                rotation: [0.; 2],
+            };
+            game.move_vehicle(index, report, rise == 0.);
+        };
+        let rests = |game: &mut Game, id: i32, at: [f64; 3]| {
+            for _ in 0..20 {
+                game.tick_entities();
+            }
+            let now = motion(game, id).0;
+            assert!(
+                (0..3).all(|i| (now[i] - at[i]).abs() < 0.01),
+                "{kind}: {now:?} against {at:?}"
+            );
+        };
+        for _ in 0..3 {
+            report(&mut game, 0, &mut at);
+            game.tick_entities();
+        }
+        assert_eq!(motion(&game, id), (at, [0.; 3]), "{kind}");
+        if let Some(Vehicle::Mob(slot)) = game.vehicle(0) {
+            game.entities.mob_mut(slot).vel = [0.4; 3];
+        }
+        rests(&mut game, id, at);
+        // The last report has no tick of its own before the logout.
+        report(&mut game, 0, &mut at);
+        game.leave(1, None);
+        game.shutdown();
+
+        let (mut game, _rx) = return_to(&dir.0, uuid);
+        id = game.players[0].controls.vehicle;
+        assert_ne!(id, 0, "{kind}");
+        assert_eq!(motion(&game, id), (at, [0.; 3]), "{kind}");
+        // These two walk on by themselves until their client reports.
+        let waits = !matches!(kind, "pig" | "strider");
+        if waits {
+            rests(&mut game, id, at);
+        }
+        report(&mut game, 0, &mut at);
+        game.tick_entities();
+        let rider = game.players[0].entity_id;
+        game.unseat(rider);
+        let _other = join_probe(&mut game, at);
+        take_reins(&mut game, 1, id);
+        assert_eq!(motion(&game, id), (at, [0.; 3]), "{kind}");
+        if waits {
+            rests(&mut game, id, at);
+        }
+        game.shutdown();
+    }
+}
+
+/// Vanilla files what the keys built up, and the mount carries on from it.
+#[test]
+fn momentum_from_the_keys_lasts_over_a_restart() {
+    let dir = world();
+    let uuid = Uuid::new_v4();
+    let mut game = open_game(&dir.0);
+    load(&mut game, WEST);
+    let data = glowberry_anvil::PlayerData::new(uuid.as_u128(), glowberry_data::WORLD_VERSION);
+    let _rx = login(&mut game, uuid, data);
+    let id = saddled(&mut game, "happy_ghast", uuid);
+    take_reins(&mut game, 0, id);
+    game.players[0].controls.input = glowberry_protocol::packets::block::PlayerInput(1 | 16);
+    for _ in 0..10 {
+        game.tick_entities();
+    }
+    let (before, speed) = motion(&game, id);
+    assert!(speed[1] > 0.02 && speed[2] > 0.02, "{speed:?}");
+    game.leave(1, None);
+    game.shutdown();
+
+    let (mut game, _rx) = return_to(&dir.0, uuid);
+    let id = game.players[0].controls.vehicle;
+    assert_eq!(motion(&game, id), (before, speed));
+    game.tick_entities();
+    let after = motion(&game, id).0;
+    assert!(
+        after[1] > before[1] && after[2] > before[2],
+        "{before:?} {after:?}"
+    );
+    game.shutdown();
+}
+
 #[test]
 fn failed_restore_does_not_displace_the_next_mount() {
     use glowberry_anvil::PlayerData;
@@ -591,7 +822,17 @@ fn rider_stays_on_dying_chicken_until_removal() {
     game.shutdown();
 }
 
+/// The probe stops walking but keeps gravity and travel active.
+fn drop_mob(game: &mut Game, name: &str, pos: [f64; 3], data: Compound) -> Slot {
+    let slot = game.summon(name, pos, data).unwrap();
+    game.entities
+        .mob_mut(slot)
+        .set_attribute("minecraft:movement_speed", 0.);
+    slot
+}
+
 fn replay_turns(game: &mut Game, trace: &str) {
+    crate::game::commands::console(game, "gamerule spawn_mobs false");
     game.world.set_day_time(18000);
     let start = [8.5, 100., 8.5];
     let floor = BlockPos::new(8, 99, 8);
@@ -663,13 +904,7 @@ fn replay_turns(game: &mut Game, trace: &str) {
                     if when == "before" {
                         game.add_experience_orb(orb, 1);
                     }
-                    let slot = game
-                        .summon(
-                            "minecraft:pig",
-                            [8.5, 112., 8.5],
-                            Compound::new().with("NoAI", true),
-                        )
-                        .unwrap();
+                    let slot = drop_mob(game, "minecraft:pig", [8.5, 112., 8.5], Compound::new());
                     game.board_player(0, game.entities.identity(slot).0);
                     if when == "after" {
                         game.add_experience_orb(orb, 1);
@@ -693,7 +928,7 @@ fn replay_turns(game: &mut Game, trace: &str) {
                     game.unseat(game.players[0].entity_id);
                 }
             }
-            ["corpse", tick, removed, seated, at] => {
+            ["corpse", tick, removed, seated, at, teleport] => {
                 if tick == "0" {
                     game.entities.remove_where(|_, _| true);
                     let pig = game
@@ -714,7 +949,11 @@ fn replay_turns(game: &mut Game, trace: &str) {
                     seated == "true",
                     "{line}"
                 );
-                assert!(game.players[0].awaiting_teleport.is_none(), "{line}");
+                assert_eq!(
+                    game.players[0].awaiting_teleport.take().is_some(),
+                    teleport == "true",
+                    "{line}"
+                );
                 close(game.players[0].position, at);
             }
             ["landing", surface, rider, height, mount_hp, rider_hp, y] => {
@@ -728,9 +967,7 @@ fn replay_turns(game: &mut Game, trace: &str) {
                 };
                 game.world.set_block(floor, block);
                 let pos = [8.5, 100. + height.parse::<f64>().unwrap(), 8.5];
-                let pig = game
-                    .summon("minecraft:pig", pos, Compound::new().with("NoAI", true))
-                    .unwrap();
+                let pig = drop_mob(game, "minecraft:pig", pos, Compound::new());
                 game.players[0].vitals = Default::default();
                 let child = if rider == "player" {
                     game.board_player(0, game.entities.identity(pig).0);
@@ -1289,7 +1526,7 @@ fn mounts_match_vanilla() {
             ["avoid", distance] => check_wolf_avoidance(distance.parse().unwrap()),
             ["spit", step, velocity] => {
                 let mut shot = crate::entity::fireball::Fireball::new(99, pos, [0., 0., 1.]);
-                shot.thrown = Some(crate::entity::projectile::Thrown::Spit);
+                shot.throw(crate::entity::projectile::Thrown::Spit);
                 shot.velocity = [0., 0.2, 1.];
                 shot.id = game.next_entity_id;
                 game.next_entity_id += 1;
@@ -1695,18 +1932,21 @@ fn bounces_match_vanilla() {
             "ridden" | "carpet" | "snow" | "slow_falling" => "pig",
             _ => kind,
         };
-        let mut data = Compound::new().with("NoAI", true);
+        let mut data = Compound::new();
         if kind == "slime" {
             data.insert("Size", 3);
             data.insert("Health", 16_f32);
         }
-        let slot = game
-            .summon(
-                &format!("minecraft:{name}"),
-                [8.5, 100. + height, 8.5],
-                data,
-            )
-            .unwrap();
+        let slot = drop_mob(
+            &mut game,
+            &format!("minecraft:{name}"),
+            [8.5, 100. + height, 8.5],
+            data,
+        );
+        if kind == "slime" {
+            // The probe removes the jump goal for the duration of the fall.
+            cube::set_jump_delay(game.entities.mob_mut(slot), u8::MAX);
+        }
         if kind == "slow_falling" {
             use crate::effects::{Effect, EffectId};
             let mob = game.entities.mob_mut(slot);
@@ -1758,5 +1998,171 @@ fn bounces_match_vanilla() {
         drops += 1;
     }
     assert_eq!(drops, 27);
+    game.shutdown();
+}
+
+/// Plays a plot of `mount-jumps.txt` and returns the first mob's height and
+/// whether it is on the ground, a tick at a time.
+fn play_jumps(replay: &mut Replay, plot: &Plot) -> Vec<(f64, bool)> {
+    let rider = replay.game.players[0].entity_id;
+    replay.game.unseat(rider);
+    replay.game.players[0].controls = Default::default();
+    clear_plot(replay, plot.site);
+    let mut mount = 0;
+    let mut path = Vec::new();
+    for tick in 0..100 {
+        for (_, verb, rest) in plot.actions.iter().filter(|(when, ..)| due(when, tick)) {
+            let game = &mut replay.game;
+            match verb.as_str() {
+                "fresh" | "lean" | "tie" | "pilot" => {}
+                "interact" => {
+                    game.players[0].tracking.insert(mount);
+                    game.interact_mob(0, mount, Hand::Main);
+                }
+                "leap" => game.charge_jump(0, rest[2..].parse().unwrap()),
+                _ => replay.act(plot, verb, rest),
+            }
+            if rest.starts_with("summon ") {
+                let entities = &replay.game.entities;
+                let slot = entities
+                    .mob_slots()
+                    .find(|&slot| entities.mob(slot).vehicle == 0);
+                mount = entities.mob(slot.unwrap()).id;
+            }
+        }
+        let game = &mut replay.game;
+        game.players[0].awaiting_teleport = None;
+        game.ticks += 1;
+        game.tick_dimension();
+        let mob = game.entities.mob(game.entities.by_id(mount).unwrap());
+        path.push((mob.pos[1], mob.on_ground));
+    }
+    path
+}
+
+fn jump_plots() -> HashMap<String, Plot> {
+    let script = include_str!("../../../../../tools/mob-probe/mount-jumps.txt");
+    let plots = plots(script).into_iter();
+    plots.map(|plot| (plot.name.clone(), plot)).collect()
+}
+
+/// A horse saves a jump for its landing and a camel forgets it.
+#[test]
+fn only_a_horse_remembers_a_jump_asked_for_in_the_air() {
+    let (_dir, mut replay) = open_replay();
+    for (name, jumps) in [("air_horse", true), ("air_camel", false)] {
+        let path = play_jumps(&mut replay, &jump_plots()[name]);
+        let landed = path.iter().position(|&(_, ground)| ground).unwrap();
+        let floor = path[landed].0;
+        let jumped = path[landed..].iter().any(|&(y, _)| y > floor + 0.5);
+        assert_eq!(jumped, jumps, "{name}");
+    }
+}
+
+/// The camel sinks into the ground a little every tick, and that comes off
+/// its dash.
+#[test]
+fn a_dash_starts_from_the_speed_the_camel_had() {
+    let (_dir, mut replay) = open_replay();
+    let path = play_jumps(&mut replay, &jump_plots()["dash_fresh_0"]);
+    let rise = path[10].0 - path[9].0;
+    assert!((rise - 0.521_57).abs() < 1e-5, "{rise}");
+}
+
+#[test]
+fn mount_jumps_match_vanilla() {
+    let Some(path) = std::env::var_os("GLOWBERRY_MOUNT_JUMPS") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(path).unwrap();
+    let plots = jump_plots();
+    let (_dir, mut replay) = open_replay();
+    let mut wrong = Vec::new();
+    let mut checked = 0;
+    for case in trace.split("\ncase ").skip(1) {
+        let name = case.split(' ').next().unwrap();
+        let path = play_jumps(&mut replay, &plots[name]);
+        let mut tick = 0;
+        for row in case.lines() {
+            if let Some(rest) = row.strip_prefix("t ") {
+                tick = rest.split(' ').next().unwrap().parse().unwrap();
+            } else if let Some(rest) = row.strip_prefix("at E0 ") {
+                let f = rest.split(' ').collect::<Vec<_>>();
+                let want = (f[2].parse::<f64>().unwrap(), f[10] == "true");
+                let got = path[tick];
+                checked += 1;
+                if (got.0 - want.0).abs() > 1e-6 || got.1 != want.1 {
+                    wrong.push(format!("{name} at {tick}: got {got:?}, want {want:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(checked > 0);
+}
+
+#[test]
+fn a_mount_can_reach_the_viewer_before_its_rider() {
+    let dir = world();
+    let mut game = open_game(&dir.0);
+    load(&mut game, WEST);
+    let mut viewer = join_probe(&mut game, [8., -60., 6.]);
+    let _rider = join_probe(&mut game, [8., -60., 5.]);
+    let rider = game.players[1].entity_id;
+    let uuid = game.players[1].uuid;
+    let vehicle = saddled(&mut game, "horse", uuid);
+    let cow = game
+        .summon("minecraft:cow", [8., -60., 6.], Compound::new())
+        .unwrap();
+    let mob = game.entities.identity(cow).0;
+    game.entities.links.set_lead(crate::entity::riding::Lead {
+        mob,
+        holder: rider,
+        target: crate::entity::riding::LeadTarget::Entity(uuid),
+        unresolved_ticks: 0,
+        spin: 0.,
+    });
+    game.players[0].tracking.insert(mob);
+    game.players[0].tracking.insert(vehicle);
+    game.players[0].chunks.sent.insert(WEST);
+    while viewer.try_recv().is_ok() {}
+    assert!(game.ride(rider, vehicle));
+    game.sync_peers();
+
+    let link = |holder| {
+        encode(&play::SetEntityLink {
+            entity: mob,
+            holder,
+        })
+    };
+    let seats = |passengers: &[i32]| {
+        encode(&play::SetPassengers {
+            vehicle,
+            passengers,
+        })
+    };
+    let mut packets = || std::iter::from_fn(|| viewer.try_recv().ok()).collect::<Vec<_>>();
+    let paired = packets();
+    let spawn = paired
+        .iter()
+        .position(|body| {
+            let mut r = Reader::new(body);
+            r.varint().unwrap() == ids::ADD_ENTITY && r.varint().unwrap() == rider
+        })
+        .unwrap();
+    for body in [link(rider), seats(&[rider])] {
+        assert!(!paired[..spawn].contains(&body));
+        assert!(paired[spawn + 1..].contains(&body));
+    }
+    game.players[0].position[0] = 600.;
+    game.sync_peers();
+    let removed = packets();
+    assert!(removed.contains(&link(0)));
+    assert!(removed.contains(&seats(&[])));
+    game.players[0].position[0] = 8.;
+    game.sync_peers();
+    let returned = packets();
+    assert!(returned.contains(&link(rider)));
+    assert!(returned.contains(&seats(&[rider])));
     game.shutdown();
 }

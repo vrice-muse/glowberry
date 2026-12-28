@@ -1017,12 +1017,6 @@ impl Memo {
         }
     }
 
-    /// Forgets everything, so the memo can serve another pass.
-    pub fn clear(&self) {
-        self.slots.iter().for_each(|s| s.set(Self::EMPTY));
-        self.points.iter().for_each(|s| s.set(Self::NO_POINT));
-    }
-
     /// Forgets only the 3D point cache, keeping mode-independent 2D slots warm.
     pub(crate) fn clear_points(&self) {
         self.points.iter().for_each(|s| s.set(Self::NO_POINT));
@@ -3211,7 +3205,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::test_util::reference;
 
-    pub fn blob() -> Value {
+    fn blob() -> Value {
         serde_json::from_str(crate::bake::worldgen_json()).unwrap()
     }
 
@@ -3636,52 +3630,11 @@ pub(crate) mod tests {
     }
 }
 
+// mc-gonyo: upstream removed this module's probe_points; bounds_probe
+// stays as the interval-pruning bounds validation.
 #[cfg(test)]
 mod debug {
     use super::*;
-
-    /// For working things out against the harness probe: reads lines of
-    /// `seed json x y z` from the file `GLOWBERRY_PROBE` and prints our point
-    /// value of each as float bits.
-    #[test]
-    #[ignore]
-    fn probe_points() {
-        let Some(path) = std::env::var_os("GLOWBERRY_PROBE") else {
-            return;
-        };
-        let blob = tests::blob();
-        for line in std::fs::read_to_string(path).unwrap().lines() {
-            let mut w = line.splitn(2, ' ');
-            let seed: i64 = w.next().unwrap().parse().unwrap();
-            let rest = w.next().unwrap();
-            let (json, coords) = rest.rsplit_once('}').map_or_else(
-                || {
-                    let (j, c) = rest.split_once(' ').unwrap();
-                    (j.to_owned(), c.to_owned())
-                },
-                |(j, c)| (format!("{j}}}"), c.to_owned()),
-            );
-            let mut builder = Builder::new(
-                blob["density_function"].as_object().unwrap(),
-                blob["noise"].as_object().unwrap(),
-                WorldRandom::xoroshiro(seed),
-            );
-            let id = builder
-                .build(&serde_json::from_str(&json).unwrap())
-                .unwrap();
-            let p: Vec<i32> = coords
-                .split_whitespace()
-                .map(|v| v.parse().unwrap())
-                .collect();
-            let mode = if std::env::var_os("GLOWBERRY_PROBE_VOLUME").is_some() {
-                Mode::Volume
-            } else {
-                Mode::Point
-            };
-            let v = builder.graph().sample(id, [p[0], p[1], p[2]], mode);
-            println!("{:x}", v.to_bits());
-        }
-    }
 
     /// Prints bounds statistics for the three dimensions' graphs and a hash
     /// of every node's sampled bits, for checking that a bounds change

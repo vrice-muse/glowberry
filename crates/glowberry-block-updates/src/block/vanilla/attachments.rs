@@ -2,10 +2,10 @@
 
 use crate::block::Host;
 use glowberry_data::{
-    Aabb, BlockState, TagKey, block,
+    Aabb, BlockState, TagKey, block, game_event,
     property::{
-        ATTACHED, AXIS, Axis, BOTTOM, DISTANCE, Direction, PERSISTENT, POTENT_SULFUR_STATE,
-        SulfurVentPhase, THICKNESS, Thickness, VERTICAL_DIRECTION, VerticalDirection, WATERLOGGED,
+        ATTACHED, AXIS, Axis, BOTTOM, DISTANCE, Direction, PERSISTENT, THICKNESS, Thickness,
+        VERTICAL_DIRECTION, VerticalDirection, WATERLOGGED,
     },
     tags,
 };
@@ -22,7 +22,7 @@ use super::reshape_from_below;
 
 impl<W: Host> Behaviour<W> {
     pub const CAKE: Self = Behaviour {
-        comparator_output: |_, _, state| {
+        comparator_output: |_, _, state, _| {
             (7 - state.get(glowberry_data::property::BITES).unwrap_or(0)) * 2
         },
         supported: |level, pos, _| {
@@ -141,7 +141,7 @@ impl<W: Host> Behaviour<W> {
             if change.direction == tip.opposite()
                 && !spike_supported(level, change.pos, change.state)
             {
-                level.schedule_tick(change.pos, if tip == Direction::Down { 2 } else { 1 });
+                level.schedule_shape_tick(change, if tip == Direction::Down { 2 } else { 1 });
             }
         },
         scheduled_tick: |level, pos, state| {
@@ -228,6 +228,7 @@ fn scaffolding_shape<W: Host>(
 
 impl<W: Host> Behaviour<W> {
     pub const SCAFFOLDING: Self = Behaviour {
+        place_through_entities: true,
         placement: |context, block| {
             Some(waterlog(
                 context,
@@ -243,7 +244,7 @@ impl<W: Host> Behaviour<W> {
         on_write: |level, pos, _, _| level.schedule_tick(pos, 1),
         schedule_neighbour_ticks: |level, change| {
             schedule_water(level, change);
-            level.schedule_tick(change.pos, 1);
+            level.schedule_shape_tick(change, 1);
         },
         scheduled_tick: |level, pos, state| {
             let distance = scaffolding_distance(level, pos);
@@ -278,6 +279,7 @@ fn earth_supported<W: Host>(level: &BlockWorld<'_, W>, pos: BlockPos, state: Blo
 
 pub fn turn_to_dirt<W: Host>(level: &mut BlockWorld<'_, W>, pos: BlockPos) {
     if level.set_block(pos, block::DIRT, flags::DEFAULT) {
+        level.emit_game_event(pos, game_event::BLOCK_CHANGE, block::DIRT);
         let [x, y, z] = [pos.x, pos.y, pos.z].map(f64::from);
         level.effects.push(Effect::LiftEntities {
             area: Aabb {
@@ -383,7 +385,7 @@ impl<W: Host> Behaviour<W> {
         schedule_neighbour_ticks: |level, change| {
             schedule_water(level, change);
             if leaf_distance(change.neighbour) != 0 || leaf_distance(change.state) != 1 {
-                level.schedule_tick(change.pos, 1);
+                level.schedule_shape_tick(change, 1);
             }
         },
         scheduled_tick: |level, pos, state| {
@@ -468,42 +470,6 @@ impl<W: Host> Behaviour<W> {
                 change.state
             }
         },
-        ..Behaviour::LIVE
-    };
-}
-
-fn geyser_shape<W: Host>(
-    level: &BlockWorld<'_, W>,
-    pos: BlockPos,
-    state: BlockState,
-) -> BlockState {
-    let base = level.block(relative(pos, Direction::Down));
-    let shape = if !level.is_water_source(relative(pos, Direction::Up)) {
-        SulfurVentPhase::Dry
-    } else if base == block::LAVA {
-        SulfurVentPhase::Continuous
-    } else if base == block::MAGMA_BLOCK {
-        if state.get(POTENT_SULFUR_STATE) == Some(SulfurVentPhase::Erupting) {
-            SulfurVentPhase::Erupting
-        } else {
-            SulfurVentPhase::Dormant
-        }
-    } else {
-        SulfurVentPhase::Wet
-    };
-    set(state, POTENT_SULFUR_STATE, shape)
-}
-
-impl<W: Host> Behaviour<W> {
-    pub const POTENT_SULFUR: Self = Behaviour {
-        placement: |context, block| {
-            Some(geyser_shape(
-                context.level,
-                context.pos(),
-                block.default_state(),
-            ))
-        },
-        reshape: |level, change| geyser_shape(level, change.pos, change.state),
         ..Behaviour::LIVE
     };
 }

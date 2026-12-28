@@ -7,14 +7,20 @@ const WITHER: &str = "minecraft:wither";
 
 pub(super) static WITHER_SKELETON: MobType = MobType {
     attributes: &[],
-    riding: &SKELETON_RIDER,
+    riding: &Riding {
+        rider_offset: |_| 0.875,
+        ..Riding::DEFAULT
+    },
     translation: "entity.minecraft.wither_skeleton",
     max_health: 20.0,
     width: 0.7_f32 as f64,
     height: 2.4_f32 as f64,
     eye_height: 2.1_f32 as f64,
     speed: 0.25,
-    navigation: &navigation::FARM_GROUND,
+    navigation: &navigation::Ground {
+        costs: navigation::Costs::USUAL.with(&[navigation::Surface::Lava], 8),
+        ..navigation::HEAVY_GROUND
+    },
     follow_range: 16.0,
     panic_speed: 0.0,
     tempt_speed: 0.0,
@@ -24,6 +30,7 @@ pub(super) static WITHER_SKELETON: MobType = MobType {
             search_interval: 5,
             unseen_updates: 30,
             disguise: Some("minecraft:wither_skeleton_skull"),
+            min_range: 0.,
         },
         despawn: Despawn::MONSTER,
         // The bare-hand damage of any monster. Spawning raises it to 4 in the
@@ -37,7 +44,6 @@ pub(super) static WITHER_SKELETON: MobType = MobType {
         }),
         ranged: None,
         burns_in_daylight: false,
-        water_breathing: false,
         baby: None,
         armour: 0.0,
         experience: 5,
@@ -46,7 +52,6 @@ pub(super) static WITHER_SKELETON: MobType = MobType {
     food: None,
     tempt_item: None,
     tracking_range: 128.0,
-    fall_damage: true,
     descent_scale: None,
     appearance: None,
     voice: None,
@@ -54,11 +59,8 @@ pub(super) static WITHER_SKELETON: MobType = MobType {
     sounds: &sounds!("wither_skeleton"),
     hooks: MobHooks {
         avoids: skeleton::SKELETON.hooks.avoids,
-        summoned: Some(|mob, nbt, _| {
-            if !nbt.contains("equipment") {
-                arm(mob);
-            }
-        }),
+        disliked_weapons: Some(tags::item::WITHER_SKELETON_DISLIKED_WEAPONS),
+        spawn_gear: Some(|mob, _| arm(mob)),
         generated: Some(|mob, _, _, _| arm(mob)),
         fire_immune: true,
 

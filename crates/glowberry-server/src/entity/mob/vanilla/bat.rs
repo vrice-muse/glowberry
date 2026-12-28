@@ -12,7 +12,7 @@ pub(super) static BAT: MobType = MobType {
     height: 0.9_f32 as f64,
     eye_height: 0.45_f32 as f64,
     speed: 0.7,
-    navigation: &navigation::FARM_GROUND,
+    navigation: &navigation::HEAVY_GROUND,
     follow_range: 16.0,
     panic_speed: 0.0,
     tempt_speed: 0.0,
@@ -26,7 +26,6 @@ pub(super) static BAT: MobType = MobType {
         despawn_when_far: Some(|_| true),
         ..Riding::DEFAULT
     },
-    fall_damage: false,
     descent_scale: None,
     appearance: None,
     voice: None,
@@ -35,10 +34,22 @@ pub(super) static BAT: MobType = MobType {
         ambient: "minecraft:entity.bat.ambient",
         hurt: "minecraft:entity.bat.hurt",
         death: "minecraft:entity.bat.death",
-        step: "",
+        ..MobSounds::HUSHED
     },
     hooks: MobHooks {
+        alights: true,
+        spares_eggs: true,
+        summoned: Some(|mob, tag, _, literal| {
+            if literal && !tag.contains("BatFlags") {
+                set_roosting(mob, false);
+            }
+        }),
         flight: Some(FlightGoal::Roost),
+        wingbeat: Some(Wingbeat::Timed(|mob| {
+            mob.ticks.is_multiple_of(10) && !roosting(mob)
+        })),
+        pushable: false,
+        pushes: false,
         voice_volume: 0.1,
         experience: Some(|_, _| 0),
         metadata: Some(|mob, values| values.push((16, EntityData::Byte(mob.state[0])))),

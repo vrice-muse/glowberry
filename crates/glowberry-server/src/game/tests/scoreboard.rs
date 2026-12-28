@@ -259,8 +259,10 @@ fn vanilla_saved_data_keeps_unknown_fields_and_score_formats() {
         .extra
         .get_or_insert_default()
         .insert("example:extra", 42);
+    let saved = std::cell::Cell::new(false);
     b.save(|path, data| {
         if path.ends_with("scoreboard.dat") {
+            saved.set(true);
             let scores = data.list("PlayerScores").unwrap();
             assert!(
                 scores
@@ -270,6 +272,7 @@ fn vanilla_saved_data_keeps_unknown_fields_and_score_formats() {
             );
         }
     });
+    assert!(saved.get(), "scoreboard.dat was never written");
 }
 #[test]
 fn statistic_criteria_count_awards_after_registration() {
@@ -290,18 +293,8 @@ fn statistic_criteria_count_awards_after_registration() {
     assert_eq!(b.score("alice", 0).unwrap().value, 1);
     assert_eq!(b.score("alice", 1).unwrap().value, 17);
 }
-#[test]
-fn scoreboard_record_sizes() {
-    use crate::world::scoreboard::Score;
-    println!(
-        "objective header {}, field {}, score {}, member {}",
-        size_of::<Compound>(),
-        size_of::<(Box<str>, Tag)>(),
-        size_of::<Score>(),
-        size_of::<(Box<str>, usize)>()
-    );
-    assert!(size_of::<Score>() <= 24);
-}
+
+const _: () = assert!(size_of::<crate::world::scoreboard::Score>() <= 24);
 
 #[test]
 fn joining_after_a_save_gets_the_board_and_only_assigned_bars() {
@@ -416,8 +409,210 @@ fn missing_objective_or_holder_does_not_prevent_saving_other_scores() {
     let saved = std::cell::OnceCell::new();
     board.save(|_, data| saved.set(data).unwrap());
     let scores = saved.get().unwrap().list("PlayerScores").unwrap();
-    assert_eq!(scores.len(), 1);
+    assert_eq!(scores.len(), 3);
+    assert_eq!(&scores[1..], data.list("PlayerScores").unwrap());
     let score = scores[0].as_compound().unwrap();
     assert_eq!(score.str("Name"), Some("alice"));
     assert_eq!(score.int("Score"), Some(7));
+}
+
+fn saved_score(name: &str, value: i32) -> Tag {
+    Tag::compound(
+        Compound::new()
+            .with("Name", name)
+            .with("Objective", "kills")
+            .with("Score", value),
+    )
+}
+
+fn read_scores(data: &Compound) -> crate::world::scoreboard::Board {
+    crate::world::scoreboard::Board::load(|path| {
+        Ok::<_, String>(path.ends_with("scoreboard.dat").then(|| data.clone()))
+    })
+}
+
+#[test]
+fn a_returning_objective_restores_other_scores_without_overwriting_a_new_one() {
+    let (_dir, mut game, _packets) = joined_game();
+    op(&mut game);
+    let data = Compound::new().with(
+        "PlayerScores",
+        vec![saved_score("alice", 9), saved_score("bob", 4)],
+    );
+    *game.world.board_mut() = read_scores(&data);
+    run(
+        &mut game,
+        &[
+            "scoreboard objectives add kills dummy",
+            "scoreboard players set alice kills 7",
+        ],
+    );
+    let board = game.world.board();
+    let saved = std::cell::OnceCell::new();
+    board.save(|_, data| saved.set(data).unwrap());
+    let saved = saved.get().unwrap();
+    assert_eq!(saved.list("PlayerScores").unwrap().len(), 2);
+    assert_eq!(board.score("bob", 0).unwrap().value, 4);
+    let loaded = read_scores(saved);
+    assert_eq!(loaded.score("alice", 0).unwrap().value, 7);
+    assert_eq!(loaded.score("bob", 0).unwrap().value, 4);
+    game.shutdown();
+}
+
+#[test]
+fn duplicate_saved_scores_keep_the_live_value_once() {
+    let data = Compound::new()
+        .with(
+            "Objectives",
+            vec![Tag::compound(Compound::new().with("Name", "kills"))],
+        )
+        .with(
+            "PlayerScores",
+            vec![saved_score("alice", 7), saved_score("alice", 9)],
+        );
+    let board = read_scores(&data);
+    assert_eq!(board.holders["alice"].len(), 1);
+    assert_eq!(board.score("alice", 0).unwrap().value, 7);
+}
+
+#[test]
+fn locator_walk_matches_vanilla() {
+    let Some(path) = std::env::var_os("GLOWBERRY_LOCATOR_TRACE") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(path).unwrap();
+    let (_dir, mut game, mut alice) = joined_game();
+    entity_chunks::tests::load(&mut game, ChunkPos { x: 0, z: 0 });
+    game.players[0].uuid = Uuid::from_u128(1);
+    op(&mut game);
+    let mut bob = join_reader(&mut game, 2, "witness");
+    game.players[1].view.center = ChunkPos { x: 0, z: 0 };
+    game.players[1].position = [0.5, 140., 2.5];
+    let mut rows = trace
+        .lines()
+        .skip_while(|l| !l.starts_with("view\t"))
+        .peekable();
+    let mut failures = Vec::new();
+    // The first reset precedes the players' first tracker update.
+    let mut started = false;
+    while let Some(row) = rows.next() {
+        if row == "start" {
+            started = true;
+            continue;
+        }
+        if row.starts_with("command\t") {
+            break;
+        }
+        if let Some(view) = row.strip_prefix("view\t") {
+            game.players[1].view.radius = view.parse().unwrap();
+            continue;
+        }
+        if let Some(wall) = row.strip_prefix("wall\t") {
+            use glowberry_data::block;
+            let state = if wall.contains("stone") {
+                block::STONE
+            } else {
+                block::AIR
+            };
+            for y in 139..145 {
+                game.world.set_block(BlockPos::new(4, y, 2), state);
+            }
+            continue;
+        }
+        if !started {
+            continue;
+        }
+        let (x, z) = if row == "reset" {
+            (-2048., 0.)
+        } else if let Some(walk) = row.strip_prefix("walk\t") {
+            let (x, z) = walk.split_once('\t').unwrap_or((walk, "0"));
+            (x.parse::<f64>().unwrap(), z.parse::<f64>().unwrap())
+        } else {
+            continue;
+        };
+        game.players[0].position = [0.5 + x, 140., 2.5 + z];
+        game.track_waypoints();
+        while alice.try_recv().is_ok() {}
+        let mut actual = Vec::new();
+        while let Ok(body) = bob.try_recv() {
+            let mut r = Reader::new(&body);
+            if r.varint().unwrap() == out::WAYPOINT {
+                actual.push(stands::hex(r.bytes(r.remaining()).unwrap()));
+            }
+        }
+        let mut expected = vec![];
+        while let Some(packet) = rows.next_if(|l| l.contains("\tclientbound/")) {
+            expected.extend(packet.strip_prefix("witness\tclientbound/minecraft:waypoint\t"));
+        }
+        if actual != expected {
+            failures.push(format!(
+                "view {} {row} got {actual:?} expected {expected:?}",
+                game.players[1].view.radius
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} differences\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn scoreboard_components_match_vanilla() {
+    let Some(path) = std::env::var_os("GLOWBERRY_LOCATOR_TRACE") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(path).unwrap();
+    let (_dir, mut game, mut alice) = joined_game();
+    entity_chunks::tests::load(&mut game, ChunkPos { x: 0, z: 0 });
+    game.players[0].uuid = Uuid::from_u128(1);
+    game.players[0].position = [3.5, 140., 2.5];
+    op(&mut game);
+    let mut bob = join_reader(&mut game, 2, "witness");
+    let nbt = |body: &[u8]| {
+        glowberry_nbt::read_network_slice(&mut &body[..], glowberry_nbt::Limits::network()).unwrap()
+    };
+    let mut failures = Vec::new();
+    for batch in trace.split("\ncommand\t").skip(1) {
+        let mut lines = batch.lines();
+        let command = lines.next().unwrap();
+        while alice.try_recv().is_ok() {}
+        while bob.try_recv().is_ok() {}
+        run(&mut game, &[command]);
+        for line in lines {
+            if let Some(expected) = line.strip_prefix("packet\t") {
+                let actual = nbt(&storage::bytes(&packet(&mut alice, out::SYSTEM_CHAT)));
+                let expected = nbt(&storage::bytes(expected));
+                if actual != expected {
+                    failures.push(format!(
+                        "{command}\nactual {actual:?}\nexpected {expected:?}"
+                    ));
+                }
+            }
+            if let Some(expected) = line.strip_prefix("witness\tclientbound/minecraft:set_score\t")
+            {
+                let score = |body: &[u8]| {
+                    let mut r = Reader::new(body);
+                    let holder = r.string(64).unwrap().to_owned();
+                    let objective = r.string(64).unwrap().to_owned();
+                    let value = r.varint().unwrap();
+                    let display = r
+                        .bool()
+                        .unwrap()
+                        .then(|| nbt(r.bytes(r.remaining()).unwrap()));
+                    (holder, objective, value, display)
+                };
+                let actual = score(&storage::bytes(&packet(&mut bob, out::SET_SCORE)));
+                let expected = score(&storage::bytes(expected));
+                if actual != expected {
+                    failures.push(format!(
+                        "{command}\nactual {actual:?}\nexpected {expected:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

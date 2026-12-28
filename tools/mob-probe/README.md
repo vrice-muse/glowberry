@@ -8,6 +8,16 @@ The normal world uses vanilla's generator with structures disabled.
 Run `cargo xtask datagen` first. Use a fresh directory under `/tmp` for each
 run. The dump is `mobs.txt` inside that directory.
 
+`placement-clicks` tries every shelf against four walls at eight yaw
+angles. It also places a light in water, reads a fresh vault and listens
+to a powder snow bucket from a second player. Replay with
+`GLOWBERRY_PLACEMENT_CLICKS` pointing at `mobs.txt`.
+
+`egg-use` records the remaining count from two eggs of every kind on
+Peaceful and Normal, in order on stone, water, a matching adult and in
+a dispenser. It also feeds two wild wolves and checks the pack after
+150 ticks. Replay with `GLOWBERRY_EGG_USE` pointing at `mobs.txt`.
+
 `frostbite` measures melee and Freezing, ice ball flight and impact,
 weapon preference, drops, conversion in water and powder snow, and path
 types around the ice blocks. `winter-review` checks ice ball gravity
@@ -116,7 +126,7 @@ the Rust sample length from 120 passes.
 tools/mob-probe/run.sh "$(mktemp -d)" natural 1 0 120 10 sample-night
 tools/mob-probe/run.sh "$(mktemp -d)" natural 1 0 120 10 sample-day
 MOB_PROBE_BIOME=minecraft:snowy_plains tools/mob-probe/run.sh "$(mktemp -d)" natural 1 0 120 10 sample-night
-cargo test -p glowberry-server natural_distribution_sample -- --ignored --nocapture
+cargo test -p glowberry-server --lib natural_distribution_sample -- --ignored --nocapture
 ```
 
 ### Observations from 26.3
@@ -257,10 +267,7 @@ Regional equipment rolls, chicken jockeys and collisions with dormant
 mobs remain outside this cycle.
 
 - Unsupported monsters include bogged, drowned, husk, parched,
-  sulphur cube, witch and zombie villager.
-- Unsupported creatures include armadillo, fox, frog, goat,
-  mooshroom, ocelot, panda, parrot, polar bear, rabbit, turtle
-  and wolf.
+  witch and zombie villager.
 - Bats have no registered natural spawner. The four water categories have
   a [separate recording](../spawn-probe/README.md#aquatic-mobs).
 
@@ -269,7 +276,7 @@ mobs remain outside this cycle.
 ```sh
 probe="$(mktemp -d)"
 tools/mob-probe/run.sh "$probe" peaceful
-GLOWBERRY_PEACEFUL_TRACE="$probe/mobs.txt" cargo test -p glowberry-server peaceful_matches_vanilla_trace
+GLOWBERRY_PEACEFUL_TRACE="$probe/mobs.txt" cargo test -p glowberry-server --lib peaceful_matches_vanilla_trace
 ```
 
 Each case starts with health, food and saturation. Each tick records the
@@ -293,7 +300,7 @@ any damage on that tick. The probe disables natural healing.
 ```sh
 probe="$(mktemp -d)"
 tools/mob-probe/run.sh "$probe" suffocation
-GLOWBERRY_SUFFOCATION_TRACE="$probe/mobs.txt" cargo test -p glowberry-server suffocation_matches_vanilla_trace
+GLOWBERRY_SUFFOCATION_TRACE="$probe/mobs.txt" cargo test -p glowberry-server --lib suffocation_matches_vanilla_trace
 ```
 
 Vanilla takes 1 HP on the first trapped tick and every 10 ticks thereafter.
@@ -323,6 +330,66 @@ as their target and how much anger time remains. It also checks Overworld conver
 and exports five entities as `nether-mobs.nbt`. Set `GLOWBERRY_NETHER_MOB_PROBE`
 to that directory when running `nether_mob_nbt_matches_vanilla_probe`.
 
+
+## Piglins in company
+
+`piglins.txt` puts piglins, brutes, zombified piglins, hoglins and zoglins
+together and records each one's target, activity and movement every tick.
+The cases hit one of them, raid chests and gold, wear gold, drop gold, start a
+hunt, end one with a dance, outnumber the piglins, scare them with soul fire,
+turn `universal_anger` on and kill the player they are angry with. The mobs in
+the still plots have no speed, so every distance stays as placed.
+
+```sh
+tools/mob-probe/run.sh "$ref" piglins
+GLOWBERRY_PIGLIN_TRACE="$ref/piglins.txt" cargo test -p glowberry-server --lib piglins_match_vanilla
+```
+
+A cry carries as far as the caller can follow a foe, through walls. That is 16
+blocks for a piglin and 12 for a brute unless `follow_range` says otherwise.
+Whoever hears it only joins in if the foe is within its own follow range, and
+otherwise keeps no grudge. A piglin drops a foe that gets further away than that
+at once, where a hoglin holds on. A hunt, a retreat and the count of the herd do
+need sight. In `call_piglin` the five others take up the fight on tick 45,
+the tick of the hit. In `mixed_hunt` a piglin with `CannotHunt` sits out.
+The `hunt_still` plot puts a piglin exactly 16 blocks from the hoglin.
+With a brute present, vanilla piglins beyond 12 blocks can repeatedly lose
+and reacquire that same hoglin. Glowberry keeps the target through 16
+blocks, so the replays miss this difference. At 15 blocks the interruptions
+repeat every 20 ticks with different offsets each run. They still occur with
+the brute 31 blocks from the hoglin, but stop if it has no AI or its follow
+range is raised to 16. The timing of each interruption is unresolved.
+The `hunt_still_brute` plot puts the last hunter at 12 blocks and `hunt_killed`
+at 10, leaving room for knockback. Both include a piglin out of range.
+The wither in `fear_wither` has its AI disabled because even at zero
+movement speed it flies out of range.
+The `enemy` plots put the nearest prey behind a wall or beside a player.
+Zoglins check sight in distance order, passing over creepers and other
+zoglins. The `stand` plots put a pig behind a nearer armour stand. Plain
+and small stands hold the zoglin's attention even through repeated hits
+that do no damage. Marker, invisible and invulnerable stands leave it free
+to pick the pig. After the stand goes, the pig becomes the target by the
+next look. The recorded memory can briefly return to a discarded stand.
+
+With `universal_anger` a hit piglin goes for any player it can see, gold or
+not, for 600 ticks, and turning the rule off doesn't end it. A player's death
+ends every grudge against them at once unless `forgive_dead_players` is off.
+A piglin with gold to admire starts no fight until it has finished, but still
+notices what it is afraid of. Gold takes its mind off fleeing until the next
+tick. After 203 ticks in sight of gold it can't reach, it leaves any beyond its
+grasp alone for 201.
+
+The game time of a kill alone decides whether they dance, so the `hunt_dance`
+plots each start at a set time. How long a fright or a feast lasts is checked where nobody walks. A
+stroll can take one out of reach before it first looks, so the replay plays a
+plot up to three times before it calls it wrong. The replay checks each
+return to a mood in order. Clearing a target and picking it again one tick
+later counts as a single fight. A fight after a fright is timed from its end.
+
+The plots with `sample` in their names give each set of piglins 32 goes at
+spotting gold. The replay compares the mean start and duration on the first
+attempt at each. Gold picked up at their feet holds their attention for 120
+ticks. Distant gold can take another look to spot and time to reach.
 
 ## Ghasts
 
@@ -401,8 +468,10 @@ travelling afterwards. Full level ticks measure a dropped lead's age and
 height after a snap, a kill between ticks and a TNT explosion on either
 side of the cow's turn. An experience orb tracks a falling pig's rider
 before or after the pig moves. Its velocity shows when the seat moved.
-The replay also checks the seat until the dead pig disappears and the
-player's position when the seat goes.
+The replay also checks the seat until the dead pig disappears. The last
+field of each `corpse` row records a position packet. The player gets one
+at the last seat position on the removal tick. Falling pigs have movement
+speed zero with gravity still on.
 
 The probe records the health of a pig and its rider after a ten block fall.
 The replay sends the displacement in five movement reports. The ride bot
@@ -429,7 +498,8 @@ jockey frequencies.
 ## Path recomputation
 
 `tools/mob-probe/run.sh <directory> path` sends a pig across a stone platform
-with its goals cleared so only navigation runs, then edits blocks on, beside
+with its goals cleared and its facing and random seed reset after the warmup.
+It then edits blocks on, beside
 and far from its route: walls placed early and late, a removed floor, doors
 closed and opened, a shortcut opened in a wall, cosmetic edits with the same
 collision shape and surface class, distant solid edits, and fire, water, lava
@@ -442,6 +512,10 @@ more than one relevant edit lands in the same tick, it replans against the
 settled state and queues the delayed replan for once the 20-tick cooldown has
 elapsed, matching vanilla's replan sequence. Set `GLOWBERRY_PATH_TRACE` to the
 resulting `mobs.txt` when running `path_recompute_matches_vanilla_probe`.
+
+An open door still blocks the pig, which gives up 101 ticks after it set off for
+the node behind it. Pigs at 0.6 to 1.5 times the usual speed gave up after as
+long, but one crawling at an eighth of it kept going.
 
 ## Village claims, work and trades
 
@@ -566,18 +640,25 @@ mace before impact. Run from the repository root.
 ```sh
 work="$(mktemp -d)"
 tools/mob-probe/run.sh "$work" impacts
-GLOWBERRY_THROW_TRACE="$work" cargo test -p glowberry-server impacts_match_vanilla
+GLOWBERRY_THROW_TRACE="$work" cargo test -p glowberry-server --lib impacts_match_vanilla
 ```
 
 The [spawn probe](../spawn-probe/README.md#pearls-and-special-spawns) uses
 the same fixture to count chicks, endermites and experience.
+
+## Effect updates, punches and item data
+
+The `status` replay runs three scripts with two players. It checks effect
+packets as doses tick down on one player and a nearby pig, compares attack
+sounds without their random seed and checks the contents of a chest and
+dropped items created with short names in commands.
 
 ## Potions
 
 ```sh
 work="$(mktemp -d)"
 tools/mob-probe/run.sh "$work" potions
-GLOWBERRY_POTION_TRACE="$work/mobs.txt" cargo test -p glowberry-server potions_match_vanilla
+GLOWBERRY_POTION_TRACE="$work/mobs.txt" cargo test -p glowberry-server --lib potions_match_vanilla
 ```
 
 The probe tries every ingredient accepted by the stand menu with every
@@ -598,6 +679,50 @@ For a lingering potion it records the owner, radius, waiting state and every
 dose until the cloud disappears. Clearing the pig's effects after each tick
 makes the reapplication delay visible. A final run ignites a poisoned
 creeper and measures its cloud and the dose received by a fresh pig.
+
+## Mob weapons
+
+Run `tools/replays.sh record "$ref" weapons` and `tools/replays.sh run "$ref" weapons`
+with a directory outside the checkout. The replay reads
+`GLOWBERRY_WEAPON_TRACE` from the resulting `weapons/mobs.txt`.
+
+Zombies, foxes, vindicators, piglins and drowned hit a survival player, a
+pig, an armour stand and the targets of Smite, Bane and Impaling. The
+probe turns the attacker sideways to separate Knockback from the initial
+push. It checks Breach against a diamond chestplate, with and without a five
+block fall, Density and Wind Burst after the same fall, and fire on a dying pig
+hit by a mob or a player. An unarmed ravager shows the knockback a mob has of
+its own.
+The replay checks Slowness duration against the range for its level.
+
+Skeletons, pillagers and drowned fire at the same targets. Each shot hits
+at a fixed speed and angle. The replay uses the skeleton's recorded damage
+roll and checks the damage after enchantments, motion, fire, shot count
+and piercing level.
+
+## Grudges
+
+Run `tools/replays.sh record "$ref" grudges` and `tools/replays.sh run "$ref" grudges`
+with a directory outside the checkout. The replay reads `GLOWBERRY_GRUDGE_TRACE`
+from the resulting `grudges/mobs.txt`.
+
+Each row gives who a mob goes for and who its anger is at, before its first turn
+after a hit and after each of the next six. `A` and `B` are the players, `z` is
+another mob, `U` is anger at nobody in particular and `s` marks a sitting wolf.
+
+* `hive` breaks an occupied nest, smoked or not, with `universal_anger` off and
+  on. A bee inside and one outside go for the player at once and bind their
+  anger on their next turn.
+* `golem` hits an iron golem that is after a zombie. Vanilla also saves the
+  zombie as `angry_at`, which Glowberry doesn't and the replay skips.
+* `sitting` and `creative` hit one of two sitting pets of another player. The
+  one hit stands up either way, and its mate joins in without standing up.
+* `double` has two players hit two pack mates before either has its turn.
+* `universal` hits one of a pair with `universal_anger` on, 384 times for each
+  of wolves, bees and zombified piglins. The replay compares how many mates have
+  picked a player by turns 3 and 6, within four standard errors.
+
+The other rows repeat exactly from one recording to the next.
 
 ## Player combat
 
@@ -645,7 +770,7 @@ Two scenarios still await scoreboards (#90). The replay skips `friends` and
 
 ## Bees
 
-Both bee modes keep a 7x7 area of chunks ticking with grass over dirt.
+The bee modes keep a 7x7 area of chunks ticking with grass over dirt.
 A worker that flies beyond its plot can still find its way home.
 
 The `bees` mode follows a worker from a nest to a poppy and back. It
@@ -678,9 +803,14 @@ a worker over fresh wheat for 240 ticks on each of 128 seeds and over
 a pitcher crop for 600 ticks on 64 seeds. Five fixed positions check
 which workers spot a poppy before they move. The probe also holds a
 visitor at the flower on 64 seeds. The test compares the sorted growth
-counts and times to gather nectar. Another 128 trials measure how long
-a bee lives after stinging. Run with the spawn probe to include
-rain, darkness, blocked entrances, smoke and harvesting.
+counts and times to gather nectar. The `radius` trials hold a worker
+0.999 and 1 block from the hover point. Only the first gathers nectar.
+Another 128 trials measure how long a bee lives after stinging.
+Run with the spawn probe to include
+rain, darkness, blocked entrances, smoke and harvesting. The `dispense`
+rows count workers inside and outside and give the first occupant's clock.
+On tick four the dispenser harvests the honey. A worker carrying nectar
+enters again that tick, resetting the clock to one.
 
 The `bee-farms` mode records an open plot, a glass box with flowers inside,
 a glass room with a single one-block opening and flowers outside, a
@@ -693,15 +823,61 @@ one another, so pairing exits and entries in order can give very
 different times. The replay compares the 10th, 50th and 90th percentiles
 of the trip times. Each `farm` line records the plot, trial, honey
 delivered, returns and greatest distance from the hive. Honey resets
-after each delivery so a full hive cannot hide the next one.
+after each delivery so a full hive cannot hide the next one. A worker
+leaving the birch nest sometimes climbs above the canopy before it spots
+a flower. These flights can take it more than 24 blocks from the nest.
+
+The `first-bees` mode drops a new worker from three blocks up. Before
+its first route it falls, landing on tick 11. After flying it keeps
+`NoGravity` even between routes. A survival player hits another worker
+either before its first tick or just after it. Both hits cost one health
+point. Over 64 seeds only the second group targets and stings the player
+in the next 250 ticks.
+
+The `bee-routes` mode holds a hit worker until it starts attacking at each
+of five heights, two and six blocks east of the player. It records every
+cell and the first tick of motion on grass, white carpet, both moss
+carpets and a bottom slab. The bee starts in the nearest vertical cell
+unless a ceiling blocks it. Its route enters carpet but stops short of
+a slab. An attack aims for the player's own
+cell even from two blocks away, where sending a bee to the player
+directly can end a block short. From rest
+six blocks away on grass the first push is 0.1764 blocks up and as far
+forwards. A second plot has the player hit a worker after its first tick
+on 40 seeds per surface and records whether it stings within 250 ticks.
+
+The `bee-stings` mode has a survival player hit a bee one to six blocks
+away, in the air or resting on the grass, while the player stands still
+or strafes at 0.1 blocks a tick. Each bee is held until it has had a
+wander route for 0 to 19 ticks, which spreads the hit over the bee's
+20-tick cycle. Each `btick` line gives the bee's position, velocity,
+target, the move control's wanted position and speed until the sting.
+A `bsting` line gives the sting tick. A hit bee keeps wandering until
+its next attack check, which comes once every 20 ticks of its life, so
+the attack starts 2 to 20 ticks after the bee takes its target. A bee
+that takes its target on a check tick keeps the rest of its old route
+for the attack while the player stays in the same block. The attack
+plans again once the player has moved a block, or on a 1 in 20 roll per
+tick, after a delay of 4 to 10 ticks. For each start and player the
+replay compares the spread of sting ticks, the earliest stings and the
+number over 110 ticks. For a strafing player it also compares how many
+replans come within 10 ticks of the last. Repeat recordings agree to
+about a tick. A `bwander` line gives the tick a fresh bee held in
+place starts its first wander route.
 
 ```sh
 work="$(mktemp -d)"
 tools/mob-probe/run.sh "$work/flight" bees
 tools/mob-probe/run.sh "$work/farms" bee-farms
+tools/mob-probe/run.sh "$work/stings" bee-stings
+tools/mob-probe/run.sh "$work/routes" bee-routes
+tools/mob-probe/run.sh "$work/first" first-bees
 tools/spawn-probe/run.sh bee-spawns > "$work/spawns.txt"
 GLOWBERRY_BEE_TRACE="$work/flight/mobs.txt" \
   GLOWBERRY_BEE_FARMS="$work/farms/mobs.txt" \
+  GLOWBERRY_FIRST_BEES="$work/first/mobs.txt" \
+  GLOWBERRY_BEE_ROUTES="$work/routes/mobs.txt" \
+  GLOWBERRY_BEE_STINGS="$work/stings/mobs.txt" \
   GLOWBERRY_BEE_SPAWNS="$work/spawns.txt" \
   cargo test -p glowberry-server --lib mobs::bees -- --nocapture
 ```
@@ -775,6 +951,25 @@ Each lightning plot uses a fresh golem and ticks one bolt twice. The
 replay compares health, stage and the saved weathering deadline for all
 four stages with wax, without wax and with a running clock.
 
+## Swimming routes
+
+Run `tools/mob-probe/run.sh <directory> swimming` and set
+`GLOWBERRY_SWIMMING_TRACE` to its `mobs.txt` for the server tests matching
+`swimming_routes_match_vanilla`. The `swimming` replay runs both tests.
+
+The open pool records the first route over 256 seeds per species. The replay
+asks cod to reach the recorded targets and counts diagonal steps and routes
+ending more than one block short. It also compares how soon tadpoles and
+axolotls set off. For movement after that first decision see the aquatic
+recording below.
+
+The bank trials give each drowned 400 ticks to reach land from 3.5 or 9.5
+blocks away. They record crossings and the median arrival tick over 64 seeds
+per case, with a spectator or a player on land, at noon, at midnight and in
+a thunderstorm. The water is three blocks deep, then one. The probe also
+checks a drowned's first tick on land and a horse stepping onto a slab with
+a higher block just beyond it.
+
 ## Aquatic mobs
 
 The `aquatic` recording uses a 16 by 16 pool with a dry platform above it.
@@ -807,18 +1002,21 @@ errors plus a margin for the known differences below. The total tolerance
 is capped at 0.28 blocks for school spacing and 0.5 blocks for idle leader
 displacement.
 
-* In two recordings, idle leaders moved about three blocks in 100 ticks,
-  within 0.12 blocks of vanilla on average for each species. In `roam`
-  the paths of lone cod, salmon and tropical fish were about half a block
-  shorter than in vanilla.
-* Fish swim directly away from a player in open water and turn along the
-  bank. With a stationary player, salmon leaders moved about 0.3 blocks
-  further than in vanilla. In `approach` the leader moved 0.5 to 0.7 blocks
-  less and followers finished about 0.4 blocks further from the player.
-  Average spacing differed by up to 0.2 blocks across the three trials.
+* Idle leaders moved about three blocks in 100 ticks, 0.15 to 0.3 blocks less
+  than in vanilla. In `roam` the paths of lone cod, salmon and tropical fish
+  were within 0.2 blocks of vanilla's and a pufferfish's within 0.4.
+* A startled fish darts to one of the eight compass points within about 90
+  degrees of straight away, a diagonal twice as often as an axis, and turns
+  along the bank. A leader keeps going for 100 ticks. A follower rejoins the
+  school after 8, even if that means swimming past the player. Vanilla's
+  followers plan a route to the leader every 20 ticks. Ours swim straight for
+  it and hold about 2.4 blocks off, so they finish up to 0.4 blocks closer to
+  the player. Average spacing differs by up to 0.2 blocks and the leader's
+  displacement by up to 0.35 across the three trials.
 * Squid travel about 0.35 blocks less along a wandering path, glow squid
-  about 0.44, and both finish about 0.35 blocks farther from their
-  starting point after a hit.
+  about 0.44. After a hit both aim away from the attacker again on each
+  stroke and level off near the surface. The escape path averaged 8.8
+  blocks over 64 seeds, within 0.2 blocks of both vanilla recordings.
 * Roaming axolotls travel about 0.75 blocks less than in vanilla. After
   120 ticks on land an axolotl lured by a bucket gets about 0.1 blocks
   closer to the player.
@@ -875,6 +1073,16 @@ at four distances for rockets carrying zero, one, three or seven stars.
 Use the [combined recording](../velocity-probe/README.md#crossbows-and-tridents)
 to replay the results.
 
+## Fall immunity
+
+Run `tools/replays.sh record "$ref" falls falls-pack`, then
+`tools/replays.sh run "$ref" falls falls-pack`. Both plots compare
+five-block landings with two points of damage from the fall, stalagmite,
+ender pearl and generic damage types. The second replaces the
+`fall_damage_immune` tag with pigs, players and dropped items.
+A separate hit checks whether a dropped diamond survives. Iron golems, chickens
+and cats then take damage. Vexes take damage in both plots.
+
 ## Damage and death protection
 
 Use a fresh absolute directory outside the checkout for `ref`.
@@ -915,7 +1123,8 @@ The archers and thrower hold their positions eight blocks from a target for
 ammunition NBT. The bogged is sheared once, then separate kills sample common
 drops. Sixteen swimmers start below a submerged target. Their routes vary,
 so use the positions to compare pursuit and ascent over the whole run.
-The last plot exposes each type to the midday sky. The ruin uses seed 3 at
+The last plot checks whether a mob can catch fire at noon. It tries up to
+eight fresh mobs for 80 ticks each since ignition is random. The ruin uses seed 3 at
 chunk (3, 5) with 33 blocks of water above gravel. Its saved mobs go through
 the entity decoder and take a live tick in the replay.
 
@@ -972,6 +1181,7 @@ wild. The probe records its dimensions and attributes, then repeats the
 taming food until the saved owner or trust flag changes. It records each
 interaction separately, including the collar dye, body slot, sit order and
 love timer. A move of 18 blocks checks whether the companion catches up.
+An ocelot has no owner, so the same plot checks that it never teleports.
 The wolf takes a fractional hit in armour and sees a zombie hit its keeper.
 Two wild wolves test retaliation. The player holds cod and waits for the
 ocelot to approach. Check for `approached true` and a successful trust row.
@@ -1002,7 +1212,27 @@ same Rust test command for each.
   Glowberry uses distinct home memories on loaded villagers. A claim held
   only by an unloaded villager is invisible to this check.
 * `tamePack` checks which wolves retaliate when a stranger hits a tame or wild wolf.
-* `skelFamily` checks hunting and flight for all five skeleton types.
+  Restore the stranger's health and position before each hit so one pack
+  cannot kill the target of the next.
+* `skelFamily` checks wild and tame wolves against all five skeleton types,
+  then tests each skeleton's flight from a wolf. As in `companionBehaviour`,
+  prey stays still and the owner stands five blocks from the wolf. A distant
+  owner can trigger a teleport before the wolf notices the skeleton.
+
+Run `wolf-hunts` separately with `GLOWBERRY_WOLF_HUNTS` pointing at
+`mobs.txt` for `wolf_hunts_match_vanilla`. The first 128 tame wolves stand
+still until they acquire a skeleton. Check the first tick count, mean wait
+and alternating goal ticks. The other plots start the wolf on the floor
+to separate target selection from the first failed route in mid air.
+They change one condition after acquisition or put the skeleton behind
+a wall from the start. Sight matters
+when choosing the target. A wolf remembers hidden prey for at least 800
+ticks, keeps it at 16 blocks and loses it at 16.1 on the next goal update.
+A moving target can draw it well beyond ten blocks from its owner.
+A lead or missing owner still allows target selection. The lead guides
+movement but allows a bite along the way. A wolf sits on dry ground
+when its owner is absent. A dead
+or spectating owner still present in the world allows pursuit.
 
 The gift replay checks the table separately from the wake-up chance. Exact
 sleep positioning, path choices and random timings are outside these plots.
@@ -1069,6 +1299,61 @@ Crossbow release times
 vary, so the replay checks the interval range for both runs. Use the
 [patrol probe](../spawn-probe/README.md#outposts-and-patrols) for captains.
 
+## Raids
+
+```sh
+tools/mob-probe/run.sh "$ref" raids
+GLOWBERRY_RAID_TRACE="$ref" cargo test -p glowberry-server --lib game::raids
+```
+
+`RaidProbe` ticks a flat world with one claimed bed. Each scene writes to its
+own folder under `$ref` and the replay reads every one it finds there. The
+omen scene drinks bottles of each strength and follows Bad Omen and Raid Omen
+until a raid starts or something stops it. The timeline watches a whole raid
+from seven distances and records its saved form, bar and title each time more
+than a clock changes. The endings cover a lost village, Peaceful, the game
+rule, raiders that vanish and the last few names on the bar. The `unload` plots
+let the village go and bring it back. The bar goes and returns with it, for
+whoever had it. `tour` puts one raider back in place each time it picks a bed.
+It picks any claimed bed within 48 blocks of itself, even in another
+village. The replay spawns its own waves, then swaps in the recorded raiders so
+the bars can agree.
+Waves are drawn at random, so `waves` counts 120 raids for each difficulty and
+omen and the replay compares how often each group, rider, captain and
+enchanted weapon turns up over 150 of its own.
+
+`tools/replays.sh record "$ref" raid-life` records the bells, gifts, shelter,
+witches and celebrations in a separate world. Replay with
+`tools/replays.sh run "$ref" raid-life`. The bell plots include a late arrival
+and a second strike. The gift plots hold the donor still and include a player
+who gains Hero after 900 ticks, a reloaded donor and sneaking and invisible
+Heroes. The witch plots include an outsider, a wall and the throws during
+the celebration. Compare mean delays, distances walked without shelter,
+jumps and sounds across trials, since the mobs choose when to act.
+
+Pass a scene after `raids` to record it alone. These are for reading rather
+than replaying. Run each in a fresh directory:
+
+- `raids spawns 24 town`, or `water:20:112` for a lake with an inner and outer
+  radius, shows where waves land. A wave looks for ground at 15 distances, one
+  for each second of the countdown, and starts from about 98 blocks. It avoids
+  the village until the last seven seconds. `border:60` puts the edge of the
+  world 60 blocks east, and no wave lands beyond it.
+- `raids vanish 200` unloads the chunk a wave was going to land in with 200
+  ticks of the countdown left. The raid picks another spot on its next look,
+  which it takes every five ticks.
+- `raids march hard 1 900 24,24` and `raids doors 200 vindicator:hard:1`
+  follow raiders into the village and through a door.
+- `raids habits banner-kinds` drops a banner beside illagers without a captain.
+  `witch` hurts a ravager beside a witch, and `camp` leaves a raid alone for
+  1,500 ticks.
+- `raids leavers 300 over over-reload nether` follows raiders whose raid is over.
+  They lose `RaidId` at once, mind or no mind. Vanilla keeps the ones that were
+  loaded as it ended until their chunk unloads.
+- `raids leave` saves a raid in its first wave. Copy `$ref/leave/worlds` to
+  `$ref/resume/worlds` and run `raids resume` to load the raid before its
+  raiders.
+
 ## Special encounters
 
 Run `tools/mob-probe/run.sh <fresh-directory> special`. The probe records
@@ -1084,12 +1369,241 @@ packs. The [block probe](../block-probe/README.md#special-encounters) records
 mining and heart states. Run `cargo test -p glowberry-server --lib portal_room_spawns_silverfish -- --ignored`
 to generate a stronghold with seed 42 and tick its portal room spawner.
 
+Wardens are recorded with the [spawn probe](../spawn-probe/README.md#wardens).
+
 Run `tools/mob-probe/run.sh <fresh-directory> hearts` and set
 `GLOWBERRY_HEART_TRACE` to its `mobs.txt` for `heart_encounters_match_vanilla`.
 This checks sight angles and walls, the day timeline, root blocks, accepted
 hits and resin bursts, comparator strength at two heights, leash removal and phantom target
 acquisition at fixed distances. Holding the bird in place stops it circling
 into range. Resin positions and counts vary with the shuffle.
+
+## Allays
+
+```sh
+tools/mob-probe/run.sh "$ref/allays" allays
+GLOWBERRY_ALLAY_TRACE="$ref/allays/allays.txt" cargo test -p glowberry-server --lib matches_vanilla_allay_trace -- --nocapture
+```
+
+`allays.txt` holds the plots. They run on the spawn probe's plot runner, which
+adds `interact` for a click on a mob and writes what each click left in the
+hand. The plots cover giving and taking, which items match, the search box and
+its walls, picking up, throwing, following, note blocks, jukeboxes, copying,
+healing, hits, deaths, a save partway through each of these, and what two
+viewers are sent. Set `GLOWBERRY_ALLAY_CASE` to a name or the start of one to
+replay part of it.
+
+The replay lets each allay move, then puts it where vanilla's went, so one
+different turn can't spoil the rest of a plot. Memories, listener, pocket,
+health, saved form, packets, throws and advancements must match on every tick.
+At least seven in ten turns of flight on an errand must come out exact before
+the correction. An allay looks for items every 20 ticks from a random start, so a
+fresh recording can disagree on a plot where that tick decides what it sees.
+
+`tools/mob-probe/run.sh "$ref/idle" allays allay-idle` records allays with
+nothing to do. Set `GLOWBERRY_ALLAY_IDLE_TRACE` to its `allay-idle.txt` for
+`idle_allays_drift_like_vanilla`, which compares how much they move and how far
+they get.
+
+`tools/mob-probe/run.sh "$ref/deliveries" allays allay-deliveries` times 200
+deliveries of three diamonds from eight blocks away, with every random draw
+left alone. Set `GLOWBERRY_ALLAY_DELIVERIES` to its `allay-deliveries.txt` for
+`deliveries_take_as_long_as_vanillas`, which compares the spread. All of
+vanilla's arrive, 80 to 136 ticks after the player came, half of them within 110.
+
+## Sniffers
+
+```sh
+tools/mob-probe/run.sh "$ref/sniffers" sniffers
+GLOWBERRY_SNIFFER_TRACE="$ref/sniffers/sniffers.txt" cargo test -p glowberry-server --lib matches_vanilla_sniffer_trace
+tools/mob-probe/run.sh "$ref/habits" sniffers sniffer-habits
+GLOWBERRY_SNIFFER_HABITS="$ref/habits/sniffer-habits.txt" cargo test -p glowberry-server --lib sniffers_keep_vanilla_habits -- --nocapture
+```
+
+`sniffers.txt` sends one sniffer somewhere to dig and follows it through the
+search, the dig, getting up and being pleased. Its plots cover the ground under
+its nose, places it already remembers, and a hit, fire, food, water, a lead, a
+minecart and a save partway through each stage. Others cover feeding, breeding,
+names, deaths and what two viewers are sent. The replay takes the lengths of a
+dig and of a good mood from the recording. A plot that forces a search can start
+in the middle of a scent. Vanilla then shows the sniffer as idle when the scent
+ends and no seed comes up, and the replay allows for that. It skips the four
+plots that send a sniffer where it would never choose to go or up a step.
+
+`sniffer-habits.txt` watches 36 at once with the world's own random. The replay
+compares how often they scent, sniff and stroll, and how often a sniff finds
+somewhere to dig on open ground, on scattered grass, between walls and on
+stairs. Counts have to agree within 15 percent and a small margin.
+Set `GLOWBERRY_SNIFFER_CASE` to the start of a name to replay part of any
+of these.
+
+## Goats
+
+```sh
+tools/mob-probe/run.sh "$ref/goats" goats
+GLOWBERRY_GOAT_TRACE="$ref/goats/goats.txt" cargo test -p glowberry-server --lib matches_vanilla_goat_trace -- --nocapture
+```
+
+`goats.txt` stands a goat eight blocks from a player and lets it ram. Its
+plots cover the wind-up, screaming goats, kids, speed and slowness, a shield,
+knockback resistance, walls and which horn is left, milking, food, leaps and
+where they land, hits, deaths and a save partway through. A glass cage holds
+each goat until its rest is over, because a stroll first would change the
+run-up. The `way` plots put another mob in the way of a charge and the `same`
+ones move the goat to its victim as it sets off. The replay takes the next rest and the direction of a leap from the
+recording and compares the rest, down to where the goat is on each tick of a
+ram. Vanilla nudges the player by up to 0.05 as the goat brushes past, which we
+leave to the client. Set `GLOWBERRY_GOAT_CASE` to the start of a name to replay
+some of the plots.
+
+## Foxes
+
+```sh
+tools/mob-probe/run.sh "$ref/foxes" foxes
+GLOWBERRY_FOX_TRACE="$ref/foxes/foxes.txt" cargo test -p glowberry-server --lib matches_vanilla_fox_trace -- --nocapture
+tools/mob-probe/run.sh "$ref/fox-habits" foxes fox-habits
+GLOWBERRY_FOX_HABITS="$ref/fox-habits/fox-habits.txt" cargo test -p glowberry-server --lib foxes_keep_vanilla_habits -- --nocapture
+```
+
+`foxes.txt` has foxes stalk, pounce on and run down their prey, fetch and swap
+items, eat, pick berries, sleep, wake, flee and defend a friend. It also sets
+wolves, cats and ocelots on theirs, and the `kill` plots check Looting and Fire
+Aspect on what a fox, a vindicator and a zombie hold. The `swap` plots compare
+what is left on the ground, who dropped it and when it can be picked up. When a fox starts on something is up to
+chance, so the replay gives each plot up to ten tries. It compares what
+happened in order, and for a pounce or a bite the ticks from the first thing on.
+Where vanilla shows nothing, two tries of three have to show nothing too. Naps,
+berries, fights and other hunters only compare the order. Set
+`GLOWBERRY_FOX_CASE` to the start of a name to replay some of the plots.
+
+`fox-habits.txt` leaves 36 at once to the world's own random. The replay
+compares how often they sit down and screech and how long they sit and sleep.
+The `shelter` plots add how often they set off by day, in a storm and penned in,
+and how long their routes are. Each mean may differ by four standard errors, or
+by a fifth for the routes. A glass fence keeps them where
+the first viewer can see them, since the counts come from its packets.
+
+## Armadillos
+
+```sh
+tools/mob-probe/run.sh "$ref/armadillos" armadillos
+GLOWBERRY_ARMADILLO_TRACE="$ref/armadillos/armadillos.txt" cargo test -p glowberry-server --lib matches_vanilla_armadillo_trace -- --nocapture
+```
+
+`armadillos.txt` scares an armadillo with everything that does and a few things
+that don't, at the edges of its range, and follows its shell until it opens
+again. Other plots cover blows and what the shell takes off them, burns, hits
+that don't count, the brush, scutes, food, spiders that keep away and a save in
+each stage. The replay takes the tick it first notices somebody from the
+recording, along with how soon a burn makes it run, and compares the rest tick
+by tick. Set `GLOWBERRY_ARMADILLO_CASE` to the start of a name to replay some of
+the plots. Vanilla looks round anywhere from no ticks to four before it checks
+and ours always two, so `scare_again` can need another recording.
+
+## Pandas and polar bears
+
+```sh
+tools/mob-probe/run.sh "$ref/pandas" pandas
+GLOWBERRY_PANDA_TRACE="$ref/pandas/pandas.txt" cargo test -p glowberry-server --lib matches_vanilla_panda_trace -- --nocapture
+tools/mob-probe/run.sh "$ref/panda-habits" pandas panda-habits
+GLOWBERRY_PANDA_HABITS="$ref/panda-habits/panda-habits.txt" cargo test -p glowberry-server --lib pandas_keep_vanilla_habits -- --nocapture
+tools/mob-probe/run.sh "$ref/bears" polar-bears
+GLOWBERRY_BEAR_TRACE="$ref/bears/polar-bears.txt" cargo test -p glowberry-server --lib matches_vanilla_bear_trace -- --nocapture
+tools/mob-probe/run.sh "$ref/bear-habits" polar-bears polar-bear-habits
+GLOWBERRY_BEAR_HABITS="$ref/bear-habits/polar-bear-habits.txt" cargo test -p glowberry-server --lib bears_keep_vanilla_habits -- --nocapture
+```
+
+`pandas.txt` covers every pair of genes that matters, food on the ground and in
+the hand, being fed in the middle of something, rolls, sneezes, families,
+fights, storms and whom worried ones run from. `polar-bears.txt` covers how near
+a blow and its warning need, who comes when a bear or a cub is hit, cubs and
+players at the edges of the range, foxes, swimming, players who leave or die and
+what a save keeps of a grudge. Both replay like the foxes, but with up to forty
+tries a plot: what happened in order and the ticks from the first thing on.
+Where chance decides how long something takes, only the order counts. Now and
+then a recording holds something so rare that no try finds it, which recording
+again settles.
+
+The habits leave a crowd to the world's own random. The first viewer hangs over
+the middle, since nobody sees a mob more than about 33 blocks away. The panda
+replay compares how often each gene sneezes, rolls, sits, lies down and eats, for
+how long, and how far it walks. The bear replay compares walking and how soon a
+bear goes for a fox or for a player near a cub. Every mean has to agree within
+four standard errors. Set `GLOWBERRY_PANDA_CASE` or `GLOWBERRY_BEAR_CASE` to the
+start of a name to replay some of the plots.
+
+## Happy ghasts
+
+```sh
+tools/mob-probe/run.sh "$ref/ghasts" happy-ghasts
+GLOWBERRY_HAPPY_GHAST_TRACE="$ref/ghasts/happy-ghasts.txt" cargo test -p glowberry-server --lib matches_vanilla_happy_ghast_trace -- --nocapture
+tools/mob-probe/run.sh "$ref/idle" happy-ghasts happy-ghast-idle
+GLOWBERRY_HAPPY_GHAST_IDLE="$ref/idle/happy-ghast-idle.txt" cargo test -p glowberry-server --lib idle_happy_ghasts_drift_like_vanilla -- --nocapture
+```
+
+`happy-ghasts.txt` feeds, tempts, harnesses, rides, stands on, leads and hurts
+ghastlings and grown ghasts, and puts them in water, lava, rain and cloud. The
+replay compares what two viewers see and hear, health, saves, seats, landings
+and who is on which lead. Where a loose one flies is up to chance, so each
+takes the recorded place after its turn. Turns that don't depend on chance also
+have to end there by themselves: standing still, in a rider's hands, a
+ghastling on its way to somebody and a boat on a lead.
+
+The `pilot` plots move the mount from a player's keys on the server, which only
+a client does in play. Vanilla first turns the ghast the way it was going. The
+replay does the same, since Glowberry has no use for it.
+
+`happy-ghast-idle.txt` leaves some to the world's own random, near home and far
+from it. The replay compares how fast they fly, how far they get and how high.
+Single paths vary a lot (a ghastling's average speed by more than a quarter),
+so each kind has 12 to 24 of them and the means may differ by 4 standard errors
+and 5%.
+Set `GLOWBERRY_HAPPY_GHAST_CASE` to the start of a name to replay part of
+either.
+
+`stroll-ends.txt` records which places a ghastling and an allay pick. A place
+inside the ground becomes the first gap above it, however far up, and one in
+water is refused. A ghastling first
+tries ten draws for a place one block over ground or water, which finds one 29%
+of the time. Its routes also keep off the ground until the end, as a bee's do.
+`strolls_in_the_air_end_where_vanillas_do` holds both to the recorded shares.
+
+```sh
+tools/mob-probe/run.sh "$ref/stroll-ends" happy-ghasts stroll-ends
+```
+
+### Handovers and dropped gear
+
+```sh
+tools/mob-probe/run.sh "$ref/handovers" happy-ghasts handovers
+tools/mob-probe/run.sh "$ref/shed" happy-ghasts shed-gear
+```
+
+`handovers.txt` rides a happy ghast, a horse, a camel, a nautilus, a pig, a
+strider and a boat, then hits them, logs the rider out and in from the saved
+file and gives them another driver. A mount whose client reports its place has
+no speed of its own: all seven save a `Motion` of zero and stay where they were
+last put. One the server moves from the keys saves its speed and carries on.
+`a_mount_rests_where_its_last_driver_left_it` and
+`momentum_from_the_keys_lasts_over_a_restart` hold ours to that.
+
+`shed-gear.txt` kills mobs in various gear. What drops leaves its slot on the
+same tick, for viewers and in the save, and its drop chance stays. Anything
+else, a vanishing item included, stays on until the body goes.
+`a_dying_mob_wears_only_what_it_kept` checks a zombie and a pig over a restart.
+
+```sh
+tools/mob-probe/run.sh "$ref/gear" happy-ghasts gear
+GLOWBERRY_GEAR_TRACE="$ref/gear/gear.txt" cargo test -p glowberry-server --lib gear_matches_vanilla -- --nocapture
+```
+
+`gear.txt` dresses 81 of every kind of mob in all eight slots and kills them in
+groups. Every kind drops by the same rules. A drop chance above 1 always drops
+and any other needs a player's hit, where Looting helps. The young of a mob
+that grows up drop nothing, whatever the chance. Small zombies, piglins and
+others that stay small do. `mob_drops` stops all of it except what an allay
+holds and what a copper golem is sure to drop. The replay needs the same slots
+wherever chance plays no part and compares the totals where it does.
 
 ## Horses, llamas and camels
 
@@ -1106,6 +1620,17 @@ The plot then offers a chest, saddle, horse armour and carpet, checks the
 body slot and puts seven diamonds in the first available pack slot. The
 jump rows measure the initial full-charge impulse with forward input,
 before collision or drag. The client normally simulates this step.
+
+```sh
+tools/mob-probe/run.sh "$ref/jumps" happy-ghasts mount-jumps
+GLOWBERRY_MOUNT_JUMPS="$ref/jumps/mount-jumps.txt" cargo test -p glowberry-server --lib mount_jumps_match_vanilla
+```
+
+`mount-jumps.txt` lets go of the jump key as a mount settles, in the air and
+between two jumps, with the server moving it from the keys. A horse saves the
+jump for its landing. A camel only dashes from the ground and forgets the rest,
+which includes the two ticks a `NoAI` camel takes to touch down once ridden.
+The dash adds to the camel's fall speed at rest instead of replacing it.
 The breeding rows use the same two parent types and reseed immediately
 before producing a child. A direct offspring call bypasses eligibility,
 so a returned child alone does not establish whether a pair can breed.
@@ -1338,8 +1863,8 @@ jump events the watcher receives.
 The flight plots check whether the rabbit flees a player, wolf or husk
 within 40 ticks, with a cow as the control. They do not compare escape
 directions. The server steers away from the nearest threat while vanilla
-samples escape points on the rabbit's private stream.
-Foxes are not registered yet. Other plots check feeding, possible sets of
+samples escape points on the rabbit's private stream. Rabbits don't run from
+foxes. Other plots check feeding, possible sets of
 drops from unassisted adult and baby deaths, saved coats and delays, and
 offspring frequencies for white and gold parents. The server test closes
 and reopens a world after the first bite.
@@ -1421,6 +1946,313 @@ The last two rows record the tick and x coordinate of each drop in level
 order. Both supports go before the next tick, in reverse placement order.
 The east painting still drops first on tick 101.
 
+## Armour stands
+
+`script` runs the plots in the files it is given and writes one recording
+for each. Pass full paths, because the probe runs in the output directory.
+
+```sh
+ref=$(mktemp -d)
+tools/mob-probe/run.sh "$ref" script "$PWD"/tools/mob-probe/stands/*.txt
+GLOWBERRY_STAND_TRACE="$ref" cargo test -p glowberry-server --lib stands_match_vanilla
+```
+
+Alice stands beside each plot and Bob watches. Every step records the
+stands' saved NBT and position, what each client was told about them, the
+drops, sounds, particles and game events, and both players' stacks. `each`
+repeats its steps for every word before the bar, in place of `$`. The
+replay reads the steps back from the recording. Set `GLOWBERRY_STAND_FAULTS`
+to a file for the full list of differences.
+
+| Script | Covers |
+| --- | --- |
+| `place` | Facing, faces, landing blocks, room and entities in the way |
+| `use`, `slots` | Which slot a click reaches, swaps, locks, names and game modes |
+| `hit`, `harm` | Hits, weapons, fire, blasts, projectiles and drops |
+| `physics` | Falling, fluids, bubble columns, pistons, carts and seats |
+| `data` | Summoned NBT, poses, flags, attributes and effects |
+| `dispense` | Placing and dressing from a dispenser |
+| `more`, `around` | Worn enchantments, potions, lightning, death effects and what blocks building |
+
+The replay makes the script's `/data` and `/item` edits itself. The
+[contact plots](#placement-and-contact) cover honey, Wither roses,
+summoned projectiles and fishing hooks.
+
+## Sulphur cubes
+
+The scripts in `cubes` run the same way:
+
+```sh
+ref=$(mktemp -d)
+tools/mob-probe/run.sh "$ref" script "$PWD"/tools/mob-probe/cubes/*.txt
+GLOWBERRY_CUBE_TRACE="$ref" cargo test -p glowberry-server --lib cubes_match_vanilla
+```
+
+In a separate knockback-only check, give the stationary attacker
+`iron_spear[kinetic_weapon={delay_ticks:1,damage_conditions:{min_relative_speed:100.0,max_duration_ticks:225},knockback_conditions:{min_speed:0.0,max_duration_ticks:135},damage_multiplier:0.95}]`.
+A laden cube plays its hit sound on ticks 2 and 12 without moving. Each
+contact wears the spear. The combat test supplies these speed conditions
+directly because the server reads them from the item type.
+
+Set `GLOWBERRY_CUBE_FAULTS` to a file for the full list of differences.
+`rules` tries 64 seeds to see whether one may spawn in a block. `move` is a
+step the client reports.
+
+| Script | Covers |
+| --- | --- |
+| `items` | Sizes, feeding, putting blocks in, shears and spawn eggs |
+| `roll` | How each kind of block rolls, falls, floats and bounces |
+| `spears` | Charging across the speed threshold, striking off centre and hitting moving and invulnerable cubes |
+| `hits`, `shove` | Hits from every angle, and being walked into |
+| `shots`, `harm` | Projectiles, blasts, other mobs, damage, death and splitting |
+| `contact` | Hot and cold blocks, sticking, leads and seats |
+| `frost` | Sliding off stone onto water or existing ice at several speeds, including airborne crossings |
+| `pickup` | Blocks and slimeballs on the ground |
+| `tnt` | Fuses, power, fire and the blast |
+| `flowers` | Golden dandelions on a baby cube and calf, their saved age, lock and the player’s remaining stack |
+| `commands` | Body slot acceptance, stack counts, events and equipment sent to both viewers by `/item` and `/loot` |
+| `early` | What a block does before the cube's first turn with it |
+| `bucket`, `dispense` | Buckets by hand and what a dispenser can do |
+| `place` | Where one can spawn |
+
+An empty cube hops at random, so the replay then checks everything but where
+it is. Known differences:
+
+* Vanilla's server moves a player who walks into a cube as well. Glowberry
+  leaves that to their client.
+* A fireball that nobody shot throws a cube the right way but up to 40 per
+  cent too far.
+* A zoglin only hunts players here, so it leaves cubes alone. Mobs pass
+  through boats instead of standing on them.
+* A meal leaves nothing in `ForcedAge`, as with every baby animal.
+
+## Sulphur springs
+
+The scripts in `springs` run the same way, in about two minutes:
+
+```sh
+ref=$(mktemp -d)
+tools/mob-probe/run.sh "$ref" script "$PWD"/tools/mob-probe/springs/*.txt
+GLOWBERRY_SPRING_TRACE="$ref" cargo test -p glowberry-server --lib springs_match_vanilla
+```
+
+`watch` follows the blocks, block entities and movement in a box and prints
+the game time, because springs count in whole seconds of it. `grid` fills a
+box with still entities and draws which ones a tick sets moving. `dizzy` draws
+which have an effect after ten. Set `GLOWBERRY_SPRING_FAULTS` to a file for
+the full list of differences.
+
+| Script | Covers |
+| --- | --- |
+| `states` | What the blocks above and below make of a spring, and changes to them |
+| `rhythm` | How long springs wait and erupt, by depth and position, and what pauses them |
+| `helmets` | Turtle helmet refresh packets and effects_changed criteria on individual ticks above water, submerged and back in air in three game modes |
+| `lift` | Fall distance and upward speed for eyes of ender, thrown items, orbs, TNT, displays, markers and pigs at zero or full health |
+| `falling` | Saved falls during descent, on landing and in water, including a snowball crossing the surface |
+| `plume` | How far an eruption reaches, what stops it and what it lifts |
+| `gas` | Where the gas gets to, through what, and to whom |
+
+Each spring has a rhythm of its own, which only depends on where it is.
+Known differences:
+
+* `/setblock`, `/fill` and `/clone` put a block down as written and leave its
+  neighbours to shape it, here as for every block. The scripts place a spring
+  before what surrounds it.
+* Evoker fangs, end crystals, effect clouds and ominous item spawners
+  aren't pushed. Vanilla gives them a speed too.
+
+In the health controls the live pig rises and the dying pig stays still.
+The fall distance of the dying pig stays at nine blocks.
+
+## Displays, interactions and markers
+
+The same `script` mode runs these plots, about two minutes in all:
+
+```sh
+ref=$(mktemp -d)
+tools/mob-probe/run.sh "$ref" script "$PWD"/tools/mob-probe/displays/*.txt
+GLOWBERRY_DISPLAY_TRACE="$ref" cargo test -p glowberry-server --lib displays_match_vanilla
+```
+
+The recordings add each command's result, who rides what, every step on
+screen and the criteria a click meets. `view` sets how many chunks each
+player sees. Set `GLOWBERRY_DISPLAY_FAULTS` to a file for the full list of
+differences.
+
+| Script | Covers |
+| --- | --- |
+| `common`, `transform`, `contents`, `text` | Every summoned field, whole, partial and broken |
+| `edits` | `/data`, `/tp` and `/rotate` on one that clients can already see |
+| `interact` | Clicks and hits, by game mode, held item and distance |
+| `marker`, `boxes` | Selectors, sizes, eyes and item slots |
+| `around` | Riding, blasts, pistons, fluids, projectiles and other surroundings |
+| `portal`, `range` | Portals and how far off each kind is shown |
+| `odd` | Places past the edge of the world, numbers that aren't real, and saved fields of the wrong type or that nobody knows |
+
+`odd` needs numbers and saves that no command can write. `store` puts NBT in
+the storage `probe:odd`, with `"NaN"` and `"Infinity"` in a list turned into
+those numbers. `load` reads an entity as from a chunk and records what a save
+would hold of it. `peek` records the same for one already there. Lines
+starting with `M` hold a failed command's message.
+
+Record `around` in a run of its own: scripts after it in the same run can
+come out wrong. The replay allows for these differences:
+
+* A field, block, item or text only another server knows stays in the save,
+  where vanilla drops it.
+* Vanilla tells clients about a place that is no number. In Glowberry they
+  keep the last real one, or lose the entity if x or z is the bad axis.
+* Lightning counts up `Fire` on an entity that can't burn. Glowberry leaves
+  it alone.
+* Vanilla sends a negative zero rotation after taking a matrix apart.
+* A selector's box can miss an interaction with a negative size.
+* Text whose `nbt` path stops halfway, such as `Hea[`, makes vanilla refuse
+  the summon. Glowberry shows nothing instead.
+
+`entity_text` covers text that reads the data of entities and players:
+paths, `interpret`, `plain`, `separator`, several sources at once and text
+that reads itself.
+
+## Mannequins
+
+The same mode again, about four minutes if the scripts run one after another.
+Several can run at once, each in a directory of its own:
+
+```sh
+ref=$(mktemp -d)
+tools/mob-probe/run.sh "$ref" script "$PWD"/tools/mob-probe/mannequins/*.txt
+GLOWBERRY_MANNEQUIN_TRACE="$ref" cargo test -p glowberry-server --lib mannequins_match_vanilla
+```
+
+`GLOWBERRY_MANNEQUIN_TRACE` can also name one recording. Set
+`GLOWBERRY_MANNEQUIN_FAULTS` to a file for the full list of differences.
+
+| Script | Covers |
+| --- | --- |
+| `data`, `odd` | Every summoned and loaded field, whole, partial, broken and unknown |
+| `edits` | `/data`, `/item`, `/attribute` and `/rotate` on one that clients can see |
+| `physics` | Falling, surfaces, fluids, pistons, pushing, gliding, beds and `immovable` |
+| `hit`, `harm`, `death` | Hits, armour, damage types, fire, blasts, projectiles, statistics and drops |
+| `use`, `around` | Clicks, dispensers, leads, riding, effects, sleep and other surroundings |
+
+Mannequins hit by something that has no place are knocked in a random
+direction, so those in the scripts have full knockback resistance. The replay
+leaves out plots with chunks to load, cramming or a player pushing, and allows
+for these differences:
+
+* Carts don't run into mobs in Glowberry yet. The scripts leave out wither
+  roses, dragon fireballs, shulker bullets and llama spit from nobody, which
+  don't act as vanilla's on any mob.
+* Clients hear about the speed of an immovable one a tick later.
+* An effect with an unknown id is dropped, as for every mob.
+
+## Selectors
+
+`selectors/selectors.txt` runs every selector argument over plots of
+entities, about a minute in all. A step `select <who> <x> <y> <z> <selector>`
+records whom it finds, in order, or the error:
+
+```sh
+ref=$(mktemp -d)
+tools/mob-probe/run.sh "$ref" script "$PWD"/tools/mob-probe/selectors/selectors.txt
+GLOWBERRY_SELECTOR_TRACE="$ref/selectors.txt" cargo test -p glowberry-server --lib selectors_match_vanilla
+```
+
+The replay skips two `nbt` compounds that never end, where vanilla names a
+different mistake, and volumes so wide that vanilla's own search fails.
+
+## Cushions, paintings and frames
+
+The same `script` mode runs these plots:
+
+```sh
+ref=$(mktemp -d)
+tools/mob-probe/run.sh "$ref" script "$PWD"/tools/mob-probe/decor/*.txt
+GLOWBERRY_DECOR_TRACE="$ref" cargo test -p glowberry-server --lib decor_matches_vanilla
+```
+
+A run given a few scripts at a time can share the wait with others. Set
+`PROBE_DISCARD=1` to drop the world as soon as the scripts end. Set
+`GLOWBERRY_DECOR_FAULTS` to a file for the full list of differences.
+`reload <entity>` saves one and loads it again as a chunk would. `B`, `N` and
+`T` lines are the blocks a script watches, their data and their pending
+ticks. `Z` lines hold the statistics a step changed and `C` lines the criteria
+it met. The replay compares all of these. The top of `game/tests/decor.rs`
+lists the lines it leaves out and why.
+
+| Script | Covers |
+| --- | --- |
+| `cushion-place`, `cushion-heights`, `cushion-fit`, `cushion-bowls`, `cushion-near` | Every colour, where one can lie and for how long, and what its item hands on |
+| `cushion-sit`, `cushion-walk` | Sitting down, getting up and changing seats |
+| `cushion-break`, `cushion-around` | Hits, damage types, blasts, fire, pistons, fluids, lightning and dispensers |
+| `cushion-data`, `painting-data` | Summoned, edited and loaded fields, whole and broken |
+| `cushion-void` | Falling out of the world, with and without somebody on it |
+| `frame-use`, `frame-break` | Six faces, rotations, game modes, lost supports and protection |
+| `frame-comparator` | What a comparator reads from a frame, past which blocks and beside what else |
+| `frame-heard` | Which comparators hear of a change to a frame, and of which changes |
+| `landings` | Whose landing sculk hears and which blocks muffle it, for hooks and every other projectile |
+| `shots-*` | Every projectile at each of them, by who fired it and under each game rule |
+
+Vanilla takes no painting variant written out in place of its name. Where it
+finds one, it keeps the variant it had or falls back on `minecraft:alban`.
+
+### Fixture interactions
+
+Run `tools/replays.sh record "$ref" fixtures` and then
+`tools/replays.sh run "$ref" fixtures` in a fresh directory outside the checkout.
+The recording goes under `$ref/fixtures`. Set `GLOWBERRY_FIXTURE_TRACE` to that
+directory to run `fixtures_match_vanilla` directly.
+
+* `transfers` records boarding a cart or boat, trying an occupied seat and
+  changing to a mount, including an untamed horse and a camel's second seat.
+* `attachments` watches a lamp behind a switch removed by setblock or fill,
+  an empty lectern with its book flag set, the block a piston pushes and
+  where a click on the top or rim of a bell puts a held block.
+* `hanging` follows teleports, rotations, data edits, reload sounds, burning arrows,
+  pulls and the vibration at the angler. `Alice line x y z` sets the speed of
+  Alice's hook so that a small change in the cast cannot make it miss.
+* `return` compares the owner's hand after a summoned Loyalty trident returns
+  with pickup disabled and enabled.
+
+## Shulkers and dragon's breath
+
+Run `tools/mob-probe/run.sh "$(mktemp -d)" shulkers` twice. Set
+`GLOWBERRY_SHULKER_TRACE` to either run's `mobs.txt` for the lid, flight and
+bottle reach replays. Compare geometry, velocities, health and radii across
+runs. UUIDs and individual random choices can differ.
+
+The shelf records support changes, the moving bounds, a pig on the lid,
+passengers, idle and combat peeks, arrows, dyes and a coloured egg. A fresh
+summon has zero armour. Closing adds the saved `minecraft:covered` modifier
+for 20 armour. Opening removes it. Even before its first tick a shulker
+saves zero motion. Red dye passes through even on the uncoloured shell
+(colour 16). Both eggs start facing south.
+
+The lid skips its own vehicle and fellow riders, bullets and clouds. A
+player on another boat or at zero health still moves. Compare totals over
+256 trials for relocation, copies, shell drops and experience. The `limit`
+rows place five neighbours above a fully open lid for 64 hits per height.
+At Y 109 they prevent copies. At Y 110 they are outside the search.
+
+The firing lane records a fixed course, a falling shot, a stationary shot,
+shield use and hits on a mob, a player and a block. A hit costs four health
+and gives 200 ticks of Levitation. A raised shield takes five wear instead.
+Both the bullet and the arrow disappear when one shoots down the other.
+A trident survives and Loyalty starts its return on the next tick. Eggs,
+snowballs, ice balls, pearls and llama spit break a bullet. Bottles and
+potions shatter against it without breaking it.
+The tracker follows a bullet within eight chunks and sends updates every
+three ticks. The `portals` plot also takes one through a quarter turn into
+the Nether, where its portal cooldown starts at two ticks.
+
+The bottle plots vary the particles, owner, wait, radius, reach and game
+mode. The owner must resolve to a dragon. Each use subtracts 0.5 from the
+radius down to zero and emits `fluid_pickup` at the player. The last fields
+show the neutral sound and whether `player_interacted_with_entity` matched
+a glass bottle and an area effect cloud. The platform
+plot checks a blue shulker box with three apples in slot two. The apples
+stay inside the dropped box.
+
 ## Wither
 
 Run `tools/mob-probe/run.sh "$ref" wither` in a fresh directory. Replay with
@@ -1434,5 +2266,459 @@ the charge and again at half health. Side head shot times vary between runs.
 The idle plot counts black and blue skulls over 4,000 ticks on Easy, Normal
 and Hard. The replay allows the blue count to vary by a fifth.
 
+Record `wither-fight` in a separate directory and set `GLOWBERRY_WITHER_FIGHT`
+to its `mobs.txt` for `wither_fight_matches_vanilla` and
+`wither_idle_matches_vanilla`. A kill on open soil
+plants a rose. Occupied ground, stone and disabled mob griefing give an item
+instead, even with mob drops off. The damage plots pin the boss in an
+obsidian cage and record the first hole, every broken block and the drops.
+The first hit starts a 20 tick delay. Griefing is checked at the end.
+
+The targeting plots hold a Wither still and remove each new skull before
+it moves. Head metadata identifies the first pig as 1, the second as 2
+and a player as 3. The middle head follows the closest target out to 40
+blocks. Each side chooses separately within 20 blocks and checks its
+target again when due to fire. Compare first shots and repeat intervals
+over 256 seeds, along with how often the sides agree. The idle plots use
+128 seeds each for zero, one and two hits. Each hit brings both idle blue
+skulls forward by three checks, about 44 ticks. The chase plots let
+the boss move, change its target's position and lower it through half
+health. With the skulls removed there was no dash or contact damage.
+
+Record `wither-fight outcomes` with the mob probe, or use the
+`wither-outcomes` replay. It checks what the boss drops when breaking
+containers, a lectern and diamond ore, and where a player can plant a
+rose. The death plots fire a real skull and count roses with mob griefing
+off. Tick zero is the hit, negative one means the victim survived. A
+player or pig dying to the effect on tick 21 leaves one rose. On tick
+101 the boss has lost credit. The Peaceful plots change difficulty
+after launch and tick the skull before the boss can despawn.
+
+The last plots make the target invulnerable after the first side shots,
+then introduce a target after 224 idle ticks across 256 seeds. A side
+head can fire a random blue skull on the same tick it acquires a target
+or fires its first aimed shot.
+
 Use `tools/azbot/run-e2e.sh wither <server> <bot>` for survival placement,
-bossbar progress, surviving damage from the spawn explosion and hurting the boss.
+bossbar progress, surviving the spawn explosion and hurting the boss.
+The second visit checks the same UUID, a depleted bar and a fresh shot
+after a full server restart.
+
+## Frogs, turtles, dolphins and nautiluses
+
+`WildlifeProbe.java` holds these recordings. Each mode takes a fresh
+directory. The replay reads all of them from one folder, named after their
+modes.
+
+```sh
+mkdir -p "$ref/traces"
+for mode in frogs frog-hunt frog-breed frog-leaps frog-pool \
+    turtles turtle-eggs turtle-home turtle-sea turtle-homing \
+    dolphins dolphin-company dolphin-boats dolphin-anger dolphin-treasure \
+    nautiluses nautilus-hunt nautilus-rides zombie-nautiluses undead-shells \
+    sea-life-feeding; do
+  # Ruins only stand in an ocean.
+  [ "$mode" != dolphin-treasure ] || export MOB_PROBE_BIOME=minecraft:ocean
+  tools/mob-probe/run.sh "$ref/$mode" "$mode"
+  unset MOB_PROBE_BIOME
+  mv "$ref/$mode/mobs.txt" "$ref/traces/$mode.txt"
+done
+GLOWBERRY_WILDLIFE_TRACE="$ref/traces" cargo test -p glowberry-server --lib -- \
+  mobs::frog mobs::turtle mobs::eggs mobs::dolphin mobs::nautilus
+```
+
+- `frogs`, `frog-leaps` and `frog-pool` record idle travel, chosen leaps and
+  swimming. Compare mean height and horizontal distance per ten ticks in
+  water, first dry landing and time in water over 48 seeds. Record twice
+  as routes vary. Set `PROBE_FROG_STEPS=1` for every tick at the edge.
+  Pool rows end with the target, speed, pitch, yaw and velocity. A frog paddles at 0.75 towards a submerged cell,
+  swims at 1 across the surface and can use 1.5 to reach the bank.
+  It looks level again when it stops in water.
+  `frog-hunt` times the tongue and the drops of a slime and all three
+  colours of magma cube. `frog-breed` follows a carrier to the water and a
+  clutch through to tadpoles.
+- `turtles` and `turtle-sea` record pace on sand and in water, digging and the
+  size of a clutch. `turtle-home` follows 200 gravid turtles until they lay, then
+  stranded ones, and loads some on their last ticks of childhood.
+  `turtle-homing` holds 400 turtles far from their beach and logs every hop.
+  `turtle-eggs` counts cracks through the night and breakage under feet, falls
+  and mobs with `mob_griefing` on and off.
+- `dolphins` records roaming, surfacing, leaping, drying out and stranding.
+  `dolphin-company` places a swimmer, a pod and a dropped toy nearby.
+  `dolphin-boats` connects an in-memory packet client and ticks the driver.
+  It sends input, paddle and vehicle packets across open water, recording
+  both positions and the gap every ten ticks. Across two runs of 48 seeds
+  per course, dolphins finished 8.3 and 8.4 blocks from a boat rowing at
+  0.2 blocks per tick, usually ahead of it. Coasting gave 8.4 and 8.0.
+  Starting six blocks away left a gap over 31 blocks in both runs.
+  Other courses vary speed, reverse, start late, stop or lose the driver.
+  `dolphin-anger` strikes one, alone or with a friend, then moves the attacker
+  about, swims a bystander past it and counts who gets grace.
+  With the attacker still, a grudge ends once the dolphin has wandered off, so
+  those cases use 48 seeds. Ours lasts 50 to 90 ticks longer than vanilla's 220.
+  `dolphin-treasure` follows a fed dolphin to an ocean ruin.
+- `nautiluses` records roaming, rams, taming, feeding, growth and time on deck.
+  `nautilus-hunt` watches for a target, dash and first hit over 600 ticks.
+  It checks sight at the start and includes puffed and unpuffed fish
+  beside wild adults of both kinds. Two runs of 48 seeds in each of nine
+  cases saw no target, dash or hit, including the cod control.
+  `nautilus-rides` drives a saddled one through each input, a dash and its rest.
+  `zombie-nautiluses` tames and rides the undead kind and lists its coats.
+  `undead-shells` puts both kinds through Peaceful, dry land and daylight and
+  measures how far they stray, wild, tame and saddled.
+- `sea-life-feeding` offers food to adults, babies and those carrying eggs. It
+  also uses every spawn egg on an adult of its own kind.
+
+Roaming, digging and choice of target are random, so their replays compare
+means with an allowance of five standard errors, up to a cap. The digging one
+also compares the middle time, since most turtles lay within a few ticks of
+one another. Java's first draws hardly change between nearby seeds, so the probe
+scrambles each seed before using it. Damage, food, drops, dash timing and riding speeds have to match
+exactly.
+
+`turtle-raid`, `dolphin-play` and `dolphin-grudge` were used for constants and
+have no replay. Natural packs are in the
+[spawn recording](../spawn-probe/README.md#aquatic-mobs). Run
+`tools/azbot/run-e2e.sh sea-life <server> <bot>` for a tadpole growing up, a
+hatching clutch, the dolphin's grace and a nautilus ride.
+
+### Shore
+
+Run `tools/replays.sh record "$ref" shore` and `tools/replays.sh run "$ref" shore`.
+For a direct run, point `GLOWBERRY_SHORE_TRACE` at the resulting
+`shore/mobs.txt` and filter the server library tests by `shore_`.
+
+The probe uses each of the three foal eggs on an adult and measures the
+young. It times the first fire on a stationary zombie horse, with and without
+equipment. A separate plot moves a horse, camel, cow or chicken across a right angle
+and the last cell of a route. The distance is measured from the cell centre,
+even for a mob aiming half a block beyond it.
+
+On dry ground beside water the probe watches a zombie nautilus for 400
+ticks, idle, given a destination on land or carrying a drowned targeting
+a player on shore. It counts ticks with a route and records the furthest
+distance travelled over 24 seeds per case.
+
+In open water it records the first 40 ticks of a riderless nautilus on a
+straight course and checks persistence after each offer to a fresh mob.
+Turtles carrying eggs choose their first destination 12 or 64 blocks from
+home. A dolphin faces a swimmer nine blocks away, alone or with two others.
+The test player clears the effect each tick so every renewal is visible.
+Compare the first ten ticks of travel and the number of ticks granting grace
+over 400 ticks, averaged across 64 seeds.
+
+## Guardians
+
+Run `tools/mob-probe/run.sh "$ref/diver" guardians` in a fresh directory.
+The diver starts eight blocks away in a covered pool. Both guardians
+start with a target so the trace separates charge time from target selection.
+It records base attributes, tick-by-tick beam visibility and health, beam
+damage across Easy, Normal and Hard with and without diamond armour,
+close-range targeting and line-of-sight aborts (held in place, so that a
+stroll can't settle them), spikes across difficulties
+(stationary, moving, arrow and lethal hits), elder Mining Fatigue timing,
+range, silent flag, existing-effect thresholds and game modes, twelve ticks
+on land (height, vertical velocity, air supply and moving flag), player kill
+drops, experience and Peaceful despawning.
+
+```sh
+GLOWBERRY_GUARDIAN_TRACE="$ref/diver/mobs.txt" cargo test -p glowberry-server --lib guardian_attacks
+GLOWBERRY_GUARDIAN_REVIEW_TRACE="$ref/review/mobs.txt" cargo test -p glowberry-server --lib guardian_review_matches_vanilla
+GLOWBERRY_GUARDIAN_BOXED_TRACE="$ref/boxed/mobs.txt" cargo test -p glowberry-server --lib guardian_boxed_matches_vanilla
+```
+
+`guardian-review` adds seeded idle and hit-triggered swimming checks,
+overlapping beams from two guardians, strafing, leaving follow range,
+squid targets, stronger Mining Fatigue edge cases, Thorns armour against
+beams and spikes, flopping in rain, follow-up melee hits and extra
+sky-through-water blocks. `guardian-boxed` hits a guardian boxed into a
+single water cell and refills the pool 6 or 40 ticks later to confirm
+that a failed forced stroll is dropped after one search attempt.
+
+Use `tools/azbot/run-e2e.sh guardian <server> <bot>` for a live pool test
+covering the beam, thorns, kill and elder Mining Fatigue.
+
+## Motion with AI disabled
+
+`noai-motion` follows four pigs for four ticks. One stays in mid-air.
+One keeps its horizontal and vertical knockback without moving. A piston
+moves the third on both halves of its stroke. The last picks up 0.014
+blocks per tick of speed in a current without changing position. Run
+`tools/replays.sh record "$ref" noai-motion noai-push` and replay both
+with `tools/replays.sh run "$ref" noai-motion noai-push`.
+
+## Chase and melee timing
+
+`chase` starts a wolf, an iron golem or a zombie eight blocks from its
+target, with the attacker yet to settle on the stone floor. Each of 64
+seeds records the goal update phase, target, first step, first two hits
+and the victim's final x. A villager with AI disabled stays put. In
+`shove` it has AI but no walking speed, so a hit can move it. In
+`recovery` the attacker takes a 0.6 knockback after its first hit.
+`player` leaves the zombie to find a survival player over 512 seeds.
+
+Wolves and zombies usually start on tick 21 or 22. Golems can start
+walking more slowly in the meantime. Finding the player takes about
+nine ticks on average, moving towards them about 23. Run
+`tools/replays.sh record "$ref" chase` and `tools/replays.sh run "$ref" chase`
+to compare the means.
+
+## Zombie doors, item pickup and creeper drops
+
+Run each mode in a fresh directory outside the checkout:
+
+```sh
+tools/mob-probe/run.sh "$ref/doors" zombie-doors
+tools/mob-probe/run.sh "$ref/pickup" mob-pickup
+tools/mob-probe/run.sh "$ref/creeper" creeper-drops
+GLOWBERRY_ZOMBIE_DOORS_TRACE="$ref/doors/mobs.txt" \
+GLOWBERRY_MOB_PICKUP_TRACE="$ref/pickup/mobs.txt" \
+GLOWBERRY_CREEPER_DROPS_TRACE="$ref/creeper/mobs.txt" \
+  cargo test -p glowberry-server --lib -- zombie_doors mob_pickup creeper_drops
+```
+
+* `zombie-doors` tests wooden, copper, iron and open doors across Easy,
+  Normal and Hard, `mob_griefing` off before and during a break, missing
+  targets (both idle and repeatedly pathing through a door with no target),
+  lowering difficulty, opening or removing the door mid-break, moving beyond
+  the 2-block threshold from the upper door centre, killing mid-break, and
+  all six zombie variants (adults and babies) plus vindicators. A spectator
+  observer records every `BlockDestruction` stage (0 through 10 and `-1` on
+  abort or three ticks after a completed break) and level event (`1019`, `1021`, `2001`), and the replay checks
+  the first crack, break and clearance ticks.
+* `mob-pickup` checks reach boundaries, `NoAI`, passengers, pickup delay,
+  `mob_griefing`, per-species eligibility (including villager, piglin,
+  piglin brute, pillager and wither skeleton), weapon and armour attribute
+  and tiebreaker comparisons, armour-to-mainhand fallback, Binding and
+  Vanishing, replacement drop probability over 1,000 trials per drop chance,
+  equip sounds, `TakeItemEntity` and `SetEquipment` packets, NBT
+  (`CanPickUpLoot`, `PersistenceRequired`, `drop_chances`) and despawn
+  survival beyond 128 blocks.
+* `creeper-drops` tests live skeleton, stray, bogged and parched arrows,
+  melee kills, pillager and dead-skeleton negative controls, `mob_drops`,
+  and charged creeper blasts across 15 victim species, multi-victim groups
+  (at most one head per charged creeper), a totem save, uncharged blasts
+  and `mob_griefing`.
+
+## Steps and falls
+
+`StepProbe.java` moves mobs and players by fixed amounts and writes down
+every sound and game event that one listener close by and one far off
+receives. Each script in `steps/` covers one thing: every mob on stone, every
+block, covers such as snow and carpet, the young, horses with and without a
+saddle, players in each stance, water, falls and landings.
+
+```sh
+tools/mob-probe/run.sh "$ref" steps
+GLOWBERRY_STEP_TRACE="$ref" cargo test -p glowberry-server --lib tests::footsteps
+```
+
+Name scripts after `steps` to record only those, and set `GLOWBERRY_STEP_CASE`
+to replay only the cases with that text in their name. A stride grows by 0.6
+of the distance walked and a step falls each time it passes a whole number.
+A step is heard from less than 16 blocks away. Climbing counts the height
+too, and so does powder snow. `steps/driven.trial` and
+`steps/mounts.trial` are scripts for `TrialProbe.java`. The first has horses,
+pigs and striders under a rider. The second takes mounts and their passengers
+off ledges and into water, driven by the client and by the server.
+
+`company.txt` records damage in order, with a villager on each mount. At
+night even the zombie horse reaches the ground without burning. Horses,
+donkeys, mules, llamas and camels take the blow first, including their undead
+and trader variants. Pigs, cows, striders, spiders, ravagers, hoglins and
+both nautiluses take it last. A passenger at zero health still makes a fall
+sound. The goat hurts only its rider. Neither takes damage on a chicken.
+
+In `blast.txt` a one tick fuse expires before a mob reaches its seat.
+A second tick lets it sit and acquire one turn of downward velocity. Both
+times the dismount event precedes the explosion. The pig and iron golem
+move on their own turn with the blast's push. For a player the replay
+checks the position at release and the push sent to the client.
+
+The same script records the age and id with `clock` to align the phantom's
+25 tick cycle. Moving bees beat every other tick. Chickens and parrots count
+distance in three dimensions. All four reach sculk, but only a parrot sends
+a sound packet. In `players.txt` a stride due on first finding ground while
+already in water sends a swim. Later grounded strides send steps.
+
+In `loud.txt`, the distant observers hear a ghast at volume 5 and a
+large slime at volume 2. The replay leaves the nearest listener out to
+check that a louder mob can be heard without anybody within 16 blocks.
+
+In `impacts.txt`, a mob with a measured fall distance touches down on its
+first turn. Compare the floor state, particle count, recipients and sounds.
+Hay, slime, silent mobs and chickens separate the dust from the damage.
+In `fence-dust.txt` the pig comes to rest above the fence. The fence
+supplies the particles through ordinary air, cave air and void air.
+
+In `eggs.txt`, a player uses pig and cow eggs on stone. The player and the
+nearby listener hear the animal immediately. The observer 16.1 blocks away
+hears nothing. The redstone probe checks the same sounds before the
+dispenser smoke and click.
+
+In `weapons.txt`, `gear` counts armed mobs before their first turn. It tries
+128 plain summons per type, then an empty compound, `NoAI`, empty equipment
+and a stick. A skeleton egg with `NoAI` still gives a bow. Replay this
+script with the same directory and `starting_weapons_match_vanilla`.
+
+## Game events
+
+`events/` records which game events an action sends, in order, with the place,
+whoever is behind each and the block it is about.
+
+```sh
+PROBE_DISCARD=1 tools/mob-probe/run.sh "$ref" script "$PWD"/tools/mob-probe/events/*.txt
+GLOWBERRY_EVENT_TRACE="$ref" cargo test -p glowberry-server --lib game_events_match_vanilla
+```
+
+Five of them are matrices built by `EventProbe.java`, which leaves out whatever
+sends nothing:
+
+| Script | What it tries |
+| --- | --- |
+| `uses` | every block state with every kind of item in hand |
+| `taps` | a click on every entity with every kind of item in hand |
+| `shots` | 14 projectiles at the side and the top of every block |
+| `grows` | every block's random tick on seven floors |
+| `beats` | every block's scheduled tick on seven floors |
+
+The rest are plots. `bodies` moves every entity through air, water and landings,
+`gear` changes what mobs and stands wear, `habits` waits for what mobs do of
+their own accord, `players` uses items and `blocks` works the machines. `quiet`
+tries what is easily sent once too often, too early or out of turn. `rare`
+repeats what only happens now and then.
+
+A plot marked `chance` only compares which events came at all, against
+everything any recording heard. The directory can hold several recordings of a
+script under different names, which leaves less to chance. The events in
+`DELIBERATE`, such as `teleport` and `equip`, have to come from the same plot.
+Matrix rows with several outcomes have to give no outcome vanilla didn't.
+
+Every event is compared but those in `UNCHECKED` in the test, each with the
+place it still differs. They are block breaking and placing, fluids poured and
+scooped, containers opening and closing, `block_activate`, damage and death.
+The probe only hears what happens within eight blocks of its ears, between
+y 80 and 96, so the replay leaves out the rest. `GAPS` lists tries that come out
+differently for a reason that has nothing to do with events, and leaves them
+out.
+`GLOWBERRY_EVENT_FAULTS` names a file for the differences that fail the test. It
+also gets those of the matrices that are only in unchecked events, marked
+`aside:`. It says nothing of the gaps.
+
+What `quiet` showed:
+
+- What a mob or stand wears makes no event and no sound before its first turn.
+  Shears still send `shear` then.
+- A change of count alone is no change of gear, nor is the same item with its
+  components written in another order. A little more wear is one.
+- Chorus fruit moves whoever ate it, then `eat` comes from the new place.
+  `/tp`, `/spreadplayers` and an ender pearl send no `teleport`.
+- An item in use sends `item_interact_finish` when it is let go of, swapped or
+  used up to its limit, unless none of it is left: thrown away, cleared or the
+  last one eaten.
+  What counts is the slot at the last bite, whatever was in it at the first.
+- A mob that raises a bow, a crossbow or a trident sends `item_interact_start`,
+  then `item_interact_finish` as it lets go, before the shot, or when it
+  dies or loses the weapon. A drowned keeps its trident up from one throw to the
+  next. Spears and potions send neither.
+- A minecart put down by hand ignores the water it starts in. One from a command
+  or a save splashes, which no other vehicle, shot or mob does.
+- A bird counts its strides through any block, but only flaps in air.
+- A dispenser's shears take a lead off, but never gear.
+- Spit, a shulker's bullet and a rocket are heard from where they start. Other
+  shots are heard from the end of their first move.
+- A fireball, skull or bullet that hits somebody sends `projectile_land` before
+  its blast, a wind charge after. A rocket sends it after its burst and, with no
+  star, again each tick it stays against the block.
+- Whoever fired a rocket answers for its `explode`.
+- Switching a lever on is the player's doing. Switching it off is nobody's, and
+  nor are a door blown by the wind, TNT lit by power or fire and a shelf.
+
+## Entity pushing
+
+The `rider-physics` replay follows a pig riding a horse for 40 ticks in
+the open and in a narrow pit. Across 128 seeds it records the horse's
+flags, the seat relative to the horse, both health values and when the
+pig comes off. Separate pools put two pigs in water and two striders in
+lava. Each pair starts with zero movement speed. The recording keeps
+both velocities after both turns for five ticks over 256 seeds.
+Run `tools/replays.sh record <directory> rider-physics` and then
+`tools/replays.sh run <directory> rider-physics`.
+
+The `horse-turns` replay runs the whole world tick. It gives 128 moving
+horses a pig spawned before them and 128 a pig spawned afterwards.
+It records the turn the pig comes off, or its position after 320 turns,
+with the horse's id parity and the number of turns the pig took that tick.
+An older pig misses the turn it comes off. A newer one still takes it.
+The other plots follow the seat and flags through a fatal blow, a second
+hit as the horse settles, a fall, a saved hurt timer and two player rides.
+Run `tools/replays.sh record <directory> horse-turns` and then
+`tools/replays.sh run <directory> horse-turns`.
+
+The `noai-push` replay isolates one push from a player, pig, occupied
+chest boat or occupied moving cart. Each line records the source's x,
+the pig's x velocity, then its x and velocity after one tick without AI
+and one with AI restored. A bat fills the seat without pushing. Run
+`tools/replays.sh record <directory> noai-push` and then
+`tools/replays.sh run <directory> noai-push`.
+
+Run `tools/mob-probe/run.sh <fresh-directory> push` and set
+`GLOWBERRY_PUSH_TRACE` to its `mobs.txt`:
+
+```sh
+tools/mob-probe/run.sh "$ref/push" push
+GLOWBERRY_PUSH_TRACE="$ref/push/mobs.txt" cargo test -p glowberry-server --lib replay_vanilla_push
+```
+
+The probe records single-turn tick order, two-mob pairs across small and
+boundary offsets, a five-mob cluster, babies and different entity widths,
+a 72-type pushability sweep, special states (bats, sleeping villagers and
+players, ladders, dying mobs, riders, mounts and non-living entities),
+server-side player modes and packets, boats and minecarts,
+`max_entity_cramming` at 0, 2 and 24 with damage type, timing and edge
+cases (vexes, passengers, sleeping players, ladders, vehicles, teams),
+and the scoreboard team collision rule matrix across mobs, players and
+vehicles.
+
+Known differences:
+
+* Horse seat offset (tracked in #259): vanilla's horizontal horse seat
+  offset clips a 1x1 pit wall and suffocates a mob rider, whereas
+  Glowberry's seat sits clear of the wall. The replay leaves the two horse
+  rider health fields (`detail cram_horse_rider`'s `riderEnd` and
+  `cram_edge riding`'s `riderHp`) unchecked for this reason.
+
+### Placement and contact
+
+Use the same two clients to record the item before use, the immediate
+save, the sign editor and the block entity updates after a tick.
+
+```sh
+tools/replays.sh record "$ref" placed-data
+tools/replays.sh run "$ref" placed-data
+```
+
+In `placed.txt`, Alice is a level two operator and Bob has no permissions.
+Both start in creative. Alice repeats the spawner and sign in survival.
+The `I` rows are the wire stacks, including patches that would be lost
+by turning them into command arguments. Two dispensers place shulker boxes
+with items or pending loot. The last sign hangs from the ceiling.
+
+In `placing.txt`, a Wither rose touches an invulnerable cow and armour stand.
+The other plots watch the placer's first block update and a comparator
+reading the new block. Each occupied shelf slot adds its own bit. The
+reader schedules on placement and changes two ticks later. A comparator
+placed with a saved signal only drives the reader when powered.
+
+The `gaps.txt` plots exercise dust connections, Wither on contact, a fall
+down the side of honey, the first tick of summoned projectiles, End crystals
+and a fishing hook cast at an armour stand. The hook's speed and the slide
+sounds and particles are random.
+
+## Movement attributes
+
+The `tuning` plot changes a pig's scale, gravity, jump strength, step height,
+temptation range, follow range and water movement efficiency. It checks the
+limits of food and targeting goals before removing the goals for motion. The water rows
+record both coasting and a forward input, with and without ground contact.
+Run `tools/replays.sh record <directory> tuning` to record it.

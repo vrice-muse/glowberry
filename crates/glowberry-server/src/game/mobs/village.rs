@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    block::{BlockWorld, flags},
+    block::flags,
     effects::{Effect, EffectId},
     entity::mob::{
         block_at,
@@ -97,7 +97,7 @@ impl Game {
         let mob = self.entities.mob(slot);
         let pos = mob.pos;
         if !mob.flags.silent() {
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             level.level_event(None, event, block_at(pos), 0);
             let effects = level.effects;
             self.apply_effects(effects);
@@ -209,6 +209,12 @@ impl Game {
         let mob = self.entities.mob_mut(slot);
         let pos = mob.pos;
         match (mob.type_id.name(), held.item().name()) {
+            // Without Weakness it is refused and kept.
+            (zombie::INFECTED, "minecraft:golden_apple")
+                if mob.effects.level("minecraft:weakness") == 0 =>
+            {
+                return true;
+            }
             (zombie::INFECTED, "minecraft:golden_apple")
                 if mob.effects.level("minecraft:weakness") > 0 =>
             {
@@ -248,6 +254,8 @@ impl Game {
                 mob.state[0] = 0;
                 mob.sync.dirty = true;
                 self.entity_sound("minecraft:entity.snow_golem.shear", pos, 1., 1.);
+                let event = glowberry_data::game_event::SHEAR;
+                self.world.game_event(&self.rules, event, pos, false, None);
                 self.mob_drop(
                     pos,
                     ItemStack::new(
@@ -323,7 +331,7 @@ impl Game {
         feet: BlockPos,
         offset: f64,
     ) {
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         for &part in parts {
             let state = level.block(part);
             level.set_block(part, block::AIR, flags::SEND);
@@ -344,7 +352,7 @@ impl Game {
         if let Ok(entity) = self.summon(name, centre, nbt) {
             self.summon_criteria(entity);
         }
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         for &part in parts {
             level.notify_neighbours(part, block::AIR.block());
         }
@@ -352,7 +360,8 @@ impl Game {
         self.apply_effects(effects);
     }
 
-    fn snow_trail(&mut self, slot: Slot) {
+    /// Where it has got to, a snow golem takes the heat and then lays snow.
+    pub(crate) fn snow_trail(&mut self, slot: Slot) {
         let [x, y, z] = self.entities.mob(slot).pos;
         let biome = self.world.biome([x, y, z].map(|a| a.floor() as i32));
         if self.world.dimension().settings().snow_golem_melts
@@ -367,7 +376,7 @@ impl Game {
         {
             return;
         }
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         for dx in [-0.25, 0.25] {
             for dz in [-0.25, 0.25] {
                 let p = block_at([x + dx, y, z + dz]);
@@ -388,14 +397,14 @@ impl Game {
             return None;
         }
         let snow = mob.type_id.name() == SNOW;
-        if snow {
-            self.snow_trail(slot);
-        }
         let mob = self.entities.mob_mut(slot);
         if mob.no_ai || mob.health <= 0. {
             return None;
         }
         mob.state[1] = mob.state[1].saturating_sub(1);
+        if !snow {
+            mob.state[2] = mob.state[2].saturating_sub(1);
+        }
         let id = mob.goal_target;
         let current = (id != 0)
             .then(|| {
@@ -414,18 +423,30 @@ impl Game {
             })
             .flatten();
         let mob = self.entities.mob(slot);
-        let victim = current
-            .filter(|v| distance_squared(mob.pos, v.position(self)) <= 256.)
-            .or_else(|| {
-                mob.ticks
-                    .is_multiple_of(10)
-                    .then(|| self.find_defender_target(mob, snow))
-                    .flatten()
-            });
+        let current = current.filter(|v| distance_squared(mob.pos, v.position(self)) <= 256.);
+        let victim = current.or_else(|| {
+            // Keep main's 10-tick scan for ordinary village defence (players
+            // disliked by villagers and hostile mobs). Neutral anger runs its
+            // own lookup so the delayed 1-in-5 roll only gates `universal_anger`
+            // rebinding.
+            let mob = self.entities.mob(slot);
+            let ordinary = mob
+                .ticks
+                .is_multiple_of(10)
+                .then(|| self.find_defender_target(mob, snow))
+                .flatten();
+            if snow || matches!(ordinary, Some(Living::Player(_))) {
+                return ordinary;
+            }
+            self.neutral_player_target(slot, 16.)
+                .map(Living::Player)
+                .or(ordinary)
+        });
         let Some(victim) = victim else {
             self.entities.mob_mut(slot).goal_target = 0;
             return None;
         };
+        let mob = self.entities.mob(slot);
         let best = distance_squared(mob.pos, victim.position(self));
         if snow && !hostile::sees(mob, self.melee_target(victim).1, &self.world) {
             self.entities.mob_mut(slot).goal_target = 0;
@@ -444,22 +465,6 @@ impl Game {
             min: std::array::from_fn(|i| bounds.min[i] - margin[i]),
             max: std::array::from_fn(|i| bounds.max[i] + margin[i]),
         };
-        if !snow
-            && mob.state[0] == 0
-            && let Some((uuid, until)) = crate::entity::mob::nether::anger(mob)
-            && until > self.world.game_time()
-            && let Some((i, player)) = self
-                .players
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.uuid.as_u128() == uuid && hostile::attackable(p))
-        {
-            let d = distance_squared(mob.pos, player.position);
-            if d < best {
-                victim = Some(Living::Player(i));
-                best = d;
-            }
-        }
         let area = Aabb {
             min: mob.pos.map(|x| x - range),
             max: mob.pos.map(|x| x + range),
@@ -491,7 +496,7 @@ impl Game {
                 return;
             }
             let d = distance_squared(mob.pos, prey.pos);
-            if d < best && (!snow || hostile::sees(mob, hostile::mob_eyes(prey), &self.world)) {
+            if d < best && hostile::sees(mob, hostile::mob_eyes(prey), &self.world) {
                 best = d;
                 victim = Some(Living::Mob(other));
             }
@@ -506,19 +511,53 @@ impl Game {
         snow: bool,
         best: f64,
     ) -> Option<Target> {
-        let (mut target, eyes, _) = self.melee_target(victim);
+        let (mut target, eyes, bounds) = self.melee_target(victim);
         let id = victim.id(self);
+        if let Living::Player(i) = victim
+            && self.entities.mob(slot).goal_target != id
+        {
+            self.bind_neutral_target(slot, i);
+        }
         let mob = self.entities.mob_mut(slot);
         if snow && mob.goal_target != id {
             mob.state[1] = 20;
         }
         mob.goal_target = id;
-        let reach = if snow { 10. } else { 2. };
-        target.pursuit = Some(Pursuit::Visit {
-            speed: 1.,
-            close: reach * 0.8,
-        });
-        if best > f64::from(reach * reach) || mob.state[1] > 0 {
+        let close = if snow {
+            target.pursuit = Some(Pursuit::Visit {
+                speed: 1.,
+                close: 8.,
+            });
+            best <= 100.
+        } else {
+            let close = hostile::melee_reach(mob.bbox(), bounds, 0.8);
+            // The iron golem also walks towards its enemy at a slower
+            // pace while waiting to retry a melee start from the ground.
+            let update = mob.goal_update();
+            if mob.state[2] == 0
+                && update
+                && !close
+                && !mob.has_path()
+                && !mob.ty.navigation.can_plan(&self.world, mob)
+            {
+                mob.state[2] = 20;
+            }
+            if mob.state[2] > 0 {
+                // About three in four set off in the nine goal updates
+                // before the retry, roughly one chance in seven per update.
+                target.pursuit = Some(
+                    if mob.has_path() || (update && mob.on_ground && self.rng.below(7) == 0) {
+                        Pursuit::Walk { speed: 0.9 }
+                    } else {
+                        Pursuit::Hold
+                    },
+                );
+                return Some(target);
+            }
+            target.pursuit = Some(Pursuit::Chase { speed: 1. });
+            close
+        };
+        if !close || mob.state[1] > 0 {
             return Some(target);
         }
         mob.state[1] = 20;
@@ -563,6 +602,7 @@ impl Game {
                 match victim {
                     Living::Mob(other) => self.entities.mob_mut(other).vel[1] += lift,
                     Living::Player(index) => self.players[index].add_motion([0., lift, 0.]),
+                    Living::Stand(other) => self.entities.stand_mut(other).push([0., lift, 0.]),
                 }
             }
             self.entity_sound(
@@ -638,7 +678,11 @@ impl Game {
             mob.state[0] -= 1;
             if mob.state[0] == 0 {
                 let stack = mob.equipment("mainhand");
-                self.mob_hand(slot, Hand::Main, ItemStack::EMPTY);
+                self.mob_event(slot, glowberry_data::game_event::DRINK, pos);
+                // It has the empty bottle or bucket for a moment.
+                for held in [crate::game::food::remainder(&stack), ItemStack::EMPTY] {
+                    self.mob_takes(slot, Hand::Main, held);
+                }
                 if stack.item().name() == "minecraft:milk_bucket" {
                     self.clear_effects(Living::Mob(slot), None);
                     self.entity_sound("minecraft:entity.wandering_trader.reappeared", pos, 1., 1.);
@@ -664,13 +708,35 @@ impl Game {
                     None,
                 )
             };
-            self.mob_hand(slot, Hand::Main, stack);
+            self.mob_takes(slot, Hand::Main, stack);
+            self.mob_event(slot, glowberry_data::game_event::ITEM_INTERACT_START, pos);
             let sound = if dark {
                 "minecraft:entity.wandering_trader.drink_potion"
             } else {
                 "minecraft:entity.wandering_trader.drink_milk"
             };
             self.entity_sound(sound, pos, 1., 1.);
+        }
+    }
+
+    /// Even a villager that cannot summon notices golems through walls.
+    pub(in crate::game) fn notice_golem(&mut self, slot: Slot) {
+        let bounds = self.entities.mob(slot).bbox();
+        let area = Aabb {
+            min: bounds.min.map(|x| x - 16.),
+            max: bounds.max.map(|x| x + 16.),
+        };
+        let mut found = false;
+        self.entities.visit_sections(&area, |other| {
+            if !found && Entities::is_mob(other) {
+                let mob = self.entities.mob(other);
+                found = mob.type_id.name() == IRON
+                    && mob.health > 0.
+                    && crate::entity::intersects(&area, &mob.bbox());
+            }
+        });
+        if found {
+            self.entities.mob_mut(slot).remember_golem(600);
         }
     }
 
@@ -805,7 +871,14 @@ pub(super) mod tests {
         let farmer = game.summon(villager::NAME, at, Compound::new()).unwrap();
         let v = game.entities.mob_mut(farmer).villager_mut().unwrap();
         v.set_profession("minecraft:farmer");
-        v.add_level_offers(&mut game.world, &mut game.trade_draws, 1, block_at(at), 1);
+        v.add_level_offers(
+            &mut game.world,
+            &mut game.trade_draws,
+            1,
+            block_at(at),
+            1,
+            None,
+        );
         v.level = 2;
         v.xp = 17;
         v.add_gossip(12, GossipKind::Trading, 4);
@@ -832,12 +905,19 @@ pub(super) mod tests {
             1,
             None,
         );
-        assert!(!game.village_interaction(0, infected, Hand::Main, &apple));
+        // Refused without Weakness, which still counts as a click.
+        assert!(game.village_interaction(0, infected, Hand::Main, &apple));
+        let curing = |game: &Game| {
+            let extra = game.entities.mob(infected).extra.as_ref();
+            extra.is_some_and(|extra| extra.int("ConversionTime").is_some_and(|t| t > 0))
+        };
+        assert!(!curing(&game));
         game.add_effect(
             Living::Mob(infected),
             Effect::new(EffectId::named("minecraft:weakness").unwrap(), 100, 0, true),
         );
         assert!(game.village_interaction(0, infected, Hand::Main, &apple));
+        assert!(curing(&game));
         let extra = Arc::make_mut(game.entities.mob_mut(infected).extra.as_mut().unwrap());
         assert!((3600..=6000).contains(&extra.int("ConversionTime").unwrap()));
         extra.insert("ConversionTime", 4);
@@ -937,6 +1017,38 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn iron_golem_only_starts_chasing_after_the_wall_opens() {
+        let (_dir, mut game) = setup();
+        let _rx = join_probe(&mut game, [8.5, -60., 2.5]);
+        let golem = game
+            .summon(IRON, [4.5, -60., 8.5], Compound::new())
+            .unwrap();
+        let zombie = game
+            .summon(
+                "minecraft:zombie",
+                [11.5, -60., 8.5],
+                Compound::new().with("NoAI", 1i8),
+            )
+            .unwrap();
+        for state in [block::GLASS, block::AIR] {
+            for y in -60..=-57 {
+                for z in 1..15 {
+                    game.world.set_block(BlockPos::new(8, y, z), state);
+                }
+            }
+            for _ in 0..20 {
+                game.tick_entities();
+            }
+            let target = if state == block::AIR {
+                game.entities.mob(zombie).id
+            } else {
+                0
+            };
+            assert_eq!(game.entities.mob(golem).goal_target, target);
+        }
+    }
+
+    #[test]
     fn snow_golem_trail_and_volley() {
         let (_dir, mut game) = setup();
         let s = game
@@ -948,6 +1060,7 @@ pub(super) mod tests {
         for t in 1..=100 {
             let before = game.entities.len();
             game.defender_goal(s);
+            game.snow_trail(s);
             if game.entities.len() > before {
                 assert_eq!(game.entities.at(before).pool(), crate::entity::SNOWBALLS);
                 fire.push(t);
@@ -1111,7 +1224,7 @@ pub(super) mod tests {
                     let g = game
                         .summon(SNOW, [8.5, 85., 8.5], Compound::new().with("NoAI", true))
                         .unwrap();
-                    game.defender_goal(g);
+                    game.snow_trail(g);
                     assert_eq!(
                         game.world.block(head) == block::SNOW,
                         *covered == "true",
@@ -1123,7 +1236,7 @@ pub(super) mod tests {
                     let g = game
                         .summon(SNOW, [8.5, 120., 8.5], Compound::new().with("NoAI", true))
                         .unwrap();
-                    game.defender_goal(g);
+                    game.snow_trail(g);
                     assert_eq!(game.entities.mob(g).health, hp.parse::<f32>().unwrap());
                 }
                 _ => continue,
@@ -1278,15 +1391,7 @@ pub(super) mod tests {
             }
             checked += 1;
         }
-        // Older recordings predate the nine extra surfaces.
-        assert_eq!(
-            checked,
-            if trace.contains("ground leaf_roof ") {
-                25
-            } else {
-                16
-            }
-        );
+        assert_eq!(checked, 25);
     }
 
     #[test]
@@ -1318,7 +1423,12 @@ pub(super) mod tests {
                     let mut mob = Mob::new(ty, i + 1, at);
                     mob.id = game.next_entity_id;
                     game.next_entity_id += 1;
-                    mob.set_generated(biome, 0, Difficulty::Hard, &mut rng);
+                    mob.set_generated(
+                        &glowberry_data::spawns::Spot::of(biome),
+                        0,
+                        Difficulty::Hard,
+                        &mut rng,
+                    );
                     game.entities.add_mob(mob, registry)
                 } else {
                     game.summon_command(zombie::INFECTED, at, None).unwrap()

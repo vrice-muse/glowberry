@@ -4,10 +4,85 @@
 use super::*;
 use crate::block::relative;
 use glowberry_protocol::packets::block::DIRECTIONS_3D;
-use navigation::{Destinations, Edges, Navigation, Step, View};
+use navigation::{Afloat, Costs, Destinations, Edges, Ground, Navigation, Step, Surface, View};
 
 pub(in crate::entity::mob::vanilla) struct Water {
     pub amphibious: bool,
+    /// Leaves the water of its own accord and wanders on land.
+    pub ashore: bool,
+    pub ground: &'static Ground,
+    /// How far it roams along the ground and up or down.
+    pub reach: [i64; 2],
+    /// Moves a point in the air or the ground to the nearest surface.
+    pub settles: bool,
+    /// Heads for the first open point it draws, not the nearest of ten.
+    pub first: bool,
+}
+
+/// What the amphibious make of dry land. Water is ground to them, so a route
+/// stays at the surface instead of dropping to the bed.
+const fn land(costs: Costs, over: Option<TagKey>) -> Ground {
+    Ground {
+        float: true,
+        step_height: 1.0,
+        costs,
+        afloat: Some(Afloat { over }),
+        ..navigation::HEAVY_GROUND
+    }
+}
+
+impl Water {
+    pub const FISH: Self = Self {
+        amphibious: false,
+        ashore: false,
+        ground: &navigation::FARM_GROUND,
+        reach: [10, 5],
+        settles: false,
+        first: false,
+    };
+    /// Wide, steep legs through open water.
+    pub const SEA: Self = Self {
+        reach: [10, 7],
+        first: true,
+        ..Self::FISH
+    };
+    pub const AXOLOTL: Self = Self {
+        amphibious: true,
+        ground: &land(Costs::TIMID.with(&[Surface::Water], 0), None),
+        ..Self::SEA
+    };
+    pub const DROWNED: Self = Self {
+        ground: &land(Costs::USUAL.with(&[Surface::Water], 0), None),
+        reach: Self::FISH.reach,
+        first: false,
+        ..Self::AXOLOTL
+    };
+    /// At home in water and on land.
+    pub const SHORE: Self = Self {
+        ashore: true,
+        ground: &land(
+            Costs::TIMID
+                .with(&[Surface::Water], 4)
+                .with(&[Surface::Trapdoor], -1),
+            // It leaps onto these instead.
+            Some(glowberry_data::tags::block::FROG_PREFER_JUMP_TO),
+        ),
+        reach: [10, 7],
+        settles: true,
+        ..Self::AXOLOTL
+    };
+    /// Roams the open sea and only comes ashore with somewhere to go.
+    pub const BEACH: Self = Self {
+        ground: &land(
+            Costs::TIMID
+                .with(&[Surface::Water], 0)
+                .with(&[Surface::OpenDoor], -1),
+            None,
+        ),
+        reach: [16, 3],
+        settles: false,
+        ..Self::SHORE
+    };
 }
 
 fn open(view: &View<'_>, pos: BlockPos) -> bool {
@@ -34,15 +109,61 @@ fn bank(view: &View<'_>, pos: BlockPos) -> bool {
         && state(1).collision.boxes().is_empty()
 }
 
+fn nearby_bank(view: &View<'_>, at: BlockPos) -> Option<BlockPos> {
+    for radius in 1..=8 {
+        for offset in (0..=radius).flat_map(|i| [i, -i]) {
+            for (x, z) in [
+                (radius, offset),
+                (-radius, offset),
+                (offset, -radius),
+                (offset, radius),
+            ] {
+                let pos = BlockPos::new(at.x + x, at.y + 1, at.z + z);
+                if bank(view, pos) {
+                    return Some(pos);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Sinks a point in the air and lifts one in the ground to the surface.
+fn settle(view: &View<'_>, mut pos: BlockPos) -> Option<BlockPos> {
+    let mut rise = 0;
+    for _ in 0..8 {
+        // An air target stops above the water. A submerged one stays below it.
+        if open(view, pos)
+            || bank(view, pos)
+            || (view.terrain.block(pos).data().is_air()
+                && open(view, BlockPos::new(pos.x, pos.y - 1, pos.z)))
+        {
+            return Some(pos);
+        }
+        if rise == 0 {
+            let solid = !view.terrain.block(pos).data().collision.boxes().is_empty();
+            rise = if solid { 1 } else { -1 };
+        }
+        pos.y += rise;
+    }
+    None
+}
+
 impl Navigation for Water {
     fn can_plan(&self, terrain: &dyn Terrain, mob: &Mob) -> bool {
         !mob.ty.hooks.swimmer.is_some_and(|kind| kind.jet)
-            && (physics::in_water(terrain, mob.pos) || self.amphibious && mob.on_ground)
+            && (mob.travel_fluid(terrain) == Some(TravelFluid::Water) || self.amphibious)
     }
 
     fn start(&self, view: &mut View<'_>, mob: &Mob) -> Option<BlockPos> {
-        if self.amphibious && !physics::in_water(view.terrain, mob.pos) {
-            return navigation::FARM_GROUND.start(view, mob);
+        if self.amphibious && mob.travel_fluid(view.terrain) != Some(TravelFluid::Water) {
+            let at = self.ground.start(view, mob)?;
+            if !view.terrain.block(at).data().is_air() {
+                return Some(at);
+            }
+            let at = self.ground.project(view, at)?;
+            let below = BlockPos::new(at.x, at.y - 1, at.z);
+            return Some(if open(view, below) { below } else { at });
         }
         self.project(view, block_at(mob.pos))
     }
@@ -51,54 +172,113 @@ impl Navigation for Water {
         if open(view, target) {
             Some(target)
         } else if self.amphibious {
-            navigation::FARM_GROUND.project(view, target)
+            self.ground.project(view, target)
         } else {
             None
         }
     }
 
     fn edges(&self, view: &mut View<'_>, mob: &Mob, from: BlockPos) -> Edges {
-        if self.amphibious && !open(view, from) {
-            return navigation::FARM_GROUND.edges(view, mob, from);
+        if self.amphibious {
+            return self.ground.edges(view, mob, from);
         }
-        DIRECTIONS_3D
-            .into_iter()
-            .filter_map(|face| {
-                let next = relative(from, face);
-                if open(view, next) {
-                    return Some((next, 0.0));
-                }
-                if mob.ty.hooks.seeks_shore
-                    && next.y == from.y
-                    && !open(view, BlockPos::new(from.x, from.y + 1, from.z))
-                {
-                    let step = BlockPos::new(next.x, next.y + 1, next.z);
-                    return bank(view, step).then_some((step, 0.0));
-                }
-                None
-            })
-            .collect()
+        let mut edges = Edges::new();
+        let free = DIRECTIONS_3D.map(|face| {
+            let side = relative(from, face);
+            let clear = open(view, side);
+            if clear {
+                edges.push((side, 0.));
+            }
+            clear
+        });
+        // Only horizontal turns can cut a corner. Both adjoining faces
+        // must be clear, even for a fish narrower than half a block.
+        let [_, _, north, south, west, east] = free;
+        for (dx, dz, clear) in [
+            (1, -1, north && east),
+            (1, 1, east && south),
+            (-1, 1, south && west),
+            (-1, -1, west && north),
+        ] {
+            let corner = BlockPos::new(from.x + dx, from.y, from.z + dz);
+            if clear && open(view, corner) {
+                edges.push((corner, 0.));
+            }
+        }
+        edges
     }
 
     fn waypoint(&self, terrain: &dyn Terrain, mob: &Mob, at: BlockPos) -> [f64; 3] {
         if self.amphibious && !terrain.block(at).data().fluid.is_water() {
-            return navigation::FARM_GROUND.waypoint(terrain, mob, at);
+            return self.ground.waypoint(terrain, mob, at);
         }
         [
             f64::from(at.x) + 0.5,
-            f64::from(at.y) + 0.25,
+            f64::from(at.y) + if self.settles { 0. } else { 0.25 },
             f64::from(at.z) + 0.5,
         ]
+    }
+
+    fn passed(&self, mob: &Mob, node: BlockPos, [_, y, _]: [f64; 3]) -> bool {
+        // A walk to shore follows the columns of the surface route while sinking.
+        let y = if mob.ty.hooks.seeks_shore && mob.state[1] == 0 && mob.pos[1] < y {
+            mob.pos[1]
+        } else {
+            y
+        };
+        mob.at_waypoint([f64::from(node.x) + 0.5, y, f64::from(node.z) + 0.5])
     }
 
     fn sample(&self, view: &mut View<'_>, mob: &Mob, rng: &mut Rng, _: bool) -> Destinations {
         let at = block_at(mob.pos);
         let mut points = Destinations::new();
-        if self.amphibious && !physics::in_water(view.terrain, mob.pos) {
-            // In darkness most walks stay on land. One water search in four
+        let [far, deep] = self.reach;
+        if self.ashore {
+            // A stroll from the bank can take an amphibian back into the pool.
+            let wet = mob.travel_fluid(view.terrain) == Some(TravelFluid::Water);
+            if !wet && !self.settles {
+                return self.ground.sample(view, mob, rng, false);
+            }
+            // At the surface a short swim to the bank takes precedence
+            // over picking another place in the pool.
+            let submerged = self.settles && open(view, BlockPos::new(at.x, at.y + 1, at.z));
+            if self.settles
+                && wet
+                && !submerged
+                && let Some(edge) = nearby_bank(view, at)
+            {
+                points.push(edge);
+                return points;
+            }
+            for _ in 0..10 {
+                let pos = BlockPos::new(
+                    at.x + rng.between(-far, far) as i32,
+                    at.y + rng.between(-deep, deep) as i32,
+                    at.z + rng.between(-far, far) as i32,
+                );
+                let found = if self.settles {
+                    // The first trip in both pool recordings aimed at the surface.
+                    let y = if submerged && mob.ticks <= 25 {
+                        at.y + deep as i32
+                    } else {
+                        pos.y
+                    };
+                    settle(view, BlockPos::new(pos.x, y, pos.z))
+                } else {
+                    Some(pos)
+                };
+                points.extend(found.filter(|&pos| self.settles || open(view, pos)));
+                if self.settles && !points.is_empty() {
+                    break;
+                }
+            }
+            return points;
+        }
+        if self.amphibious && mob.travel_fluid(view.terrain) != Some(TravelFluid::Water) {
+            // In darkness most walks stay on land. One water search in six
             // fits the crossings over 400 ticks, including repeat walks.
-            if mob.ty.hooks.seeks_shore && !view.terrain.bright_outside() && rng.below(4) != 0 {
-                return navigation::FARM_GROUND.sample(view, mob, rng, false);
+            if mob.ty.hooks.seeks_shore && !view.terrain.bright_outside() && rng.below(6) != 0 {
+                return self.ground.sample(view, mob, rng, false);
             }
             // Look for a shore on this level or a short drop below it.
             let mut best = i32::MAX;
@@ -118,52 +298,59 @@ impl Navigation for Water {
             if !points.is_empty() {
                 return points;
             }
-            return navigation::FARM_GROUND.sample(view, mob, rng, false);
+            return self.ground.sample(view, mob, rng, false);
         }
-        if mob.ty.hooks.seeks_shore && !view.terrain.bright_outside() {
-            // A resting drowned sinks before the next route search. Look for
-            // the waterline above it, then for a walkable bank at that height.
-            let mut surface = at;
-            while surface.y < at.y + 8 && open(view, BlockPos::new(at.x, surface.y + 1, at.z)) {
-                surface.y += 1;
+        if mob.ty.hooks.seeks_shore {
+            // Look for a bank while still at the surface. Once on the bed it
+            // cannot spot a high bank or start a swim towards a dry target.
+            if view.terrain.bright_outside() || open(view, BlockPos::new(at.x, at.y + 1, at.z)) {
+                return points;
             }
-            for radius in 1..=8 {
-                for offset in -radius..radius {
-                    for (x, z) in [
-                        (radius, offset),
-                        (-radius, -offset),
-                        (offset, -radius),
-                        (-offset, radius),
-                    ] {
-                        let pos = BlockPos::new(at.x + x, surface.y + 1, at.z + z);
-                        if bank(view, pos) {
-                            points.push(pos);
-                            return points;
-                        }
-                    }
-                }
-            }
+            points.extend(nearby_bank(view, at));
+            return points;
         }
         for _ in 0..10 {
             let pos = BlockPos::new(
-                at.x + rng.between(-10, 10) as i32,
-                at.y + rng.between(-5, 5) as i32,
-                at.z + rng.between(-10, 10) as i32,
+                at.x + rng.between(-far, far) as i32,
+                at.y + rng.between(-deep, deep) as i32,
+                at.z + rng.between(-far, far) as i32,
             );
-            if open(view, pos) {
+            if pos != at && open(view, pos) {
                 points.push(pos);
+                if self.first {
+                    break;
+                }
             }
         }
         points
     }
 
     fn step_height(&self) -> f64 {
-        0.6
+        self.ground.step_height
+    }
+
+    fn sees(&self, terrain: &dyn Terrain, mob: &Mob, node: BlockPos) -> bool {
+        if !self.amphibious || mob.travel_fluid(terrain) != Some(TravelFluid::Water) {
+            return false;
+        }
+        let to = self.waypoint(terrain, mob, node);
+        (0..=6).all(|step| {
+            let at = [0, 1, 2].map(|i| mob.pos[i] + (to[i] - mob.pos[i]) * f64::from(step) / 6.0);
+            terrain.block(block_at(at)).data().fluid.is_water()
+        })
+    }
+
+    #[cfg(test)]
+    fn ground(&self) -> Option<&Ground> {
+        self.amphibious.then_some(self.ground)
     }
 }
 
 impl Swimmer {
     pub fn steer(&self, mob: &mut Mob, step: Option<Step>, wet: bool, rng: &mut Rng) -> bool {
+        if let Some(custom) = self.steer {
+            return custom(mob, step, wet, rng);
+        }
         mob.panic_ticks = mob.panic_ticks.saturating_sub(1);
         if !wet {
             if mob.on_ground && self.flop.is_some() {
@@ -178,16 +365,28 @@ impl Swimmer {
         if self.jet || playing_dead(mob) {
             return false;
         }
-        if !self.amphibious {
-            mob.vel[1] += 0.005;
-        }
+        mob.vel[1] += self.lift;
         // A fish builds up to cruising speed over several strokes.
+        let update = mob.goal_update();
         let stroke = &mut mob.goals.0[2];
         let Some(step) = step else {
             *stroke = 0;
             return false;
         };
-        *stroke += (255 - *stroke).div_ceil(8);
+        // The first swim starts moving one tick after the route appears.
+        // Larvae use half strokes until their regular swimming goal takes over.
+        if self.early_stroll && mob.ticks == 2 && *stroke == 0 {
+            return false;
+        }
+        if self.growth == Growth::Larva {
+            if *stroke == 0 && mob.ticks <= 3 {
+                *stroke = 1;
+            } else if *stroke != 1 || (update && rng.below(self.stroll) == 0) {
+                *stroke = 255;
+            }
+        } else {
+            *stroke += (255 - *stroke).div_ceil(8);
+        }
         let power = f64::from(*stroke) / 255.;
         let [x, y, z] = std::array::from_fn(|i| step.point[i] - mob.pos[i]);
         let horizontal = x.hypot(z);
@@ -195,25 +394,50 @@ impl Swimmer {
         if distance < 0.05 {
             return false;
         }
-        mob.yaw = approach_angle(mob.yaw, heading(x, z), 45.0);
+        let [turn, tilt] = if self.amphibious {
+            [10.0, 5.0]
+        } else {
+            [45.0, 10.0]
+        };
+        mob.yaw = approach_angle(mob.yaw, heading(x, z), turn);
         mob.head_yaw = mob.yaw;
-        mob.pitch = approach_angle(mob.pitch, -y.atan2(horizontal).to_degrees() as f32, 10.0);
+        let nose = approach_angle(mob.pitch, -y.atan2(horizontal).to_degrees() as f32, tilt);
+        if !self.level {
+            mob.pitch = nose;
+        }
         let (sin, cos) = f64::from(mob.yaw).to_radians().sin_cos();
-        let thrust = step.speed
-            * if self.amphibious {
-                0.048
-            } else if self.growth == Growth::Larva {
-                0.010
-            } else {
-                0.014 * power
-            };
-        mob.vel[0] -= sin * thrust * horizontal / distance;
-        mob.vel[2] += cos * thrust * horizontal / distance;
-        mob.vel[1] += thrust * y / distance;
+        // The amphibious push wherever they point, which takes them round in
+        // a curve.
+        let (thrust, [rise, along]) = if self.amphibious {
+            let (sin, cos) = f64::from(-nose).to_radians().sin_cos();
+            (self.stroke, [sin, cos])
+        } else if self.growth == Growth::Larva {
+            (
+                if *stroke == 1 { 0.005 } else { 0.010 },
+                [y / distance, horizontal / distance],
+            )
+        } else {
+            (0.014 * power, [y / distance, horizontal / distance])
+        };
+        let thrust = step.speed * thrust;
+        mob.vel[0] -= sin * thrust * along;
+        mob.vel[2] += cos * thrust * along;
+        mob.vel[1] += thrust * rise;
         false
     }
 
-    pub fn drift(&self, terrain: &dyn Terrain, mob: &mut Mob, rng: &mut Rng) {
+    pub fn drift(
+        &self,
+        terrain: &dyn Terrain,
+        mob: &mut Mob,
+        rng: &mut Rng,
+        from: [f64; 3],
+        target: Option<&Target>,
+    ) {
+        if let Some(custom) = self.drift {
+            custom(terrain, mob, rng);
+            return;
+        }
         if !self.jet {
             mob.vel = mob.vel.map(|v| v * 0.9);
             if !self.amphibious {
@@ -238,27 +462,27 @@ impl Swimmer {
         let remaining = mob.state[2];
         let glide = mob.state[3];
         if (glide..glide + glide / 4).contains(&remaining) {
-            let (sin, cos) = f64::from(mob.yaw).to_radians().sin_cos();
-            let pitch = f64::from(mob.pitch).to_radians();
-            let (horizontal, vertical) = if fleeing {
-                let speed = (f64::from(mob.state[4]) / 100.).min(1.);
-                mob.state[4] = (speed * 111.).round() as u8;
-                let rise = -speed * pitch.sin();
-                let [x, y, z] = mob.pos;
-                let ahead = [x, y + rise.signum(), z];
-                // Level off near the surface or the bottom of the pool.
-                (
-                    speed * pitch.cos(),
-                    if terrain.block(block_at(ahead)).data().fluid.is_water() {
-                        rise
-                    } else {
-                        0.
-                    },
-                )
+            if fleeing && let Some(target) = target {
+                // Each stroke aims away from the attacker using the separation
+                // before travel. Level off if that would carry us out of water.
+                let delta = [0, 1, 2].map(|i| from[i] - target.feet[i]);
+                let [dx, dy, dz] = delta;
+                let distance = dx.hypot(dz).hypot(dy);
+                let power = (20. - distance.clamp(5., 10.)) * 0.01;
+                // A distant attacker can move away between strokes. Keep
+                // the squid's one block per tick speed limit.
+                mob.vel = delta.map(|d| d * power.min(distance.recip()));
+                let ahead = [0, 1, 2].map(|i| from[i] + delta[i]);
+                if !terrain.block(block_at(ahead)).data().fluid.is_water() {
+                    mob.vel[1] = 0.;
+                }
+            } else if mob.no_ai {
+                mob.vel = [0.; 3];
             } else {
-                (0.19, -0.19 * pitch.sin())
-            };
-            mob.vel = [-sin * horizontal, vertical, cos * horizontal];
+                let (sin, cos) = f64::from(mob.yaw).to_radians().sin_cos();
+                let pitch = f64::from(mob.pitch).to_radians();
+                mob.vel = [-sin * 0.19, -0.19 * pitch.sin(), cos * 0.19];
+            }
         } else if remaining < glide {
             mob.vel = mob.vel.map(|v| v * 0.9);
         }

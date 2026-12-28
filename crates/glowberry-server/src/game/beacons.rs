@@ -28,6 +28,15 @@ fn valid(level: i32, primary: &str, secondary: Option<&str>) -> bool {
         && secondary.is_none_or(|s| level == 4 && (s == primary || s == "minecraft:regeneration"))
 }
 
+/// Whether a beacon of any size can give `effect`.
+pub(crate) fn beacon_grants(effect: &str) -> bool {
+    let id = match effect.contains(':') {
+        true => effect.to_owned(),
+        false => format!("minecraft:{effect}"),
+    };
+    id == "minecraft:regeneration" || valid(4, &id, None)
+}
+
 fn area(pos: BlockPos, radius: f64) -> Aabb {
     let origin = [pos.x, pos.y, pos.z].map(f64::from);
     Aabb {
@@ -44,13 +53,13 @@ impl Game {
 
     pub(super) fn select_beacon(&mut self, index: usize, powers: [Option<i32>; 2]) {
         let player = &mut self.players[index];
+        if !player.menu_valid(&self.world) {
+            return;
+        }
         let Some(container) = &mut player.open_container else {
             return;
         };
-        if player.vitals.is_dead()
-            || player.game_mode == GameMode::Spectator
-            || !container.still_valid(player.position, &self.world)
-        {
+        if player.vitals.is_dead() || player.game_mode == GameMode::Spectator {
             return;
         }
         let ContainerKind::Workstation(station) = &mut container.kind else {
@@ -142,7 +151,8 @@ impl Game {
     }
 }
 
-fn rain(world: &World, pos: BlockPos) -> bool {
+/// Whether rain rather than snow falls there, in a biome that gets any.
+pub(super) fn rain(world: &World, pos: BlockPos) -> bool {
     world.rains_at(pos) && world.precipitation_at(pos) == Some(crate::block::Precipitation::Rain)
 }
 

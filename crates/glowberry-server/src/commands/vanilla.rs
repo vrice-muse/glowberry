@@ -17,7 +17,7 @@ const PLAYERS: CommandArgument = CommandArgument::Entity {
     players_only: true,
 };
 
-pub(super) fn register(commands: &mut Dispatcher) {
+pub(super) fn register(commands: &mut Dispatcher, has_feature: &dyn Fn(&str) -> bool) {
     let literal = Builder::literal;
     let argument = Builder::argument;
     let entity = |name, kind| argument(name, kind).suggests(suggest_entities);
@@ -55,54 +55,28 @@ pub(super) fn register(commands: &mut Dispatcher) {
             .then(argument("message", CommandArgument::Message).executes(say)),
     );
 
-    let teleport_node = commands.register(
-        literal("teleport")
-            .requires(2)
-            .then(
-                argument("location", CommandArgument::Vec3 { auto_center: true })
-                    .executes(teleport),
-            )
-            .then(entity("destination", ENTITY).executes(teleport))
-            .then(
-                entity("targets", ENTITIES)
-                    .then(
-                        argument("location", CommandArgument::Vec3 { auto_center: true })
-                            .executes(teleport)
-                            .then(
-                                argument("rotation", CommandArgument::Rotation).executes(teleport),
-                            )
-                            .then(
-                                literal("facing")
-                                    .then(
-                                        literal("entity").then(
-                                            entity("facingEntity", ENTITY).executes(teleport).then(
-                                                argument(
-                                                    "facingAnchor",
-                                                    CommandArgument::EntityAnchor,
-                                                )
-                                                .executes(teleport),
-                                            ),
-                                        ),
-                                    )
-                                    .then(
-                                        argument(
-                                            "facingLocation",
-                                            CommandArgument::Vec3 { auto_center: true },
-                                        )
-                                        .executes(teleport),
-                                    ),
-                            ),
-                    )
-                    .then(entity("destination", ENTITY).executes(teleport)),
-            ),
-    );
-    commands.register(literal("tp").requires(2).redirect(teleport_node));
+    teleport::register(commands);
     chain::register(commands);
+    functions::register(commands);
     tags::register(commands);
     scoreboard::register(commands);
     admin::register(commands);
-    world::register(commands);
+    datapacks::register(commands);
+    edit::register(commands);
+    biomes::register(commands);
+    place::register(commands);
+    structures::instances::register(commands);
+    world::register(commands, has_feature);
     border::register(commands);
+    tick::register(commands);
+    diagnostics::register(commands);
+    stopwatch::register(commands);
+    random::register(commands);
+    version::register(commands);
+    forceload::register(commands);
+    locate::register(commands);
+    client::register(commands);
+    spread::register(commands);
     data::register(commands);
     summon::register(commands);
     effects::register(commands);
@@ -110,6 +84,11 @@ pub(super) fn register(commands: &mut Dispatcher) {
     advancement::register(commands);
     recipe::register(commands);
     experience::register(commands);
+    commands.register(
+        literal("defaultgamemode")
+            .requires(2)
+            .then(argument("gamemode", CommandArgument::GameMode).executes(default_gamemode)),
+    );
     commands.register(
         literal("gamemode").requires(2).then(
             argument("gamemode", CommandArgument::GameMode)
@@ -121,11 +100,11 @@ pub(super) fn register(commands: &mut Dispatcher) {
         literal("kill")
             .requires(2)
             .executes(kill)
-            .then(entity("targets", ENTITIES).executes(kill)),
+            .then(argument("targets", ENTITIES).executes(kill)),
     );
     commands.register(
         literal("give").requires(2).then(
-            entity("targets", PLAYERS).then(
+            argument("targets", PLAYERS).then(
                 argument("item", CommandArgument::ItemStack)
                     .executes(give)
                     .then(
@@ -153,7 +132,7 @@ fn give(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Co
     };
     let max_stack = i32::from(template.max_stack_size());
     let limit = max_stack * 100;
-    let display = item_display_name(template);
+    let display = names::item_display_name(template);
     if count > limit {
         return Err(CommandError::with_args(
             "commands.give.failed.toomanyitems",
@@ -161,10 +140,13 @@ fn give(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Co
             None,
         ));
     }
-    let targets = select(game, source, context, "targets")?;
-    context.result.set(Some(targets.len() as i32));
+    let targets = feedback::select_players(game, source, context, "targets")?;
+    let home = game.dimension();
     let pickup_sound = SoundEventId::from_name("minecraft:entity.item.pickup");
-    for &target in &targets {
+    for &conn in &targets {
+        let Some(target) = game.locate(conn) else {
+            continue;
+        };
         let mut remaining = count;
         while remaining > 0 {
             let chunk = remaining.min(max_stack);
@@ -198,13 +180,16 @@ fn give(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Co
             }
         }
     }
+    game.enter(home);
     let response = if targets.len() == 1 {
         Text::translate(
             "commands.give.success.single",
             [
                 count.into(),
                 display.into(),
-                display_name(game.world.board(), &game.players[targets[0]]).into(),
+                target_name(game, arguments::Target::Player(targets[0]))
+                    .unwrap_or_default()
+                    .into(),
             ],
         )
     } else {
@@ -221,12 +206,6 @@ fn give(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Co
     Ok(())
 }
 
-/// Vanilla's `[Item Name]` display text used in `/give` feedback.
-pub(super) fn item_display_name(stack: &ItemStack) -> Text {
-    let name = Text::translate(stack.item().translation_key(), []);
-    Text::translate("chat.square_brackets", [name.into()])
-}
-
 fn kill(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), CommandError> {
     use crate::vitals::DamageKind;
     use arguments::Target;
@@ -235,7 +214,7 @@ fn kill(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Co
     let sender = source.conn(game);
     let targets = match context.get("targets") {
         Some(Argument::Entity(selector, _)) => selector.select_entities(game, source.origin(game)),
-        _ if matches!(source, Sender::Branch(_)) => {
+        _ if matches!(source, Sender::Branch(branch) if branch.actor.is_some()) => {
             Selector::parse(&mut Cursor::new("@s", 0), true, true, false)?
                 .select_entities(game, source.origin(game))
         }
@@ -248,6 +227,9 @@ fn kill(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Co
     if count == 0 {
         return Err(CommandError::new("argument.entity.notfound.entity"));
     }
+    let source = source.pinned(game);
+    let source_name = source.name(game);
+    let home = game.dimension();
 
     let mut name = None;
     let mut discard = std::collections::HashSet::new();
@@ -262,12 +244,7 @@ fn kill(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Co
                 }
             }
             Target::Entity(dimension, slot) => {
-                if count == 1
-                    || slot.is_mob()
-                    || matches!(slot.pool(), crate::entity::CARTS | crate::entity::BOATS)
-                {
-                    game.enter(dimension);
-                }
+                game.enter(dimension);
                 if count == 1 {
                     name = Some(entity_display_name(
                         game.world.board(),
@@ -287,6 +264,20 @@ fn kill(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Co
                 } else {
                     if matches!(slot.pool(), crate::entity::CARTS | crate::entity::BOATS) {
                         game.destroy_vehicle(slot, false);
+                    } else if slot.pool() == crate::entity::PROPS {
+                        game.end_prop(slot);
+                    } else if slot.pool() == crate::entity::CUSHIONS {
+                        game.clear_seat(slot);
+                    } else if slot.pool() == crate::entity::CRYSTALS {
+                        // It still counts as this is heard.
+                        game.crystal_lost(slot, None);
+                    } else if slot.pool() == crate::entity::STANDS && !game.fell_stand(slot) {
+                        continue;
+                    }
+                    // Stands and props have already said so.
+                    if !matches!(slot.pool(), crate::entity::STANDS | crate::entity::PROPS) {
+                        let pos = game.entities.identity(slot).2;
+                        game.mob_event(slot, glowberry_data::game_event::ENTITY_DIE, pos);
                     }
                     discard.insert((dimension, slot));
                 }
@@ -296,27 +287,67 @@ fn kill(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Co
     // Remove non-living entities in one pass per dimension, before a
     // falling block can land or primed TNT can explode.
     for dimension in Dimension::ALL {
-        if discard.iter().any(|&(dim, _)| dim == dimension) {
-            game.enter(dimension);
-            let gone = game.entities.remove_where(|entities, slot| {
-                let remove = discard.remove(&(dimension, slot));
-                if remove && slot.pool() == crate::entity::FRAMES {
-                    game.world.maps().remove_frame(entities.frame(slot));
-                }
-                game.views_changed |= remove && slot.pool() == crate::entity::PEARLS;
-                remove
-            });
-            game.untrack_entities(&gone);
+        if !discard.iter().any(|&(dim, _)| dim == dimension) {
+            continue;
         }
+        game.enter(dimension);
+        for &(_, slot) in discard.iter().filter(|(dim, _)| *dim == dimension) {
+            if slot.pool() == crate::entity::FRAMES {
+                game.world.maps().remove_frame(game.entities.frame(slot));
+            }
+            game.release_root(slot);
+            game.views_changed |= slot.pool() == crate::entity::PEARLS;
+        }
+        let gone = game
+            .entities
+            .remove_where(|_, slot| discard.contains(&(dimension, slot)));
+        game.untrack_entities(&gone);
     }
     {
-        let source = Sender::restore(game, sender);
+        game.enter(home);
         let response = match name {
             Some(name) => Text::translate("commands.kill.success.single", [name.into()]),
             None => Text::translate("commands.kill.success.multiple", [(count as i32).into()]),
         };
-        feedback(game, source, response);
+        feedback_from(game, source, &source_name, response);
     }
+    Ok(())
+}
+
+/// Puts everyone in the default mode while `force-gamemode` is on.
+pub(super) fn apply_forced_mode(game: &mut Game) {
+    if !game.shared.config.force_game_mode.get() {
+        return;
+    }
+    let mode = game.world.default_game_mode();
+    let original = game.dimension();
+    let targets: Vec<_> = game.all_players().map(|p| p.conn).collect();
+    for conn in targets {
+        if let Some(index) = game.locate(conn) {
+            game.set_game_mode(index, mode);
+        }
+    }
+    game.enter(original);
+}
+
+fn default_gamemode(
+    game: &mut Game,
+    source: Sender,
+    context: &Context<'_>,
+) -> Result<(), CommandError> {
+    let Some(&Argument::GameMode(mode)) = context.get("gamemode") else {
+        unreachable!("the parser requires a game mode");
+    };
+    game.world.set_default_game_mode(mode);
+    apply_forced_mode(game);
+    feedback(
+        game,
+        source,
+        Text::translate(
+            "commands.defaultgamemode.success",
+            [Text::translate(format!("gameMode.{}", mode.name()), []).into()],
+        ),
+    );
     Ok(())
 }
 
@@ -328,6 +359,16 @@ fn gamemode(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<()
         .into_iter()
         .map(|index| game.players[index].conn)
         .collect();
+    change_game_mode(game, source, mode, targets);
+    Ok(())
+}
+
+pub(in crate::game) fn change_game_mode(
+    game: &mut Game,
+    source: Sender,
+    mode: play::GameMode,
+    targets: impl IntoIterator<Item = ConnId>,
+) {
     let source_conn = source.conn(game);
     let key = match mode {
         play::GameMode::Survival => "gameMode.survival",
@@ -366,7 +407,6 @@ fn gamemode(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<()
             feedback(game, source, text);
         }
     }
-    Ok(())
 }
 
 fn help(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), CommandError> {
@@ -389,12 +429,13 @@ fn help(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Co
     Ok(())
 }
 
-fn list(game: &mut Game, source: Sender, _: &Context<'_>) -> Result<(), CommandError> {
+fn list(game: &mut Game, source: Sender, ctx: &Context<'_>) -> Result<(), CommandError> {
     list_players(game, source, |p| display_name(game.world.board(), p));
+    ctx.result.set(Some(game.online() as i32));
     Ok(())
 }
 
-fn list_uuids(game: &mut Game, source: Sender, _: &Context<'_>) -> Result<(), CommandError> {
+fn list_uuids(game: &mut Game, source: Sender, ctx: &Context<'_>) -> Result<(), CommandError> {
     list_players(game, source, |player| {
         Text::translate(
             "commands.list.nameAndId",
@@ -404,6 +445,7 @@ fn list_uuids(game: &mut Game, source: Sender, _: &Context<'_>) -> Result<(), Co
             ],
         )
     });
+    ctx.result.set(Some(game.online() as i32));
     Ok(())
 }
 
@@ -415,7 +457,7 @@ fn list_players(game: &Game, source: Sender, format: impl Fn(&Player) -> Text) {
             "commands.list.players",
             [
                 (game.online() as i32).into(),
-                (game.shared.config.max_players as i32).into(),
+                (game.shared.config.max_players.get() as i32).into(),
                 names.into(),
             ],
         ),
@@ -518,13 +560,19 @@ fn message(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(),
             sender_name: &source.name(game),
         });
         for p in game.all_players().filter(|p| targets.contains(&p.conn)) {
-            log_message(&Text::translate(
+            let sent = Text::translate(
                 "commands.message.display.outgoing",
                 [
                     display_name(game.world.board(), p).into(),
                     body.clone().into(),
                 ],
-            ));
+            );
+            match source {
+                Sender::Branch(branch) if branch.post => {
+                    branch.complain(game, sent.color("gray").italic());
+                }
+                _ => remote::console_reply(game, &sent),
+            }
             if p.client.visibility == Visibility::Full {
                 p.send_bytes(packet.clone());
             }
@@ -555,7 +603,7 @@ fn kick(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Co
             .unwrap_or_else(|| Text::plain(message.raw.to_owned())),
         _ => Text::translate("multiplayer.disconnect.kicked", []),
     };
-    let source_conn = source.conn(game);
+    let source = source.pinned(game);
     let sender = source.name(game);
     let Some(Argument::Entity(selector, _)) = context.get("targets") else {
         unreachable!()
@@ -578,162 +626,9 @@ fn kick(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Co
             "commands.kick.success",
             [name.into(), reason.clone().into()],
         );
-        send_feedback(game, source_conn, &sender, text);
+        feedback_from(game, source, &sender, text);
     }
     Ok(())
-}
-
-fn teleport(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), CommandError> {
-    let targets = if let Some(Argument::Entity(selector, _)) = context.get("targets") {
-        selector.select_players(game, source)
-    } else {
-        let actor = match source {
-            Sender::Branch(branch) => game
-                .all_players()
-                .find(|p| Some(p.entity_id) == branch.actor)
-                .map(|p| p.conn),
-            _ => source.conn(game),
-        };
-        vec![actor.ok_or_else(|| CommandError::new("permissions.requires.entity"))?]
-    };
-    if targets.is_empty() {
-        return Err(CommandError::new("argument.entity.notfound.entity"));
-    }
-    let (origin, yaw, pitch) = source.location(game, context);
-    let dimension = game.dimension();
-    let sender = source.conn(game);
-    let sender_name = source.name(game);
-    let (position, rotation, relative, location) =
-        if let Some(Argument::Position(location)) = context.get("location") {
-            let (rotation, angles) = match context.get("rotation") {
-                Some(Argument::Rotation(rotation)) => {
-                    (Some(rotation.rotation([yaw, pitch])), rotation.relative())
-                }
-                _ => (None, [true; 2]),
-            };
-            let [x, y, z] = location.relative();
-            (
-                location.position(origin, yaw, pitch),
-                rotation,
-                [x, y, z, angles[0], angles[1]],
-                None,
-            )
-        } else {
-            let destination = select(game, source, context, "destination")?[0];
-            let player = &game.players[destination];
-            (
-                player.position,
-                Some([player.yaw, player.pitch]),
-                [false; 5],
-                Some(display_name(game.world.board(), player)),
-            )
-        };
-    if !valid_teleport_position(position) {
-        return Err(CommandError::new("commands.teleport.invalidPosition"));
-    }
-
-    let facing = if let Some(Argument::Position(location)) = context.get("facingLocation") {
-        Some(Facing::Position(location.position(origin, yaw, pitch)))
-    } else if context.get("facingEntity").is_some() {
-        let entity = select(game, source, context, "facingEntity")?[0];
-        Some(Facing::Entity {
-            index: entity,
-            eyes: matches!(context.get("facingAnchor"), Some(Argument::Eyes(true))),
-        })
-    } else {
-        None
-    };
-
-    let single = targets.len() == 1;
-    let who = if single {
-        let player = game.all_players().find(|p| p.conn == targets[0]).unwrap();
-        display_name(game.world.board(), player).into()
-    } else {
-        TranslationArg::Number(targets.len() as i32)
-    };
-    context.result.set(Some(targets.len() as i32));
-    for conn in targets {
-        let Some(target) = game.locate(conn) else {
-            continue;
-        };
-        let player = &game.players[target];
-        let angles = rotation.unwrap_or([player.yaw, player.pitch]);
-        let target = if game.dimension() == dimension {
-            game.teleport_player(target, position, angles, relative);
-            target
-        } else {
-            game.change_dimension(target, dimension, position, angles, false)
-        };
-        if let Some(facing) = &facing {
-            facing.apply(game, target);
-        }
-    }
-    game.enter(dimension);
-    let response = if let Some(name) = location {
-        let key = if single {
-            "commands.teleport.success.entity.single"
-        } else {
-            "commands.teleport.success.entity.multiple"
-        };
-        Text::translate(key, [who, name.into()])
-    } else {
-        teleport_location_response(single, who, position)
-    };
-    send_feedback(game, sender, &sender_name, response);
-    Ok(())
-}
-
-pub(in crate::game) fn valid_teleport_position([x, y, z]: [f64; 3]) -> bool {
-    (-30_000_000.0..30_000_000.0).contains(&x)
-        && (-20_000_000.0..20_000_000.0).contains(&y)
-        && (-30_000_000.0..30_000_000.0).contains(&z)
-}
-
-pub(in crate::game) fn teleport_location_response(
-    single: bool,
-    who: TranslationArg,
-    [x, y, z]: [f64; 3],
-) -> Text {
-    let key = if single {
-        "commands.teleport.success.location.single"
-    } else {
-        "commands.teleport.success.location.multiple"
-    };
-    Text::translate(
-        key,
-        [
-            who,
-            format!("{x:.6}").into(),
-            format!("{y:.6}").into(),
-            format!("{z:.6}").into(),
-        ],
-    )
-}
-
-enum Facing {
-    Position([f64; 3]),
-    Entity { index: usize, eyes: bool },
-}
-
-impl Facing {
-    fn apply(&self, game: &mut Game, target: usize) {
-        let (position, entity) = match *self {
-            Self::Position(position) => (position, None),
-            Self::Entity { index, eyes } => {
-                let player = &game.players[index];
-                let mut position = player.position;
-                if eyes {
-                    position[1] += f64::from(1.62_f32);
-                }
-                (position, Some((player.entity_id, eyes)))
-            }
-        };
-        let player = &mut game.players[target];
-        let [dx, dy, dz] = std::array::from_fn(|axis| position[axis] - player.position[axis]);
-        player.yaw = wrap_degrees(dz.atan2(dx).to_degrees() as f32 - 90.0);
-        player.pitch = wrap_degrees(-dy.atan2(dx.hypot(dz)).to_degrees() as f32);
-        player.send(&play::PlayerLookAt { position, entity });
-    }
 }
 
 #[cfg(test)]

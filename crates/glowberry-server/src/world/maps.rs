@@ -33,7 +33,7 @@ const CACHE_SIZE: usize = 128;
 /// A search resumes at the next grid cell after a spent reference.
 #[derive(Clone, Copy)]
 pub(super) struct Query {
-    from: ChunkPos,
+    from: BlockPos,
     pub target: MapTarget,
     checked: usize,
     pub assemble: Option<ChunkPos>,
@@ -65,12 +65,23 @@ impl Query {
                 });
             }
         }
-        let (x, z) = structures.exploration_candidate(
-            terrain,
-            (self.from.x, self.from.z),
-            self.target,
-            &mut self.checked,
-        )?;
+        let BlockPos { x, z, .. } = self.from;
+        // Rings hold strongholds alone, and the nearest is either there
+        // or a world without them saved the chunk.
+        let ring = (self.checked == 0)
+            .then(|| structures.nearest_in_rings(terrain, [x, z], self.target.structures))
+            .flatten();
+        let (x, z) = if let Some(pos) = ring {
+            self.checked = 1;
+            pos
+        } else {
+            structures.exploration_candidate(
+                terrain,
+                (x >> 4, z >> 4),
+                self.target,
+                &mut self.checked,
+            )?
+        };
         Some(Candidate {
             pos: ChunkPos { x, z },
             starts: Vec::new(),
@@ -82,11 +93,19 @@ impl Query {
 pub(super) struct Locate {
     pub query: Query,
     pub reply: Sender<Option<Candidate>>,
+    /// A dolphin's place in the queue. The job keeps it even once the
+    /// dolphin has lost interest.
+    _turn: Option<Turn>,
 }
+
+/// Held by the one landmark search that may be out at a time.
+type Turn = Arc<()>;
 
 pub(super) enum Work {
     Locate(Box<Locate>),
     Outline(Box<Header>, Sender<MapFile>),
+    Biome(super::locate::BiomeSearch),
+    Structure(super::locate::Layout),
 }
 
 impl Work {
@@ -97,6 +116,13 @@ impl Work {
                 let mut file = MapFile::blank(*header);
                 generator.outline(&mut file);
                 let _ = reply.send(file);
+                None
+            }
+            Self::Biome(search) => search
+                .run(generator)
+                .map(|rest| Request::MapWork(Self::Biome(rest))),
+            Self::Structure(layout) => {
+                layout.run(|plan, seed| generator.lay_out(plan, seed));
                 None
             }
         }
@@ -129,7 +155,8 @@ impl Locate {
 }
 
 pub(super) enum Reference {
-    Available,
+    /// The start is there to use, under this id.
+    Available(&'static str),
     Taken,
     /// Generation or a queued write already owns the chunk.
     Load,
@@ -145,9 +172,31 @@ enum Waiting {
 pub(crate) struct Search {
     query: Query,
     waiting: Waiting,
+    turn: Option<Turn>,
 }
 
 impl Search {
+    #[cfg(test)]
+    pub(crate) fn loading(at: ChunkPos) -> Self {
+        let target = MapTarget {
+            structures: &[],
+            decoration: "",
+            radius: 0,
+            zoom: 0,
+            skip_known: false,
+        };
+        Self {
+            query: Query {
+                from: BlockPos::new(at.x << 4, 0, at.z << 4),
+                target,
+                checked: 0,
+                assemble: None,
+            },
+            waiting: Waiting::Loading(at),
+            turn: None,
+        }
+    }
+
     /// Keep an in-flight destination when an unrelated player's view moves.
     pub fn load_view(&self) -> Option<super::View> {
         match self.waiting {
@@ -165,31 +214,64 @@ impl World {
             && self.state().maps.last != i32::MAX
     }
 
-    fn locate(&self, query: Query) -> Waiting {
+    fn locate(&self, query: Query, turn: Option<Turn>) -> Waiting {
         let (reply, result) = channel();
         self.io.send(Request::MapWork(Work::Locate(Box::new(Locate {
             query,
             reply,
+            _turn: turn,
         }))));
         Waiting::Searching(result)
     }
 
+    /// Looks for a landmark to swim to. `None` until the last such search
+    /// has left the workers, so any number of dolphins queue one job.
+    pub(crate) fn search_landmark(&self, origin: BlockPos, target: MapTarget) -> Option<Search> {
+        let turn = &self.state().maps.landmark;
+        (Arc::strong_count(turn) == 1).then(|| self.search(origin, target, Some(Arc::clone(turn))))
+    }
+
     pub(crate) fn search_map(&self, origin: BlockPos, target: MapTarget) -> Search {
+        self.search(origin, target, None)
+    }
+
+    fn search(&self, origin: BlockPos, target: MapTarget, turn: Option<Turn>) -> Search {
         let query = Query {
-            from: ChunkPos::of_block(origin),
+            from: origin,
             target,
             checked: 0,
             assemble: None,
         };
         Search {
             query,
-            waiting: self.locate(query),
+            waiting: self.locate(query, turn.clone()),
+            turn,
         }
     }
 
+    pub(crate) fn poll_map(&mut self, search: &mut Search) -> Poll<Option<Compound>> {
+        if let Waiting::Drawing(result, pos) = &search.waiting {
+            return match result.try_recv() {
+                Ok(file) => Poll::Ready(self.exploration_map(*pos, search.query.target, file)),
+                Err(TryRecvError::Empty) => Poll::Pending,
+                Err(TryRecvError::Disconnected) => Poll::Ready(None),
+            };
+        }
+        match self.poll_start(search) {
+            Poll::Ready(Some((pos, _))) => self.draw_map(search, pos),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    /// The chunk and id of the start a search settles on.
+    ///
     /// Only the game thread may change loaded starts. The IO thread checks
     /// and stamps unloaded ones in queue order, before any later load.
-    pub(crate) fn poll_map(&mut self, search: &mut Search) -> Poll<Option<Compound>> {
+    pub(crate) fn poll_start(
+        &mut self,
+        search: &mut Search,
+    ) -> Poll<Option<(ChunkPos, &'static str)>> {
         let target = search.query.target;
         let pos = match &search.waiting {
             Waiting::Searching(result) => {
@@ -212,18 +294,12 @@ impl World {
             Waiting::Saving(result, pos) => match result.try_recv() {
                 Err(TryRecvError::Empty) => return Poll::Pending,
                 Err(TryRecvError::Disconnected) => return Poll::Ready(None),
-                Ok(Reference::Available) => return self.draw_map(search, *pos),
+                Ok(Reference::Available(id)) => return Poll::Ready(Some((*pos, id))),
                 Ok(Reference::Taken) => return self.next_candidate(search),
                 Ok(Reference::Load) => *pos,
             },
             Waiting::Loading(pos) => *pos,
-            Waiting::Drawing(result, pos) => {
-                return match result.try_recv() {
-                    Ok(file) => Poll::Ready(self.exploration_map(*pos, target, file)),
-                    Err(TryRecvError::Empty) => Poll::Pending,
-                    Err(TryRecvError::Disconnected) => Poll::Ready(None),
-                };
-            }
+            Waiting::Drawing(..) => unreachable!("only maps are drawn"),
         };
         let Some(chunk) = self.chunk(pos) else {
             search.waiting = Waiting::Loading(pos);
@@ -238,11 +314,11 @@ impl World {
         if target.skip_known {
             storage::reference_for_map(self.chunks.get_mut(&pos).unwrap(), id);
         }
-        self.draw_map(search, pos)
+        Poll::Ready(Some((pos, id)))
     }
 
-    fn next_candidate(&self, search: &mut Search) -> Poll<Option<Compound>> {
-        search.waiting = self.locate(search.query);
+    fn next_candidate<T>(&self, search: &mut Search) -> Poll<Option<T>> {
+        search.waiting = self.locate(search.query, search.turn.clone());
         Poll::Pending
     }
 
@@ -310,6 +386,7 @@ pub(crate) struct Maps {
     pending: HashMap<i32, bool>,
     active: HashMap<i32, Active>,
     chests: Vec<chest::Chest>,
+    landmark: Turn,
 }
 
 impl Maps {
@@ -321,6 +398,7 @@ impl Maps {
             pending: HashMap::new(),
             active: HashMap::new(),
             chests: Vec::new(),
+            landmark: Turn::default(),
         }
     }
 

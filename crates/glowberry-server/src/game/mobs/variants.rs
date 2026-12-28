@@ -1,6 +1,9 @@
 use super::*;
 use crate::{
-    entity::{ARROWS, mob::test_type},
+    entity::{
+        ARROWS,
+        mob::{block_at, test_type},
+    },
     game::entity_chunks::tests::{TestWorld, join_probe, load, open_game},
 };
 use glowberry_anvil::Difficulty;
@@ -68,6 +71,38 @@ fn zombie_variants_keep_their_name_and_gear_through_both_water_conversions() {
         assert_eq!(mob.equipment("mainhand").item().name(), "minecraft:trident");
         assert_eq!(mob.extra.as_ref().unwrap().str("CustomName"), Some("Reef"));
     }
+    game.world.shutdown();
+}
+
+#[test]
+fn zombie_variants_drowned_burn_on_land_and_go_out_in_water() {
+    let dir = TestWorld(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+    let mut game = open_game(&dir.0);
+    load(&mut game, ChunkPos { x: 0, z: 0 });
+    game.world.set_day_time(6000);
+    game.world.set_difficulty(Difficulty::Normal);
+    game.rng = crate::rng::Rng::seeded(42);
+    for x in 0..16 {
+        for z in 0..16 {
+            game.world.set_block(BlockPos::new(x, 109, z), block::STONE);
+        }
+    }
+    let slot = game
+        .summon("minecraft:drowned", [8.5, 110., 8.5], Compound::new())
+        .unwrap();
+    assert!((0..640).any(|_| {
+        game.world.tick();
+        game.tick_entities();
+        game.entities.mob(slot).fire > 0
+    }));
+    let feet = block_at(game.entities.mob(slot).pos);
+    for y in feet.y..=feet.y + 1 {
+        game.world
+            .set_block(BlockPos::new(feet.x, y, feet.z), block::WATER);
+    }
+    game.world.tick();
+    game.tick_entities();
+    assert!(game.entities.mob(slot).fire <= 0);
     game.world.shutdown();
 }
 
@@ -450,12 +485,7 @@ fn zombie_variants_replay_groups() {
     game.world.shutdown();
 }
 
-#[test]
-fn zombie_variants_cross_the_bank() {
-    let Some(path) = std::env::var_os("GLOWBERRY_VARIANT_GROUPS") else {
-        return;
-    };
-    let trace = std::fs::read_to_string(path).unwrap();
+fn bank_plot() -> (TestWorld, Game) {
     let dir = TestWorld(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
     let mut game = open_game(&dir.0);
     game.world.set_difficulty(Difficulty::Normal);
@@ -480,6 +510,124 @@ fn zombie_variants_cross_the_bank() {
             }
         }
     }
+    super::frog::tests::rule(&mut game, "minecraft:spawn_mobs", false);
+    (dir, game)
+}
+
+#[test]
+fn a_drowned_at_rest_on_slime_does_not_bounce() {
+    let (_dir, mut game) = bank_plot();
+    game.world
+        .set_block(BlockPos::new(-3, 62, 0), block::SLIME_BLOCK);
+    let at = [-2.5, 63., 0.5];
+    let mut mob = Mob::new(test_type("drowned"), 1, at);
+    for tick in 1..=10 {
+        let result = mob.tick(&game.world, None, None, &mut game.rng);
+        assert!(!result.bounced, "bounce on tick {tick}");
+        assert!(mob.on_ground);
+        assert_eq!(mob.pos, at);
+    }
+    game.world.shutdown();
+}
+
+#[test]
+fn drowned_swimming_routes_match_vanilla() {
+    let Some(file) = std::env::var_os("GLOWBERRY_SWIMMING_TRACE") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(file).unwrap();
+    let (_dir, mut game) = bank_plot();
+    let _packets = join_probe(&mut game, [-3.5, 63., 0.5]);
+    game.players[0].spawn_protection = 0;
+    game.players[0].game_mode = GameMode::Spectator;
+    let walker = game
+        .summon("minecraft:drowned", [-8.5, 63., 0.5], Compound::new())
+        .unwrap();
+    game.tick_mob(walker, 0);
+    assert!(trace.contains("land true") && game.entities.mob(walker).on_ground);
+    let mut depth = 3;
+    let mut checked = 0;
+    let mut mismatches = Vec::new();
+    for line in trace.lines().filter(|row| row.starts_with("bank ")) {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let [_, water, sky, chase, distance, count, median] = fields[..] else {
+            panic!("{line}")
+        };
+        if depth != water.parse::<i32>().unwrap() {
+            depth = 1;
+            for x in 0..=24 {
+                for z in -24..=24 {
+                    game.world.set_block(BlockPos::new(x, 61, z), block::STONE);
+                }
+            }
+        }
+        let storm = sky == "storm";
+        game.world.set_weather(0, 10000, storm, storm);
+        for _ in 0..105 {
+            game.world.step_time_and_weather();
+        }
+        game.world
+            .set_day_time(if sky == "night" { 18000 } else { 6000 });
+        game.world.step_time_and_weather();
+        game.players[0].game_mode = if chase == "true" {
+            GameMode::Survival
+        } else {
+            GameMode::Spectator
+        };
+        let x = distance.parse().unwrap();
+        let mut ticks = vec![];
+        let mut targeted = 0;
+        for seed in 1..=64 {
+            game.entities.remove_where(|_, _| true);
+            game.rng = crate::rng::Rng::seeded(seed);
+            let slot = game
+                .summon("minecraft:drowned", [x, 62., 0.5], Compound::new())
+                .unwrap();
+            for t in 1..=400 {
+                game.tick_mob(slot, game.world.sky_darken());
+                let mob = game.entities.mob(slot);
+                if mob.pos[0] < 0. {
+                    ticks.push(t);
+                    break;
+                }
+            }
+            targeted += usize::from(game.entities.mob(slot).goal_target != 0);
+        }
+        ticks.sort_unstable();
+        let expected = count.parse::<usize>().unwrap();
+        let time = ticks.get(ticks.len() / 2).copied().unwrap_or(0_i32);
+        assert_eq!(
+            targeted,
+            if chase == "true" && sky != "day" {
+                64
+            } else {
+                0
+            },
+            "{line}"
+        );
+        // Daylight crossings from shallow water range from zero to two
+        // between recordings. There is no stable median for those trials.
+        let variation = if sky == "day" { 2 } else { 5 };
+        if ticks.len().abs_diff(expected) > variation
+            || (expected >= 32 && time.abs_diff(median.parse().unwrap()) > 4)
+            || (x > 9. && !ticks.is_empty())
+        {
+            mismatches.push((line, ticks.len(), time));
+        }
+        checked += 1;
+    }
+    game.world.shutdown();
+    assert_eq!(checked, 24);
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[test]
+fn zombie_variants_cross_the_bank() {
+    let Some(path) = std::env::var_os("GLOWBERRY_VARIANT_GROUPS") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(path).unwrap();
+    let (_dir, mut game) = bank_plot();
     let mut rows = 0;
     for line in trace.lines().filter(|line| line.starts_with("shore ")) {
         let name = line.split_whitespace().nth(1).unwrap();
@@ -533,5 +681,111 @@ fn zombie_variants_cross_the_bank() {
         assert!(crossed.abs_diff(expected) <= 16, "{line} crossed {crossed}");
     }
     assert_eq!(rows, 4);
+    game.world.shutdown();
+}
+
+#[test]
+fn drowned_chase_starts_from_ground_and_mid_air_like_vanilla() {
+    // Rows from the vanilla chase probe (rc-chase4 / amph-air):
+    // ground y=80 (move 2, attack 60), air y=84 (move 11, attack 70),
+    // air y=88 (move 16, attack 74), and air y=84 over a water pool.
+    for (name, start_y, max_move, max_attack) in [
+        ("drowned_land", 80.0, 2, 61),
+        ("drowned_air_84", 84.0, 12, 71),
+        ("drowned_air_88", 88.0, 17, 76),
+    ] {
+        let dir = TestWorld(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let mut game = open_game(&dir.0);
+        game.world.set_difficulty(Difficulty::Normal);
+        game.world.set_day_time(18_000);
+        game.world.step_time_and_weather();
+        for cx in 0..=1 {
+            load(&mut game, ChunkPos { x: cx, z: 0 });
+        }
+        for x in 0..=20 {
+            for z in 4..=12 {
+                game.world.set_block(BlockPos::new(x, 79, z), block::STONE);
+                for y in 80..=92 {
+                    game.world.set_block(BlockPos::new(x, y, z), block::AIR);
+                }
+            }
+        }
+        let target = game
+            .summon(
+                "minecraft:villager",
+                [12.5, 80.0, 8.5],
+                Compound::new().with("NoAI", true),
+            )
+            .unwrap();
+        game.entities.mob_mut(target).health = 1024.0;
+        let drowned = game
+            .summon("minecraft:drowned", [4.5, start_y, 8.5], Compound::new())
+            .unwrap();
+        game.entities.mob_mut(drowned).goal_target = game.entities.mob(target).id;
+        game.rng = crate::rng::Rng::seeded(42);
+
+        let mut first_move = -1;
+        let mut first_attack = -1;
+        for tick in 1..=120 {
+            game.world.tick();
+            game.tick_entities();
+            game.sweep_entities();
+            if first_move < 0 && (game.entities.mob(drowned).pos[0] - 4.5).abs() > 0.01 {
+                first_move = tick;
+            }
+            if first_attack < 0 && game.entities.mob(target).health < 1024.0 {
+                first_attack = tick;
+                break;
+            }
+        }
+        assert!(
+            first_move > 0 && first_move <= max_move,
+            "{name}: firstMove={first_move}, expected <= {max_move}"
+        );
+        assert!(
+            first_attack > 0 && first_attack <= max_attack,
+            "{name}: firstAttack={first_attack}, expected <= {max_attack}"
+        );
+        game.world.shutdown();
+    }
+
+    // Drowned summoned in mid-air over water plans on its first tick instead
+    // of taking the 15-tick failed-search penalty.
+    let dir = TestWorld(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+    let mut game = open_game(&dir.0);
+    game.world.set_difficulty(Difficulty::Normal);
+    game.world.set_day_time(18_000);
+    game.world.step_time_and_weather();
+    load(&mut game, ChunkPos { x: 0, z: 0 });
+    for x in 0..16 {
+        for z in 2..=14 {
+            game.world.set_block(BlockPos::new(x, 75, z), block::STONE);
+            for y in 76..=79 {
+                game.world.set_block(BlockPos::new(x, y, z), block::WATER);
+            }
+            for y in 80..=90 {
+                game.world.set_block(BlockPos::new(x, y, z), block::AIR);
+            }
+        }
+    }
+    let target = game
+        .summon(
+            "minecraft:villager",
+            [11.5, 77.0, 8.5],
+            Compound::new().with("NoAI", true),
+        )
+        .unwrap();
+    let drowned = game
+        .summon("minecraft:drowned", [3.5, 84.0, 8.5], Compound::new())
+        .unwrap();
+    game.entities.mob_mut(drowned).goal_target = game.entities.mob(target).id;
+    game.rng = crate::rng::Rng::seeded(42);
+    game.world.tick();
+    game.tick_entities();
+    game.sweep_entities();
+    assert!(
+        game.entities.mob(drowned).has_path(),
+        "drowned over water should plan a route on tick 1 instead of failing"
+    );
     game.world.shutdown();
 }

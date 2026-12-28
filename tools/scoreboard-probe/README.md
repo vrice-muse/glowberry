@@ -51,6 +51,9 @@ tools/run-java.sh tools/scoreboard-probe/ScoreboardProbe.java "$ref" execute
 GLOWBERRY_EXECUTE_TRACE="$ref/vanilla.tsv" cargo test -p glowberry-server --lib execute_
 ```
 
+`functions`, `data` and `entities` instead of `execute` record only the command trees
+of those groups at each permission level, for the [data pack probe](../datapack-probe/README.md).
+
 The fixture waits for the plot to tick before summoning the pigs. It records
 each command, every success flag and integer result delivered by vanilla,
 feedback, entity positions and command storage. A failed terminal test reports
@@ -67,9 +70,8 @@ and vehicles with AI disabled.
 The replay checks root, named and list compound filters and compares command
 storage after both matching and mismatched writes. It reads the same entity
 snapshots for the frame and age queries as it does for `if data`, since
-Glowberry lacks `data get`. The replay records explicit differences for foxes
-and allays, which Glowberry cannot summon, and unsupported live stores for
-`Fuse` on cows and `Invulnerable` on pigs.
+Glowberry lacks `data get`. The replay records explicit differences for
+unsupported live stores: `Fuse` on cows and `Invulnerable` on pigs.
 
 The replay reads the cows' health, position, yaw and
 vertical speed, furnace timer, placed block and storage compound from the trace.
@@ -86,6 +88,18 @@ Run `tools/azbot/run-e2e.sh execute <server> <bot>` on a fresh flat survival wor
 The operator checks that each pig has exactly one tagged cow a block above it,
 that a terminal count reaches the scoreboard and that a tagged chicken summoned in
 the Nether from the overworld is nearby after the dimension change.
+
+The `ticks` mode records the trees of `/tick`, `/stopwatch`, `/random`, `/time` and
+`/version` for the [admin probe](../admin-probe/README.md#tick-control-stopwatches-and-random-numbers).
+The `functions` mode records the trees of `/function`, `/return` and `/schedule`
+at each permission level for the
+[data pack probe](../datapack-probe/README.md#functions). `data` does the same for
+`/data`, `/clear` and `/item`.
+
+The `locations` mode records the `/forceload`, `/locate` and `/spreadplayers`
+trees at each permission level and the point of interest behind every block
+state. The [admin probe](../admin-probe/README.md#forced-chunks-searches-and-spreads)
+replays them.
 
 ## World borders
 
@@ -134,3 +148,91 @@ outside it and checks every block of the replacement frame and opening.
 Run `tools/azbot/run-e2e.sh border <server> <bot>` to check an operator in a
 fresh survival world. The bot tries to walk through the border, teleports
 outside it to take damage and rejoins during a timed shrink after a restart.
+
+## Time and `data get entity`
+
+Use a fresh directory outside the checkout:
+
+```sh
+tools/run-java.sh tools/scoreboard-probe/ScoreboardProbe.java "$ref" time-data
+GLOWBERRY_TIME_DATA_TRACE="$ref/vanilla.tsv" cargo test -p glowberry-server --lib time_and_data_get_match_vanilla
+```
+
+The `time-data` fixture records wire `ClientboundSystemChatPacket` bodies,
+plain feedback and command outcomes for `/time set` (ticks, units, named
+markers and already-at-value failures), `/time add`, `/time query` (`day`,
+`time`, `gametime`) and `data get entity` on players and non-player entities
+(no path, path, scaled path, missing path, multiple matches and selector
+errors). Keep the recording and world outside version control.
+
+## World clocks and timelines
+
+Use a fresh directory outside the checkout and run both phases against it:
+
+```sh
+tools/run-java.sh tools/scoreboard-probe/ScoreboardProbe.java "$ref" time-clocks
+tools/run-java.sh tools/scoreboard-probe/ScoreboardProbe.java "$ref" time-clocks-restart
+GLOWBERRY_TIME_CLOCKS_TRACE="$ref" cargo test -p glowberry-server --lib time_clocks_match_vanilla
+```
+
+The `time-clocks` fixture isolates the `/time` command tree at all five
+permission levels and records feedback packets, outcomes, `SetTime` packets,
+sky darkening and daylight detectors across `set` (ticks and markers), `add`,
+`query` (`time`, `gametime`, timelines and `repetition`), `pause`, `resume`,
+`rate`, `of <clock>`, `gamerule advance_time`, the Nether
+(`commands.time.no_default_clock`) and the End (`minecraft:the_end`). It saves
+non-default rate, pause and partial-tick state to `world_clocks.dat`, and
+`time-clocks-restart` reopens the same world to verify persistence across a
+restart. Keep the recording and world outside version control.
+
+## Skipping the night
+
+Use a fresh directory outside the checkout:
+
+```sh
+tools/run-java.sh tools/scoreboard-probe/ScoreboardProbe.java "$ref" sleep-clock
+GLOWBERRY_SLEEP_CLOCK_TRACE="$ref/vanilla.tsv" cargo test -p glowberry-server --lib skipping_the_night_matches_vanilla_clock
+```
+
+The `sleep-clock` fixture puts one player to bed and runs whole server ticks
+until they wake, four times: with the clock running, with it paused, with
+`advance_time` off and during a thunderstorm. After each tick it records the
+game time, the overworld clock, sky darkening and the rain and thunder levels,
+and between ticks the complete `SetTime` packets. Joining, travelling to the
+Nether and back and changing the time by command send the current game time.
+The regular sync and the morning clock carry the time at the start of the tick.
+The sync goes out after the tick functions. It follows the server's own tick
+count, so a freeze leaves it at a different point of the game time.
+Keep the recording and world outside version control.
+
+The `edits` mode records the command trees for `/setblock`,
+`/fill`, `/clone`, `/fillbiome` and `/place`. The [admin
+probe](../admin-probe/README.md#world-edits) replays them.
+
+## Command audiences and player victims
+
+Run `tools/replays.sh record "$ref" audiences helmets` and
+`tools/replays.sh run "$ref" audiences helmets`.
+
+The audiences recording puts witness in the Nether at the same coordinates as
+alice in the overworld. Each command runs from the console and as alice.
+The rows give recipients, resolved text, feedback and the command result.
+The selector names the sender and the wildcard score belongs to the reader.
+
+The `feedback` replay checks command trees at all five permission levels,
+the help lines for those roots, completions, errors and results. It compares
+each viewer's particle and sound bytes (apart from the random sound seed),
+then runs commands as a pig and moves one recipient to the Nether.
+Run `tools/replays.sh record "$ref" feedback` and `tools/replays.sh run "$ref" feedback`.
+
+The `locator` replay walks a marker across the limits of block, chunk and
+angle tracking at three view distances, including a walk behind a wall.
+It also checks full text components in command feedback and score packets
+for players, named mobs and made-up score holders.
+
+The helmets recording uses a fresh world for each wearer of an iron helmet.
+Alice deals a lethal hit to witness with inventory kept. The four criteria in
+[helmet.json](helmet.json) check the victim of the hit and kill, the source
+of the damage and the source and direct entity of the killing blow.
+
+The `body` replay records each player tick after `/kill` through the removal of the body. The `deaths` plot of the entity command probe also records what both viewers see.

@@ -11,7 +11,7 @@ Run it with Java 25 and the server jar from `cargo xtask datagen`.
 ```sh
 work="$(mktemp -d /tmp/glowberry-explosion-probe.XXXXXX)"
 tools/run-java.sh tools/explosion-probe/ExplosionProbe.java "$work"
-GLOWBERRY_BLAST_TRACE="$work/respawn-blasts.txt" cargo test -p glowberry-server respawn_blasts_match_vanilla
+GLOWBERRY_BLAST_TRACE="$work/respawn-blasts.txt" cargo test -p glowberry-server --lib respawn_blasts_match_vanilla
 ```
 
 The probe also uses ordinary and straw beds in the Nether and End, and
@@ -25,13 +25,22 @@ It opens no network socket. Keep the temporary world and output outside
 the repository. Rust tests compare against the probe values using the same
 seed and Java random source. Live gameplay uses Glowberry's gameplay RNG.
 
+## Container drops
+
+Run `tools/replays.sh record "$ref" container-drops` and
+`tools/replays.sh run "$ref" container-drops` with an absolute directory
+outside the checkout. The probe disables `block_drops` and compares item
+totals from TNT and mob explosions, Survival mining and Creative mining.
+Only Creative mining returns a filled shulker box. The other containers
+release their contents in all four cases.
+
 ## End crystals and the exit
 
 Use fresh directories outside the checkout for both runs.
 
 ```sh
 tools/run-java.sh tools/explosion-probe/ExplosionProbe.java "$ref/fight" end active
-GLOWBERRY_END_PROBE="$ref/fight" cargo test -p glowberry-server --lib -- game::crystals world::end_exit game::portals::end
+GLOWBERRY_END_PROBE="$ref/fight" cargo test -p glowberry-server --lib -- game::crystals world::dragon_fight game::portals::end
 tools/run-java.sh tools/explosion-probe/ExplosionProbe.java "$ref/torch" end torch
 ```
 
@@ -55,7 +64,7 @@ Three landings measure the fall damage after a burst.
 ```sh
 work="$(mktemp -d)"
 tools/run-java.sh tools/explosion-probe/ExplosionProbe.java "$work" wind
-GLOWBERRY_THROW_TRACE="$work" cargo test -p glowberry-server wind_motion_and_landings_match_vanilla
+GLOWBERRY_THROW_TRACE="$work" cargo test -p glowberry-server --lib wind_motion_and_landings_match_vanilla
 ```
 
 The replay checks the block count with the probe's seed and compares the
@@ -80,4 +89,4 @@ Run `tools/run-java.sh tools/explosion-probe/ExplosionProbe.java "$ref" wither`
 in a fresh directory. The player records the spawn blast and two skulls
 striking obsidian. Replay the flight positions, blast centres, radii and
 surviving blocks with `GLOWBERRY_WITHER_BLASTS="$ref/wither.txt" cargo test -p glowberry-server --lib wither_blasts_match_vanilla`.
-The replay also switches off mob griefing and checks the wall survives.
+A second blue skull hits the wall with mob griefing off. The recording and replay both check that the obsidian survives.

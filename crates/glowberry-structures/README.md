@@ -1,6 +1,6 @@
 # glowberry-structures
 
-Vanilla's structures in the overworld and the Nether: where each one starts,
+Vanilla's structures in all three dimensions: where each one starts,
 the pieces it starts with, and the blocks, block entities and entities those
 pieces place.
 
@@ -30,10 +30,10 @@ pieces place.
 | Ruined portals in the Nether | yes | yes, turned to blackstone, in the lava sea or the caverns |
 | Nether fortresses | yes | yes, with bridges carried down to the ground, blaze spawners, seeded chests, the lava well and nether wart |
 | Bastion remnants, all four kinds | yes | yes, with their weathered blackstone, seeded chests, magma cube spawner, piglins, brutes and hoglins |
-| Structures in the End | no | no |
+| End cities | yes | yes, including bridges, towers, seeded chests, shulkers and ships with a framed elytra |
 
 A structure whose blocks aren't placed never starts in a world
-(`Structures::overworld`, `Structures::nether`). Vanilla takes a saved start as built, so a start
+(`Structures::overworld`, `Structures::nether`, `Structures::end`). Vanilla takes a saved start as built, so a start
 Glowberry couldn't build would leave that structure out for good, even after
 vanilla opened the world. `Structures::with_unbuilt` and
 `Structures::nether_with_unbuilt` work those starts out all the same, for
@@ -65,6 +65,10 @@ checking them against vanilla.
 - **Templates are read on demand.** The structures image indexes templates
   by id and size. It reads connectors for jigsaw starts and blocks, palettes
   and NBT for placement, keeping each checked section for reuse.
+- **Saved structures share the template code.** `saved.rs` reads and writes
+  the `.nbt` files of structure blocks and turns one into a template. It
+  bounds the unpacked file, the size, the palettes, the blocks and the
+  entities before it allocates for them, so a damaged file is refused.
 - **A template settles into the world as vanilla's does.** Blocks that can
   hold water take it from the sea they are set in, then from each other.
   Each block is told about its neighbours and the terrain beside it is told
@@ -124,6 +128,12 @@ checking them against vanilla.
   if its biomes are Nether biomes, and each dimension's `Structures` only
   looks at its own sets. Heights come from the terrain (`Terrain::min_y`,
   `Terrain::top_y`), so a start reads the Nether's 128 generated blocks.
+- **End cities grow out from one roof.** The lowest of four corners
+  sets the entrance height, as for a mansion. Each tower can send bridges
+  out to new houses. The first piece a branch touches in its parent
+  decides whether it fits. A rejected branch still uses its random draws
+  and can take the only ship with it. Only placement loads the blocks.
+  Sentries appear even on Peaceful.
 - **A Nether fossil settles on a cavern floor.** It draws a column and a
   height, sinks to the first ground with air over it and gives up at the
   lava sea. Half of them keep a dried ghast at one edge, drawn from the world
@@ -171,10 +181,12 @@ tools/structure-probe/run.sh rotations > /tmp/probe/rotations.txt
 tools/structure-probe/run.sh rings minecraft:strongholds 42 12345 > /tmp/probe/rings.txt
 tools/structure-probe/run.sh starts 42 -256 -256 255 255 all pieces > /tmp/probe/starts/42.txt
 PROBE_DIMENSION=the_nether tools/structure-probe/run.sh starts 42 -96 -96 95 95 all pieces > /tmp/probe/starts/nether_42.txt
+PROBE_DIMENSION=the_end tools/structure-probe/run.sh starts 42 -256 -256 255 255 all pieces | sed 's/^.*\[STDOUT\]: //' > /tmp/probe/starts/end_42.txt
 tools/structure-probe/places.sh /tmp/probe
 GLOWBERRY_STRUCTURE_PROBE=/tmp/probe cargo test --release -p glowberry-structures
 cargo xtask worlddiff --structures --seed 12345 --center 107,2 --radius 2
 cargo xtask worlddiff --structures --dimension the_nether --seed 42 --center 0,2 --radius 6
+cargo xtask worlddiff --structures --dimension the_end --seed 42 --center 3,-115 --radius 3
 ```
 
 The tests skip without `GLOWBERRY_STRUCTURE_PROBE`. See
@@ -182,31 +194,42 @@ The tests skip without `GLOWBERRY_STRUCTURE_PROBE`. See
 formats and [World generation comparisons](../../docs/worlddiff.md) for the
 second.
 
+On seed 1, saving and loading the pyramid start between each pair of
+chunk placements kept the suspicious sand at (66, 63, 92). The cold ruin
+on seed 3 and warm ruin on seed 5 also kept the same blocks, block entities
+and start records across those saves.
+
 ## Known gaps
 
 - A desert pyramid over ground below y 0 looks for its ground again in
   every chunk, as vanilla's does, but vanilla also fills the buried room
   where the last chunk left it. No desert is that low.
-- Vanilla doesn't save which block of a pyramid's roof holds suspicious
-  sand, so a world saved halfway through a pyramid loses it. Glowberry
-  works it out again from the seed.
 - A template tells the terrain beside it that it has changed, and
   `shape.rs` knows what water, lava, sand, gravel, stairs, wooden fences,
   gates, walls, panes, leaves, grass and doors make of that. Other blocks
-  beside a template keep their states.
+  beside a template keep their states. Templates and trees use the same
+  leaf check. A neighbour one step nearer a log already accounts for the
+  leaf's distance, so that face schedules no tick.
 - The witch, the cat, the villager, the zombie villager and the drowned
   are saved as vanilla saves them and stay encoded until Glowberry has
   those mobs. Unsupported village and outpost mobs are kept in the same way.
   Outposts also set the area where pillagers spawn during play. Glowberry
   has no pillager simulation yet.
-- A spawned mob's attribute bonuses come partly from a random no seed
-  reaches, so none is saved: vanilla loads the mob without them. A
-  drowned is made up as Normal difficulty would in a chunk nobody has
+- A mansion mob, elder guardian, drowned or its mount saves the follow
+  range bonus from the level's random. A drowned's knockback resistance
+  and reinforcement chance vary even with the same draws from the level
+  and are left at their defaults. A drowned is made up as Normal
+  difficulty would in a chunk nobody has
   lived in; only Hard could also let it pick up loot there.
-- Ocean ruin records are updated by chunks within one chunk of the start.
-  A small ruin two chunks away settles at the right height during placement
-  and keeps its original height in the saved record. Vanilla looks for the
-  ruin's ground again in each decorated chunk.
+- When the start is outside the nine chunks lent to decoration or is
+  already complete and unloaded, the chunk containing each small ruin's
+  origin saves four integers per layer in `glowberry:ruin_heights` (start
+  coordinates, piece index and height). The IO thread updates the start
+  in either save order. Loading it after an interrupted save recovers
+  heights from up to three chunks away and marks the start for saving.
+  Vanilla checks the ground again in each decorated chunk. If later work
+  changes the ground under a distant piece that crosses a chunk edge, its
+  final recorded height can still differ.
 - Where two biomes are equally near a cell's climate, vanilla keeps
   whichever its thread found last, so a Nether fossil whose biome check
   lands on such a cell can start in one world and not the other. One of
@@ -223,12 +246,14 @@ second.
   the seed 42 swamp portal at chunk `(-19, 11)` matches all 720 block states
   in its box, its saved start, its references and its chest seed.
 - An ancient city's pieces match the placement replays, including sculk
-  grown by its jigsaw features. In a full world, the surrounding deep
+  grown by its jigsaw features. The server checks marked veins against
+  [neighbouring blocks](../../docs/worlddiff.md#growth-across-chunk-edges)
+  when it finishes a chunk. In a full world, the surrounding deep
   dark also grows sculk across the city's rooms and walls. The seed 42
   comparison still finds sculk differences inside the piece boxes.
-- Trial spawners and vaults keep their vanilla configuration on disk.
-  Glowberry does not run their gameplay yet.
+- Trial spawners and vaults keep their vanilla configuration on disk. The
+  server runs them from that saved data.
 - Ocean monuments save their elder guardians. Glowberry has no guardian
   simulation or monument-specific natural spawning during play.
-- Mansion vindicators, evokers and allays save as entity data until
-  Glowberry supports those mobs.
+- Mansion vindicators, evokers and allays load from the entity data saved
+  with their rooms.

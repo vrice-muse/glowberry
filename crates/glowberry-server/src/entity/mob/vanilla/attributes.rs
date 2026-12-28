@@ -11,6 +11,8 @@ impl Mob {
         Some(match name {
             "minecraft:max_health" => f64::from(ty.max_health),
             "minecraft:movement_speed" => ty.speed,
+            // Nothing without a will looks for anybody.
+            "minecraft:follow_range" if ty.hooks.lifeless => return None,
             "minecraft:follow_range" => ty.follow_range,
             "minecraft:knockback_resistance" => ty.hooks.knockback_resistance,
             "minecraft:armor" => ty.hostile.as_ref().map_or(0., |h| f64::from(h.armour)),
@@ -24,7 +26,7 @@ impl Mob {
             "minecraft:camera_distance" => {
                 ty.attribute_base(Attribute::CameraDistance).unwrap_or(4.)
             }
-            "minecraft:step_height" => self.step_height(),
+            "minecraft:step_height" => self.base_step_height(),
             "minecraft:jump_strength" => mount.map_or(0.42_f32 as f64, mounts::Kind::jump),
             "minecraft:fall_damage_multiplier" => {
                 if mount.is_some() {
@@ -33,13 +35,9 @@ impl Mob {
                     1.
                 }
             }
-            "minecraft:safe_fall_distance" => {
-                if mount.is_some() {
-                    6.
-                } else {
-                    3.
-                }
-            }
+            "minecraft:safe_fall_distance" => ty
+                .attribute_base(Attribute::SafeFallDistance)
+                .unwrap_or(if mount.is_some() { 6. } else { 3. }),
             "minecraft:tempt_range" => ty.attribute_base(Attribute::TemptRange)?,
             "minecraft:spawn_reinforcements" => {
                 ty.attribute_base(Attribute::SpawnReinforcements)?
@@ -64,7 +62,11 @@ impl Mob {
         })
     }
 
-    pub(in crate::entity::mob) fn step_height(&self) -> f64 {
+    pub(crate) fn step_height(&self) -> f64 {
+        self.attribute("minecraft:step_height", self.base_step_height())
+    }
+
+    fn base_step_height(&self) -> f64 {
         if let Some(height) = self.ty.attribute_base(Attribute::StepHeight) {
             return height;
         }

@@ -15,16 +15,16 @@ use super::Game;
 use crate::{
     entity::{
         ARROWS, BOBBERS, CLOUDS, CRYSTALS, EYES, Entities, FALLING_BLOCKS, FIREBALLS, ICE_BALLS,
-        ITEMS, LARGE_FIREBALLS, ORBS, Slot, TNT, WIND_CHARGES,
-        item::{DroppedItem, SyncState, THROWN_DELAY},
+        ITEMS, LARGE_FIREBALLS, ORBS, PROPS, Slot, TNT, WIND_CHARGES,
+        item::{DroppedItem, THROWN_DELAY},
         mob::Mob,
+        riding::Vehicle,
     },
     rng::Rng,
     world::chunk::ChunkPos,
 };
 
 /// Items are tracked to players within 6 chunks, as in vanilla.
-const TRACKING_RANGE: f64 = 96.0;
 /// Positions closer than this to what viewers have aren't worth sending.
 pub(super) const MIN_MOVE_SQ: f64 = 7.629_394_5e-6;
 
@@ -46,10 +46,17 @@ fn toss_velocity(rng: &mut Rng, yaw: f32, pitch: f32) -> [f64; 3] {
 
 impl Game {
     pub(super) fn tick_item(&mut self, slot: Slot) {
-        if let Some((moved, bubbles)) = self.entities.move_item(slot, &self.world, &mut self.rng) {
-            self.bubble_particles(bubbles);
+        let before = self.entities.item(slot).pos;
+        if let Some(drift) = self.entities.move_item(slot, &self.world, &mut self.rng) {
+            if drift.splashed {
+                self.body_splashes(slot);
+            }
+            if drift.landed {
+                self.body_lands(slot, before);
+            }
+            self.bubble_particles(drift.bubbles);
             self.item_inside_hopper(slot);
-            self.entities.finish_item_tick(slot, moved);
+            self.entities.finish_item_tick(slot, drift.moved);
             self.tick_item_cauldron(slot);
         }
     }
@@ -88,7 +95,11 @@ impl Game {
         entity.age = age;
         entity.pickup_delay = pickup_delay;
         entity.thrower = thrower;
-        self.entities.add_item(entity);
+        let slot = self.entities.add_item(entity);
+        // An immediate pickup can remove the item before the next tracking pass.
+        if pickup_delay == 0 {
+            self.pair_visible(slot, id, self.shared.config.entity_broadcast_range.get());
+        }
     }
 
     /// A player lets go of a stack: thrown ahead from their eyes, or, when
@@ -215,107 +226,48 @@ impl Game {
 
     /// Pair newly visible entities once, then broadcast their changes.
     pub(super) fn sync_entities(&mut self) {
-        for player in &mut self.players {
+        let percentage = self.shared.config.entity_broadcast_range.get();
+        for index in 0..self.players.len() {
             let mut gone = Vec::new();
             let entities = &self.entities;
-            let player_view = &*player;
+            let player_view = &self.players[index];
             for &id in &player_view.tracking {
                 if !entities
                     .by_id(id)
-                    .is_some_and(|slot| visible(entities, slot, player_view))
+                    .is_some_and(|slot| visible(entities, slot, player_view, percentage))
                     && !entities
                         .links
                         .knot(id)
-                        .is_some_and(|k| super::leads::knot_visible(k, player_view))
+                        .is_some_and(|k| super::leads::knot_visible(k, player_view, percentage))
                 {
                     gone.push(id);
                 }
             }
             if !gone.is_empty() {
-                for id in &gone {
-                    player.tracking.remove(id);
+                // Pickups and merges can happen after the mount's turn.
+                for &id in &gone {
+                    if self.entities.links.has_root_riders()
+                        && let Some(slot) = self.entities.by_id(id)
+                        && self.entities.removed(slot)
+                    {
+                        self.release_root(slot);
+                    }
+                    self.players[index].tracking.remove(&id);
                 }
+                let player = &mut self.players[index];
                 player.remove_untracked_bars();
                 player.send(&play::RemoveEntities(&gone));
             }
         }
 
-        self.sync_knots();
+        self.sync_knots(percentage);
         for index in 0..self.entities.len() {
             let slot = self.entities.at(index);
-            let (id, _, _) = self.entities.identity(slot);
-            let mut pairing_packets = None;
-            let entities = &self.entities;
-            let mut has_viewers = false;
-            for player in &mut self.players {
-                if player.tracking.contains(&id) {
-                    has_viewers = true;
-                } else if visible(entities, slot, player) && player.out.can_send_bulk() {
-                    has_viewers = true;
-                    player.tracking.insert(id);
-                    if slot.is_mob() && entities.mob(slot).ty.hooks.boss_bar.is_some() {
-                        player.bossbars.push((id, entities.mob(slot).uuid));
-                    }
-                    let packets = pairing_packets.get_or_insert_with(|| match slot.pool() {
-                        ITEMS => pairing(entities.item(slot), self.item_entity_type)
-                            .into_iter()
-                            .collect(),
-                        ORBS => entities
-                            .orb(slot)
-                            .pairing(self.orb_entity_type)
-                            .into_iter()
-                            .collect(),
-                        ARROWS => super::projectiles::pairing(entities.arrow(slot))
-                            .into_iter()
-                            .collect(),
-                        FALLING_BLOCKS => {
-                            super::falling_blocks::pairing(entities.falling_block(slot))
-                                .into_iter()
-                                .collect()
-                        }
-                        crate::entity::BOATS => super::boats::pairing(entities.boat(slot))
-                            .into_iter()
-                            .collect(),
-                        crate::entity::CARTS => super::carts::pairing(entities.cart(slot))
-                            .into_iter()
-                            .collect(),
-                        TNT => super::tnt::pairing(entities.tnt(slot))
-                            .into_iter()
-                            .collect(),
-                        FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES => {
-                            super::fireballs::pairing(entities.fireball(slot))
-                                .into_iter()
-                                .collect()
-                        }
-                        CLOUDS => super::potions::pairing(entities.cloud(slot))
-                            .into_iter()
-                            .collect(),
-                        BOBBERS => super::fishing::pairing(entities.bobber(slot))
-                            .into_iter()
-                            .collect(),
-                        crate::entity::PAINTINGS => {
-                            super::paintings::pairing(entities.painting(slot))
-                        }
-                        crate::entity::FRAMES => super::frames::pairing(entities.frame(slot)),
-                        CRYSTALS => super::crystals::pairing(entities.crystal(slot)),
-                        crate::entity::FANGS => {
-                            smallvec::smallvec![super::mobs::illager::pair_fangs(
-                                entities.fangs(slot)
-                            )]
-                        }
-                        EYES => super::eyes::pairing(entities.eye(slot))
-                            .into_iter()
-                            .collect(),
-                        _ => super::mobs::pairing(entities.mob(slot)),
-                    });
-                    for packet in packets {
-                        player.send_bytes(packet.clone());
-                    }
-                    if crate::entity::riding::Vehicle::of(slot).is_some() {
-                        super::leads::pair_links(entities, player, id);
-                    }
-                }
+            if slot.pool() == PROPS && self.entities.prop(slot).is_marker() {
+                continue;
             }
+            let (id, _, _) = self.entities.identity(slot);
+            let has_viewers = self.pair_visible(slot, id, percentage);
             match slot.pool() {
                 ITEMS => {
                     for body in changes(self.entities.item_mut(slot)) {
@@ -324,9 +276,12 @@ impl Game {
                 }
                 ORBS
                 | CRYSTALS
-                | crate::entity::FANGS
                 | crate::entity::FRAMES
-                | crate::entity::PAINTINGS => {}
+                | crate::entity::PAINTINGS
+                | crate::entity::CUSHIONS => {}
+                crate::entity::FANGS | crate::entity::OMINOUS_ITEMS => {
+                    self.sync_stationary(slot, has_viewers);
+                }
                 ARROWS => self.sync_arrow(slot, has_viewers),
                 FALLING_BLOCKS => self.sync_falling_block(slot, has_viewers),
                 crate::entity::BOATS => self.sync_boat(slot, has_viewers),
@@ -338,9 +293,62 @@ impl Game {
                 CLOUDS => self.sync_cloud(slot, has_viewers),
                 BOBBERS => self.sync_bobber(slot, has_viewers),
                 EYES => self.sync_eye(slot, has_viewers),
+                crate::entity::STANDS => self.sync_stand(slot, has_viewers),
+                PROPS => self.sync_prop(slot, has_viewers),
                 _ => self.sync_mob(slot, has_viewers),
             }
         }
+    }
+
+    fn pair_visible(&mut self, slot: Slot, id: i32, percentage: u16) -> bool {
+        let mut pairing_packets = None;
+        let kinds = [self.item_entity_type, self.orb_entity_type];
+        let entities = &self.entities;
+        let (_, _, [x, _, z]) = entities.identity(slot);
+        let mut has_viewers = false;
+        for player in &mut self.players {
+            if player.tracking.contains(&id) {
+                has_viewers = true;
+                continue;
+            }
+            // Even a rider's extended range stops at the viewer's radius.
+            // Skip the sent chunk lookup for distant players.
+            let [px, _, pz] = player.position;
+            let radius = f64::from(player.view.radius * 16);
+            if (x - px).powi(2) + (z - pz).powi(2) > radius.powi(2) {
+                continue;
+            }
+            if visible(entities, slot, player, percentage)
+                && player.out.can_send_bulk()
+                && !player.body_gone()
+            {
+                has_viewers = true;
+                player.tracking.insert(id);
+                if slot.is_mob() && entities.mob(slot).ty.hooks.boss_bar.is_some() {
+                    player.bossbars.push((id, entities.mob(slot).uuid));
+                }
+                let packets = pairing_packets
+                    .get_or_insert_with(|| super::edits::introduce(entities, slot, kinds));
+                for packet in packets {
+                    player.send_bytes(packet.clone());
+                }
+                if player.camera == Some(id) {
+                    player.send(&play::SetCamera(id));
+                }
+                if slot.pool() == crate::entity::CARTS
+                    && self.commands.permission(&self.shared, player.uuid) >= 2
+                    && let Some(orders) = super::carts::orders(entities.cart(slot))
+                {
+                    player.send_bytes(orders);
+                }
+                if Vehicle::of(slot).is_some_and(|v| {
+                    !matches!(v, Vehicle::Root(_)) || entities.links.has_root_riders()
+                }) {
+                    super::leads::pair_links(entities, player, id);
+                }
+            }
+        }
+        has_viewers
     }
 
     pub(super) fn broadcast_entity(&self, id: i32, body: Bytes) {
@@ -355,12 +363,25 @@ impl Game {
         for index in 0..self.entities.len() {
             let slot = self.entities.at(index);
             if !Entities::is_mob(slot) {
+                if self.entities.links.has_root_riders() && self.entities.removed(slot) {
+                    self.release_root(slot);
+                }
                 continue;
             }
             let mob = self.entities.mob(slot);
-            if mob.health <= 0.0
-                && mob.death_ticks >= 20
-                && let Some(split) = &mob.ty.hooks.split
+            if mob.health > 0.0 || mob.death_ticks < 20 {
+                continue;
+            }
+            // Riders stay on a body until it goes.
+            self.abandon(slot);
+            let mob = self.entities.mob(slot);
+            if let Some(ridden) = mob.ty.hooks.ridden
+                && self.entities.links.riders(mob.id).next().is_some()
+            {
+                ridden(self, slot, false);
+            }
+            let mob = self.entities.mob(slot);
+            if let Some(split) = &mob.ty.hooks.split
                 && let Some(ty) = self.world.mob_registry().get(mob.type_id)
             {
                 for index in 0..(split.count)(mob, &mut self.rng) {
@@ -383,10 +404,12 @@ impl Game {
         if gone.is_empty() {
             return;
         }
+        self.world.close_ears(gone);
         for player in &mut self.players {
             // A removed vehicle leaves its passenger at the last seat position.
             if player.controls.vehicle != 0 && gone.contains(&player.controls.vehicle) {
                 player.controls = Default::default();
+                player.send_teleport(player.position, [0.; 2], super::riding::KEEP_ALL);
             }
             if player.bobber.is_some_and(|id| gone.contains(&id.get())) {
                 player.bobber = None;
@@ -404,57 +427,137 @@ impl Game {
     }
 }
 
-fn visible(entities: &Entities, slot: Slot, player: &super::Player) -> bool {
-    let range = f64::from((player.view.radius - 1) * 16);
-    let (_, _, [x, _, z]) = entities.identity(slot);
-    if !player.chunks.sent.contains(&ChunkPos::containing(x, z)) {
+/// How far away players hear of each kind of entity, in blocks, before
+/// `entity-broadcast-range-percentage`. `None` for what is never shown.
+fn tracking_range(entities: &Entities, slot: Slot) -> Option<f64> {
+    use crate::entity::*;
+    Some(match slot.pool() {
+        ITEMS | ORBS | FANGS => 96.,
+        LARGE_FIREBALLS if entities.fireball(slot).guided() => 128.,
+        ARROWS | FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES | BOBBERS | EYES => 64.,
+        CRYSTALS => 256.,
+        CARTS | OMINOUS_ITEMS => 128.,
+        FALLING_BLOCKS | FRAMES | PAINTINGS | CUSHIONS | BOATS | TNT | CLOUDS | STANDS => 160.,
+        PROPS if entities.prop(slot).is_marker() => return None,
+        PROPS => 160.,
+        _ => entities.mob(slot).ty.tracking_range,
+    })
+}
+
+pub(super) const PLAYER_RANGE: f64 = 512.;
+
+/// How far a vehicle is heard of for the sake of whoever is on it, at any
+/// height. Players count for the most.
+fn riders_range(entities: &Entities, vehicle: i32) -> f64 {
+    let ranges = entities.links.riders(vehicle).map(|id| {
+        let own = match entities.by_id(id) {
+            Some(slot) => tracking_range(entities, slot).unwrap_or(0.),
+            None => PLAYER_RANGE,
+        };
+        own.max(riders_range(entities, id))
+    });
+    ranges.fold(0., f64::max)
+}
+
+pub(super) fn broadcast_range(range: f64, percentage: u16) -> f64 {
+    (range * f64::from(percentage) / 100.).floor()
+}
+
+/// Whether something heard of from this far away reaches a player, at
+/// `entity-broadcast-range-percentage` and within their view.
+pub(super) fn in_range(
+    player: &super::Player,
+    [x, _, z]: [f64; 3],
+    range: f64,
+    percentage: u16,
+) -> bool {
+    let range = broadcast_range(range, percentage).min(f64::from(player.view.radius * 16));
+    let [px, _, pz] = player.position;
+    (x - px).powi(2) + (z - pz).powi(2) <= range.powi(2)
+}
+
+/// Whether a player should have this entity: in a chunk they have, inside
+/// their view and near enough for its kind or a rider's. A display's own
+/// view range is for the client to go by.
+pub(super) fn visible(
+    entities: &Entities,
+    slot: Slot,
+    player: &super::Player,
+    percentage: u16,
+) -> bool {
+    let (id, _, pos) = entities.identity(slot);
+    let [x, _, z] = pos;
+    if player.body_gone()
+        || !player.chunks.sent.contains(&ChunkPos::containing(x, z))
+        || entities.removed(slot)
+    {
         return false;
     }
+    // The client resolves a fishing line's owner when it receives the spawn.
+    if slot.pool() == BOBBERS {
+        let owner = entities.bobber(slot).owner;
+        if owner != player.entity_id && !player.peers.contains(&owner) {
+            return false;
+        }
+    }
+    tracking_range(entities, slot).is_some_and(|range| {
+        in_range(player, pos, range, percentage)
+            || entities.links.may_have_riders(slot)
+                && in_range(player, pos, riders_range(entities, id), percentage)
+    })
+}
+
+/// What a player needs when an entity comes into view.
+pub(super) fn pairing_of(
+    entities: &Entities,
+    slot: Slot,
+    [item, orb]: [i32; 2],
+) -> smallvec::SmallVec<[Bytes; 3]> {
     match slot.pool() {
-        ITEMS => {
-            let [px, _, pz] = player.position;
-            !entities.item(slot).removed
-                && (x - px).powi(2) + (z - pz).powi(2) <= range.min(TRACKING_RANGE).powi(2)
-        }
-        ORBS => entities.orb(slot).count > 0 && entities.orb(slot).visible(player),
-        ARROWS => super::projectiles::visible(entities.arrow(slot), player, range),
-        FALLING_BLOCKS => {
-            super::falling_blocks::visible(entities.falling_block(slot), player, range)
-        }
-        CRYSTALS => {
-            !entities.removed(slot)
-                && (x - player.position[0]).abs() <= range.min(256.0)
-                && (z - player.position[2]).abs() <= range.min(256.0)
-        }
-        crate::entity::FRAMES | crate::entity::PAINTINGS | crate::entity::BOATS => {
-            !entities.removed(slot)
-                && (x - player.position[0]).abs() <= range.min(160.)
-                && (z - player.position[2]).abs() <= range.min(160.)
-        }
-        crate::entity::CARTS => {
-            !entities.removed(slot)
-                && (x - player.position[0]).abs() <= range.min(128.)
-                && (z - player.position[2]).abs() <= range.min(128.)
-        }
-        TNT => super::tnt::visible(entities.tnt(slot), player, range),
+        ITEMS => pairing(entities.item(slot), item).into_iter().collect(),
+        ORBS => entities.orb(slot).pairing(orb).into_iter().collect(),
+        ARROWS => super::projectiles::pairing(entities.arrow(slot))
+            .into_iter()
+            .collect(),
+        FALLING_BLOCKS => super::falling_blocks::pairing(entities.falling_block(slot))
+            .into_iter()
+            .collect(),
+        crate::entity::BOATS => super::boats::pairing(entities.boat(slot))
+            .into_iter()
+            .collect(),
+        crate::entity::CARTS => super::carts::pairing(entities.cart(slot))
+            .into_iter()
+            .collect(),
+        TNT => super::tnt::pairing(entities.tnt(slot))
+            .into_iter()
+            .collect(),
         FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES => {
-            super::fireballs::visible(entities.fireball(slot), player, range)
+            super::fireballs::pairing(entities.fireball(slot))
+                .into_iter()
+                .collect()
         }
-        CLOUDS => {
-            let cloud = entities.cloud(slot);
-            !cloud.removed
-                && (cloud.pos[0] - player.position[0]).abs() <= range.min(160.0)
-                && (cloud.pos[2] - player.position[2]).abs() <= range.min(160.0)
-        }
-        BOBBERS => super::fishing::visible(entities.bobber(slot), player, range),
+        CLOUDS => super::potions::pairing(entities.cloud(slot))
+            .into_iter()
+            .collect(),
+        BOBBERS => super::fishing::pairing(entities.bobber(slot))
+            .into_iter()
+            .collect(),
+        crate::entity::PAINTINGS => super::paintings::pairing(entities.painting(slot)),
+        crate::entity::FRAMES => super::frames::pairing(entities.frame(slot)),
+        crate::entity::CUSHIONS => super::cushions::pairing(entities.cushion(slot)),
+        crate::entity::STANDS => super::stands::pairing(entities.stand(slot)),
+        PROPS => super::props::pairing(entities.prop(slot)),
+        CRYSTALS => super::crystals::pairing(entities.crystal(slot)),
         crate::entity::FANGS => {
-            let f = entities.fangs(slot);
-            !entities.removed(slot)
-                && (f.pos[0] - player.position[0]).abs() <= range.min(96.)
-                && (f.pos[2] - player.position[2]).abs() <= range.min(96.)
+            smallvec::smallvec![super::mobs::illager::pair_fangs(entities.fangs(slot))]
         }
-        EYES => super::eyes::visible(entities.eye(slot), player, range),
-        _ => entities.mob(slot).visible_from(player.position, range),
+        crate::entity::OMINOUS_ITEMS => super::ominous::pairing(entities.ominous_item(slot))
+            .into_iter()
+            .collect(),
+        EYES => super::eyes::pairing(entities.eye(slot))
+            .into_iter()
+            .collect(),
+        _ => super::mobs::pairing(entities.mob(slot)),
     }
 }
 
@@ -524,7 +627,7 @@ fn changes(item: &mut DroppedItem) -> Vec<Bytes> {
                 item.on_ground,
             ))
         } else if send_position {
-            Some(match relative_move(sync, item.pos) {
+            Some(match relative_move(sync.base, item.pos) {
                 Some(delta) => encode(&play::MoveEntityPos {
                     entity_id: item.id,
                     delta: play::PositionDelta::Linear(delta),
@@ -562,13 +665,63 @@ pub(super) fn velocity_changed(sent: [f64; 3], velocity: [f64; 3]) -> bool {
 }
 
 /// The move from what viewers have, in vanilla's 1/4096 block steps, if it fits.
-fn relative_move(sync: &SyncState, pos: [f64; 3]) -> Option<[i16; 3]> {
+fn relative_move(sent: [f64; 3], pos: [f64; 3]) -> Option<[i16; 3]> {
     let step = |v: f64| (v * 4096.0).round() as i64;
     let mut delta = [0i16; 3];
     for i in 0..3 {
-        delta[i] = i16::try_from(step(pos[i]) - step(sync.base[i])).ok()?;
+        let steps = step(pos[i]).checked_sub(step(sent[i]))?;
+        delta[i] = i16::try_from(steps).ok()?;
     }
     Some(delta)
+}
+
+/// The packet that takes viewers from `sent` to where an entity is now, if
+/// they'd notice. `jump` sends the place itself whatever the distance.
+pub(super) fn step_packet(
+    entity_id: i32,
+    [sent, pos]: [[f64; 3]; 2],
+    [yaw, pitch, head_yaw]: [f32; 3],
+    turned: bool,
+    on_ground: bool,
+    jump: bool,
+) -> Option<Bytes> {
+    let (Some(delta), false) = (relative_move(sent, pos), jump) else {
+        return Some(encode(&play::EntityPositionSync {
+            entity_id,
+            path: play::PositionPath::Linear(pos),
+            yaw,
+            pitch,
+            head_yaw,
+            on_ground,
+        }));
+    };
+    let delta = play::PositionDelta::Linear(delta);
+    Some(match (moved(sent, pos), turned) {
+        (true, true) => encode(&play::MoveEntityPosRot {
+            entity_id,
+            delta,
+            yaw,
+            pitch,
+            on_ground,
+        }),
+        (true, false) => encode(&play::MoveEntityPos {
+            entity_id,
+            delta,
+            on_ground,
+        }),
+        (false, true) => encode(&play::MoveEntityRot {
+            entity_id,
+            yaw,
+            pitch,
+            on_ground,
+        }),
+        (false, false) => return None,
+    })
+}
+
+/// Whether an entity has gone far enough to be worth a packet.
+pub(super) fn moved(from: [f64; 3], to: [f64; 3]) -> bool {
+    super::mobs::distance_squared(from, to) >= MIN_MOVE_SQ
 }
 
 pub(super) fn position_sync(
@@ -595,6 +748,21 @@ mod tests {
 
     use super::*;
     use crate::rng::Rng;
+
+    #[test]
+    fn a_step_too_far_to_measure_is_sent_as_a_place() {
+        let far = [8.0, -1.0e40, 8.0];
+        assert_eq!(relative_move([8.0, 80.0, 8.0], far), None);
+        assert_eq!(relative_move(far, [8.0, 80.0, 8.0]), None);
+        assert_eq!(
+            relative_move([8.0; 3], [8.0, 9.0, 7.5]),
+            Some([0, 4096, -2048])
+        );
+        let packet = step_packet(1, [[8.0, 80.0, 8.0], far], [0.0; 3], false, false, false);
+        let mut id = BytesMut::new();
+        id.put_varint(play::EntityPositionSync::ID);
+        assert!(packet.unwrap().starts_with(&id));
+    }
 
     #[test]
     fn item_pairing_omits_default_flags_and_stack_updates_contain_only_the_stack() {

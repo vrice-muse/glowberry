@@ -5,6 +5,7 @@ pub(super) mod flight;
 
 use super::*;
 use glowberry_anvil::Difficulty;
+use glowberry_protocol::packets::play::ENTITY_NO_GRAVITY;
 
 pub const NAME: &str = "minecraft:bee";
 pub const NECTAR: u8 = 8;
@@ -12,6 +13,13 @@ pub const STUNG: u8 = 4;
 pub const ROLLING: u8 = 2;
 const HOME: u8 = 16;
 const FLOWER: u8 = 32;
+/// The stages of an angry bee's attack, one at a time. The bee takes its
+/// target on a tick that can't start the attack, waits for a check, then
+/// attacks. Clients are never sent these bits and they are never saved.
+pub const ATTACK_TAKEN: u8 = 64;
+pub const ATTACK_WAITING: u8 = 128;
+pub const ATTACKING: u8 = 1;
+pub const ATTACK: u8 = ATTACK_TAKEN | ATTACK_WAITING | ATTACKING;
 
 pub(super) static BEE: MobType = MobType {
     attributes: &[
@@ -43,7 +51,6 @@ pub(super) static BEE: MobType = MobType {
     tempt_item: None,
     tracking_range: 160.0,
     riding: &Riding::ANIMAL,
-    fall_damage: false,
     descent_scale: None,
     appearance: None,
     voice: None,
@@ -52,20 +59,36 @@ pub(super) static BEE: MobType = MobType {
         ambient: "",
         hurt: "minecraft:entity.bee.hurt",
         death: "minecraft:entity.bee.death",
-        step: "",
+        ..MobSounds::SILENT
     },
     hooks: MobHooks {
+        alights: true,
+        comfort: Some(Comfort::Anywhere),
+        neutral: Some(NeutralAnger {
+            on_clear: Some(|mob| {
+                set(mob, ROLLING, false);
+                set_attack(mob, 0);
+            }),
+            on_hit: Some(crate::game::Game::bee_hurt_by),
+            on_activate: Some(crate::game::Game::bee_anger_activated),
+            alert_pack: Some(crate::game::Game::alert_bees),
+            sync_metadata: true,
+            keeps_route: true,
+            ..NeutralAnger::DEFAULT
+        }),
         flight: Some(FlightGoal::Pollinate),
+        wingbeat: Some(Wingbeat::Timed(|mob| mob.ticks.is_multiple_of(2))),
         melee_kind: DamageKind::Sting,
         metadata: Some(|mob, values| {
+            // It falls until its first flight, which its viewers have to hear of.
+            if mob.flags.no_gravity() && !values.iter().any(|(id, _)| *id == ENTITY_NO_GRAVITY) {
+                values.push((ENTITY_NO_GRAVITY, EntityData::Bool(true)));
+            }
             values.push((
                 18,
                 EntityData::Byte(mob.state[0] & (NECTAR | STUNG | ROLLING)),
             ));
-            values.push((
-                19,
-                EntityData::VarLong(nether::anger(mob).map_or(-1, |(_, end)| end)),
-            ));
+            values.push((19, EntityData::VarLong(anger(mob).map_or(-1, |a| a.until))));
         }),
         read_field: Some(read),
         write_fields: Some(write),
@@ -85,6 +108,11 @@ pub fn has(mob: &Mob, mask: u8) -> bool {
 pub fn set(mob: &mut Mob, mask: u8, value: bool) {
     mob.sync.dirty |= has(mob, mask) != value;
     mob.state[0] = (mob.state[0] & !mask) | if value { mask } else { 0 };
+}
+
+/// Moves a bee's attack to one of the `ATTACK` stages, or ends it with 0.
+pub fn set_attack(mob: &mut Mob, stage: u8) {
+    mob.state[0] = mob.state[0] & !ATTACK | stage;
 }
 
 #[derive(Clone, Default)]

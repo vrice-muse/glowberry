@@ -12,7 +12,7 @@ pub(super) const SILVERFISH: MobType = MobType {
     height: 0.3_f32 as f64,
     eye_height: 0.13_f32 as f64,
     speed: 0.25,
-    navigation: &navigation::FARM_GROUND,
+    navigation: &navigation::WILD_GROUND,
     follow_range: 16.0,
     panic_speed: 0.0,
     tempt_speed: 0.0,
@@ -22,13 +22,13 @@ pub(super) const SILVERFISH: MobType = MobType {
     food: None,
     tempt_item: None,
     tracking_range: 128.0,
-    fall_damage: true,
     descent_scale: None,
     appearance: None,
     voice: None,
     initial_state: [0; 5],
-    sounds: &sounds!("silverfish"),
+    sounds: &sounds!("silverfish", HUSHED),
     hooks: MobHooks {
+        lit_spawner: true,
         stroll_speed: Some(1.),
         ..MobHooks::DEFAULT
     },
@@ -37,8 +37,9 @@ pub(super) const SILVERFISH: MobType = MobType {
 pub(super) const ENDERMITE: MobType = MobType {
     translation: "entity.minecraft.endermite",
     hostile: Some(hostile(2., 3)),
-    sounds: &sounds!("endermite"),
+    sounds: &sounds!("endermite", HUSHED),
     hooks: MobHooks {
+        lit_spawner: true,
         read_field: Some(|mob, key, tag| {
             if key != "Lifetime" {
                 return false;
@@ -71,6 +72,7 @@ pub(super) const fn hostile(damage: f32, experience: i32) -> Hostile {
             search_interval: 5,
             unseen_updates: 30,
             disguise: None,
+            min_range: 0.,
         },
         despawn: Despawn::MONSTER,
         melee: Some(Melee {
@@ -82,7 +84,6 @@ pub(super) const fn hostile(damage: f32, experience: i32) -> Hostile {
         }),
         ranged: None,
         burns_in_daylight: false,
-        water_breathing: false,
         baby: None,
         armour: 0.0,
         experience,

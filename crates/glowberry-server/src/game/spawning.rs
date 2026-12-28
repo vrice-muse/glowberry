@@ -24,18 +24,20 @@ use crate::{
     entity::{
         intersects,
         mob::{
-            BABY_AGE, Mob, NaturalSpawn, RegisteredMob, Swimmer,
+            BABY_AGE, Comfort, Mob, NaturalSpawn, RegisteredMob, Swimmer,
             vanilla::{aquatic, cube, frostbite},
         },
         physics,
     },
-    world::{ChunkHasher, chunk::ChunkPos},
+    world::{ChunkHasher, World, chunk::ChunkPos},
 };
 
 const RANGE: f64 = 128.0;
 const CAP_RADIUS: i32 = 8;
 const FULL_CAP_AREA: u32 = (2 * CAP_RADIUS + 1).pow(2) as u32;
 const CREATURE_INTERVAL: i64 = 400;
+/// Animals take to any ground this bright, and monsters to none.
+const COMFORTABLE_LIGHT: u8 = 12;
 
 fn global_cap(category: Category, area: usize) -> u32 {
     category.cap() * area as u32 / FULL_CAP_AREA
@@ -57,6 +59,82 @@ impl Anchor {
 
     fn ticks(self, chunk: ChunkPos, simulation: u32) -> bool {
         self.centre.x.abs_diff(chunk.x) < simulation && self.centre.z.abs_diff(chunk.z) < simulation
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AnchorOrder {
+    Unsorted,
+    X,
+    Z,
+}
+
+impl AnchorOrder {
+    fn prepare(anchors: &mut [Anchor]) -> Self {
+        // For small groups a linear scan costs less than two binary searches.
+        if anchors.len() < 32 {
+            return Self::Unsorted;
+        }
+        let mut min = anchors[0].centre;
+        let mut max = min;
+        for anchor in &*anchors {
+            let p = anchor.centre;
+            min.x = min.x.min(p.x);
+            min.z = min.z.min(p.z);
+            max.x = max.x.max(p.x);
+            max.z = max.z.max(p.z);
+        }
+        let (x, z) = (max.x.abs_diff(min.x), max.z.abs_diff(min.z));
+        if x.max(z) <= 2 * CAP_RADIUS as u32 {
+            return Self::Unsorted;
+        }
+        if x >= z {
+            anchors.sort_unstable_by_key(|a| a.centre.x);
+            Self::X
+        } else {
+            anchors.sort_unstable_by_key(|a| a.centre.z);
+            Self::Z
+        }
+    }
+
+    fn nearby(self, anchors: &[Anchor], chunk: ChunkPos) -> Option<Nearby> {
+        // A player just inside the circle can be eight chunks away on either
+        // side. Keep both endpoints and test the exact distance below.
+        let bounds = |key: fn(ChunkPos) -> i32| {
+            let c = key(chunk);
+            let start = anchors.partition_point(|a| key(a.centre) < c - CAP_RADIUS);
+            let len = anchors[start..].partition_point(|a| key(a.centre) <= c + CAP_RADIUS);
+            start..start + len
+        };
+        let mut range = match self {
+            Self::Unsorted => 0..anchors.len(),
+            Self::X => bounds(|p| p.x),
+            Self::Z => bounds(|p| p.z),
+        };
+        let first = range.find(|&i| anchors[i].in_range(chunk))?;
+        Some(Nearby {
+            chunk,
+            first,
+            end: range.end,
+        })
+    }
+}
+
+// The first matching player is often enough for every category. Only look
+// for another when that player's cap is full.
+struct Nearby {
+    chunk: ChunkPos,
+    first: usize,
+    end: usize,
+}
+
+impl Nearby {
+    fn open(&self, anchors: &[Anchor], category: Category) -> bool {
+        let open = |anchor: &Anchor| anchor.counts[category as usize] < category.cap();
+        open(&anchors[self.first])
+            || anchors[self.first + 1..self.end]
+                .iter()
+                .any(|a| open(a) && a.in_range(self.chunk))
     }
 }
 
@@ -159,10 +237,11 @@ impl Cycle {
         }
     }
 
+    #[cfg(test)]
     fn local_open(&self, chunk: ChunkPos, category: Category) -> bool {
-        self.anchors.iter().any(|anchor| {
-            anchor.in_range(chunk) && anchor.counts[category as usize] < category.cap()
-        })
+        AnchorOrder::Unsorted
+            .nearby(&self.anchors, chunk)
+            .is_some_and(|nearby| nearby.open(&self.anchors, category))
     }
 
     fn count_local(&mut self, chunk: ChunkPos, category: usize, count: u32) {
@@ -223,12 +302,38 @@ impl Game {
         at: [f64; 3],
         yaw: f32,
     ) -> crate::entity::Slot {
+        self.spawn_grouped(ty, at, yaw, setup::Group::default())
+    }
+
+    /// A mob from a block's spawner, set up as `spawn_from_id` does.
+    pub(super) fn spawn_from_spawner(
+        &mut self,
+        ty: RegisteredMob,
+        at: [f64; 3],
+        yaw: f32,
+    ) -> crate::entity::Slot {
+        let mut group = setup::Group::default();
+        group.from_spawner = true;
+        self.spawn_grouped(ty, at, yaw, group)
+    }
+
+    fn spawn_grouped(
+        &mut self,
+        ty: RegisteredMob,
+        at: [f64; 3],
+        yaw: f32,
+        mut group: setup::Group,
+    ) -> crate::entity::Slot {
+        let (at, yaw) = ty
+            .hooks()
+            .anchored
+            .map_or((at, yaw), |anchor| ((anchor.snap)(at), 0.));
         let mut mob = Mob::new(ty, crate::host::uuid().as_u128(), at);
         mob.id = self.next_entity_id;
         mob.yaw = yaw;
         mob.head_yaw = yaw;
         let biome = self.world.biome(at.map(|v| v.floor() as i32));
-        setup::Group::default().place(
+        group.place(
             &mut SpawnWorld {
                 terrain: &self.world,
                 entities: &mut self.entities,
@@ -276,7 +381,7 @@ impl Game {
 
     pub(super) fn spawn_local_cat(&mut self, pos: BlockPos, hut: bool) {
         use crate::entity::mob::vanilla::companions::CAT;
-        use glowberry_data::{EntityTypeId, SyncedRegistry};
+        use glowberry_data::EntityTypeId;
         let Some(ty) = self
             .world
             .mob_registry()
@@ -339,24 +444,13 @@ impl Game {
         if physics::is_stuck(&self.world, &cat.bbox()) {
             return;
         }
-        cat.set_generated(
-            self.world.biome([x, y, z]),
-            0,
-            self.world.difficulty(),
-            &mut FeatureRandom::new(uuid as i64),
-        );
-        if let Some(variants) = SyncedRegistry::get("minecraft:cat_variant") {
-            let full_moon = self.world.day_time().div_euclid(24000).rem_euclid(8) == 0;
-            let mut seen = 0;
-            for (i, name) in variants.entries.iter().enumerate() {
-                if full_moon || *name != "minecraft:all_black" {
-                    seen += 1;
-                    if self.rng.below(seen) == 0 {
-                        cat.variant = i as u8;
-                    }
-                }
-            }
-        }
+        let difficulty = self.world.difficulty();
+        let mut random = FeatureRandom::new(uuid as i64);
+        self.world.with_spot([x, y, z], |spot| {
+            cat.set_generated(spot, 0, difficulty, &mut random);
+            // Its hook takes it for the cat of a hut.
+            cat.settle_look(spot, |count| random.below(count as i32) as u32);
+        });
         cat.id = self.next_entity_id;
         self.next_entity_id += 1;
         self.entities.add_mob(cat, self.world.mob_registry());
@@ -385,7 +479,7 @@ impl Game {
                 entity_chunks: &self.entity_chunks,
             },
             &self.players,
-            u32::from(self.shared.config.simulation_distance),
+            u32::from(self.shared.config.simulation_distance.get()),
         );
     }
 }
@@ -465,11 +559,17 @@ impl Cycle {
     ) {
         let shade = current_shade(world.terrain);
         let spawn = world.terrain.spawn().pos.map(|axis| f64::from(axis) + 0.5);
+        // Only the anchors may move. The cap set and shuffled chunks determine RNG order.
+        let order = AnchorOrder::prepare(&mut self.anchors);
         for i in 0..self.candidates.len() {
             let chunk = self.candidates[i];
+            // A pack can change counts, but the players stay put throughout this pass.
+            let Some(nearby) = order.nearby(&self.anchors, chunk) else {
+                continue;
+            };
             for category in Category::ALL {
                 let index = category as usize;
-                if total[index] >= caps[index] || !self.local_open(chunk, category) {
+                if total[index] >= caps[index] || !nearby.open(&self.anchors, category) {
                     continue;
                 }
                 let added = self.try_chunk(world, chunk, category, shade, spawn, simulation);
@@ -567,6 +667,10 @@ impl Cycle {
                             .and_then(|ty| Some((entry, ty, ty.natural_spawn()?)));
                         let Some(registered) = registered else {
                             // A skipped type still uses its weighted draw, count and walk.
+                            #[cfg(test)]
+                            if let Some(trace) = &mut self.trace {
+                                trace.push(format!("dormant {}", entry.entity.name()));
+                            }
                             for _ in step..attempts {
                                 walk_step(&mut self.random);
                             }
@@ -618,6 +722,9 @@ impl Cycle {
                     continue;
                 }
                 let yaw = self.random.next_f32() * 360.;
+                if !comforts(world.terrain, pos, ty.comfort(), shade) {
+                    continue;
+                }
                 // Cubes check blocks at their maximum size, but meet other
                 // entities at their initial size, before rolling their size.
                 let area = ty.initial_box(at);
@@ -658,6 +765,25 @@ impl Cycle {
     }
 }
 
+/// Whether a mob that may spawn somewhere is content to.
+pub(super) fn comforts(terrain: &World, pos: BlockPos, comfort: Comfort, shade: u8) -> bool {
+    let below = || terrain.block(BlockPos::new(pos.x, pos.y - 1, pos.z));
+    let bright = || terrain.local_brightness(pos, shade) >= COMFORTABLE_LIGHT;
+    match comfort {
+        Comfort::Anywhere => true,
+        Comfort::Shade => !bright(),
+        Comfort::Light => bright(),
+        Comfort::Home(ground) => below().block() == ground.block() || bright(),
+        Comfort::Canopy => {
+            let ground = below().block();
+            let grass = ground == block::GRASS_BLOCK.block();
+            pos.y >= terrain.sea_level()
+                && (grass || tags::block::LEAVES.contains(ground.0) && bright())
+        }
+        Comfort::Footing => below().is_spawn_ground(),
+    }
+}
+
 impl SpawnWorld<'_> {
     fn can_spawn_in(&self, pos: ChunkPos) -> bool {
         self.terrain.has_entity_chunk(pos)
@@ -685,10 +811,15 @@ impl SpawnWorld<'_> {
                     .light()
                     .level(channel, (pos.x & 15) as usize, pos.y, (pos.z & 15) as usize)
             };
+            let exposed = if matches!(kind, NaturalSpawn::Guardian) {
+                self.exposed_water(pos, self.terrain.sea_level())
+            } else {
+                self.terrain.sees_sky(pos)
+            };
             (
                 level(Channel::Sky),
                 level(Channel::Block),
-                self.terrain.sees_sky(pos),
+                exposed,
                 self.terrain.sea_level(),
             )
         })
@@ -723,6 +854,10 @@ impl SpawnWorld<'_> {
                 );
         }
         let below = self.terrain.block(BlockPos::new(pos.x, pos.y - 1, pos.z));
+        let other_ground = ty.hooks().other_ground.and_then(|(ground, biomes)| {
+            let here = self.terrain.biome([pos.x, pos.y, pos.z]);
+            biomes.contains(here).then_some(ground)
+        });
         let permits_powder_snow = matches!(
             kind,
             NaturalSpawn::Monster {
@@ -732,23 +867,29 @@ impl SpawnWorld<'_> {
         );
         let allows_spawn = |pos| {
             let state = self.terrain.block(pos);
+            let hooks = ty.hooks();
             state.allows_spawn_inside()
+                || (hooks.spawns_in).is_some_and(|tag| tag.contains(state.block().0))
                 || (permits_powder_snow && state == glowberry_data::block::POWDER_SNOW)
         };
         let above = BlockPos::new(pos.x, pos.y + 1, pos.z);
-        if matches!(kind, NaturalSpawn::Submerged { .. }) {
+        if matches!(
+            kind,
+            NaturalSpawn::Submerged { .. } | NaturalSpawn::Guardian
+        ) {
             if !below.data().fluid.is_water()
                 || !self.terrain.block(pos).data().fluid.is_water()
                 || self.terrain.block(above).blocks_spawn_column()
             {
                 return false;
             }
-        } else {
+        } else if !ty.hooks().spawns_anywhere {
+            let special = other_ground.is_some_and(|tag| tag.contains(below.block().0));
             // The baked ground check uses zombies. Ocelots and parrots can
             // also stand on leaves if the species' floor rule below allows it.
             let leaf_ground = matches!(kind, NaturalSpawn::Ocelot | NaturalSpawn::Animal { .. })
                 && tags::block::LEAVES.contains(below.block().0);
-            if !(ty.has_spawn_ground(below) || leaf_ground)
+            if !(ty.has_spawn_ground(below) || leaf_ground || special)
                 || !allows_spawn(pos)
                 || !allows_spawn(above)
             {
@@ -763,12 +904,17 @@ impl SpawnWorld<'_> {
                         || tags::block::LEAVES.contains(below.block().0))
             }
             NaturalSpawn::Animal { ground_tag } => {
-                if !ground_tag.contains(below.block().0) {
+                if !other_ground.unwrap_or(ground_tag).contains(below.block().0)
+                    || (ty.hooks().beach && !on_beach(pos.y, self.terrain.sea_level()))
+                {
                     return false;
                 }
-                // Animal placement uses raw light even at midnight.
                 let (sky, block, _, _) = environment();
-                sky.max(block) > 8
+                animal_light_allows(sky, block)
+            }
+            NaturalSpawn::Guardian => {
+                self.terrain.difficulty() != Difficulty::Peaceful
+                    && (random.below(20) == 0 || !environment().2)
             }
             NaturalSpawn::AnyLightMonster => true,
             NaturalSpawn::Outpost => patrol::light_allows(self.terrain.block_light(pos)),
@@ -813,6 +959,23 @@ impl SpawnWorld<'_> {
         }
     }
 
+    // Water attenuates skylight. Check the sky at sea level, then look for a
+    // non-liquid light-blocking roof between there and the spawn.
+    fn exposed_water(&self, pos: BlockPos, sea_level: i32) -> bool {
+        if pos.y >= sea_level {
+            return self.terrain.sees_sky(pos);
+        }
+        self.terrain
+            .sees_sky(BlockPos::new(pos.x, sea_level, pos.z))
+            && (pos.y + 1..sea_level).all(|y| {
+                let state = self.terrain.block(BlockPos::new(pos.x, y, pos.z)).data();
+                state.light_block == 0
+                    || state.block == block::WATER.block()
+                    || state.block == block::BUBBLE_COLUMN.block()
+                    || state.block == block::LAVA.block()
+            })
+    }
+
     fn sees_sky_above_powder_snow(&self, mut pos: BlockPos) -> bool {
         use glowberry_data::block::POWDER_SNOW;
         while self.terrain.block(BlockPos::new(pos.x, pos.y + 1, pos.z)) == POWDER_SNOW {
@@ -841,7 +1004,7 @@ fn drowned_roll(biome: u16, height: i32, random: &mut CarverRandom) -> bool {
     }
 }
 
-fn water_spawn(
+pub(super) fn water_spawn(
     species: &Swimmer,
     relative_y: i32,
     [below, at, above]: [glowberry_data::BlockState; 3],
@@ -945,6 +1108,33 @@ impl LightDraws for crate::rng::Rng {
     }
 }
 
+/// Minimum raw light level (`max(sky, block)`) that allows natural animal
+/// spawning, animal spawners and chunk population.
+pub(crate) const ANIMAL_MIN_LIGHT: u8 = 9;
+
+/// Animal placement uses raw sky and block light (before sky darkening), so
+/// midnight under an open sky still counts as bright.
+pub(crate) fn animal_light_allows(sky: u8, block: u8) -> bool {
+    sky.max(block) >= ANIMAL_MIN_LIGHT
+}
+
+/// Turtles come up no more than three blocks above the sea.
+pub(crate) fn on_beach(y: i32, sea_level: i32) -> bool {
+    y < sea_level + 4
+}
+
+/// Floor tag and raw-light check for [`NaturalSpawn::Animal`], used by monster
+/// spawners (natural spawning checks the floor tag separately and calls
+/// [`animal_light_allows`]).
+pub(crate) fn animal_allows(
+    ground_tag: glowberry_data::TagKey,
+    below: glowberry_data::BlockState,
+    sky: u8,
+    block: u8,
+) -> bool {
+    ground_tag.contains(below.block().0) && animal_light_allows(sky, block)
+}
+
 /// The dimension's block light limit and range of light levels a monster
 /// can spawn in.
 pub(super) fn monster_light_rule(dimension: crate::world::Dimension) -> (u8, u8, u8) {
@@ -989,9 +1179,13 @@ pub(super) fn current_shade(world: &crate::world::World) -> u8 {
 }
 
 pub(super) fn sky_darken(time: i64, rain: f32, thunder: f32) -> u8 {
+    let sky = daylight(time, spawns::overworld_sky_light());
+    crate::world::sky::darken_light(sky, rain, thunder)
+}
+
+pub(super) fn daylight(time: i64, frames: &[(i64, f32)]) -> f32 {
     const DAY: i64 = 24_000;
     let time = time.rem_euclid(DAY);
-    let frames = spawns::overworld_sky_light();
     let (first_tick, dawn) = frames[0];
     let (last_tick, night) = frames[frames.len() - 1];
     let time = if time < first_tick { time + DAY } else { time };
@@ -1002,8 +1196,7 @@ pub(super) fn sky_darken(time: i64, rain: f32, thunder: f32) -> u8 {
             [pair[0], pair[1]]
         });
     let progress = (time - from) as f32 / (to - from) as f32;
-    let sky = start + (end - start) * progress;
-    crate::world::sky::darken_light(sky, rain, thunder)
+    start + (end - start) * progress
 }
 
 fn walk_step(random: &mut CarverRandom) -> [i32; 2] {
@@ -1095,5 +1288,49 @@ impl Game {
     }
 }
 
+#[test]
+fn nearby_caps_match_a_full_scan_as_counts_change() {
+    for swap in [false, true] {
+        let mut anchors = (0..64)
+            .map(|i| {
+                let x = f64::from((i * 23 % 64 - 32) * 80) + 7.75;
+                let z = f64::from(i % 3 * 16 - 24);
+                let (x, z) = if swap { (z, x) } else { (x, z) };
+                Anchor {
+                    at: [x, 64.0, z],
+                    centre: ChunkPos::containing(x, z),
+                    counts: [0; Category::ALL.len()],
+                }
+            })
+            .collect::<Vec<_>>();
+        let order = AnchorOrder::prepare(&mut anchors);
+        for x in -170..=170 {
+            let chunk = if swap {
+                ChunkPos { x: -1, z: x }
+            } else {
+                ChunkPos { x, z: -1 }
+            };
+            let nearby = order.nearby(&anchors, chunk);
+            let category = Category::Monster;
+            let index = category as usize;
+            for anchor in &mut anchors {
+                anchor.counts[index] = 0;
+            }
+            loop {
+                let expected = anchors
+                    .iter()
+                    .position(|a| a.in_range(chunk) && a.counts[index] < category.cap());
+                assert_eq!(
+                    nearby.as_ref().is_some_and(|n| n.open(&anchors, category)),
+                    expected.is_some(),
+                    "{chunk:?}"
+                );
+                let Some(i) = expected else { break };
+                anchors[i].counts[index] = category.cap();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

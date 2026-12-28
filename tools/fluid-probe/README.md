@@ -92,7 +92,7 @@ an Adventure player filling a glass bottle from a water source.
 ```sh
 work="$(mktemp -d)"
 tools/fluid-probe/run.sh "$work"
-GLOWBERRY_BOTTLE_TRACE="$work/bottles.txt" cargo test -p glowberry-server bottles_match_vanilla
+GLOWBERRY_BOTTLE_TRACE="$work/bottles.txt" cargo test -p glowberry-server --lib bottles_match_vanilla
 ```
 
 ## Aquatic buckets
@@ -103,3 +103,98 @@ An item name in these layouts tells the probe to empty that bucket.
 Each case compares block states and the order of pending fluid ticks for
 20 ticks. The [mob probe](../mob-probe/README.md#aquatic-mobs) checks the
 animal and its item components separately.
+
+## Surface heights
+
+`SurfaceProbe.java` records what happens near the top of a block of fluid.
+Eyes and feet stand at heights around the open surface (8/9 of a block for a
+source) with water, flowing water, a waterlogged slab, air, ice, stone or lava
+overhead. Items, orbs, arrows, tridents, snowballs, carts and boats start at
+five heights and drift for 20 ticks. The last rows list every block state that
+closes the gap above a source for a pair of eyes.
+
+```sh
+work="$(mktemp -d)"
+tools/run-java.sh tools/fluid-probe/SurfaceProbe.java "$work"
+GLOWBERRY_SURFACE_TRACE="$work/surface.txt" cargo test -p glowberry-server --lib matches_vanilla_surface_trace
+```
+
+A block with the same fluid above it is full. Eyes also count as under water in
+the top ninth of a source below a block with a solid underside, such as ice.
+Feet, items and vehicles there are above the surface.
+
+A swimmer stops when the body no longer reaches water by 0.001 blocks.
+Honey closes the gap for eyes. A boat entering water settles at the surface
+only if there is room for its hull, so it keeps falling under ice.
+The replay skips the path of a shot that starts inside a slab.
+
+## Streams
+
+`StreamProbe.java` records what moving water and lava do to everything that
+can drift. Each ride puts one entity in a scene and notes its position,
+velocity, footing and fall distance every tick, with the packets a viewer gets.
+
+```sh
+work="$(mktemp -d)"
+tools/run-java.sh tools/fluid-probe/StreamProbe.java "$work" all
+GLOWBERRY_STREAM_TRACE="$work/streams.txt" cargo test -p glowberry-server --lib streams_match_vanilla
+```
+
+Recording one part at a time is quicker. Give each its own directory, then point
+`GLOWBERRY_STREAM_TRACE` at the folder that holds them.
+
+| Part | Covers |
+| --- | --- |
+| `cells` | The flow in random cells, which blocks hold a stream in or guide it, first contact and the edge of an unloaded chunk |
+| `water`, `lava` | Every level, corners, falls, meeting streams, sources, slivers, ice, honey and soul sand |
+| `mobs` | Every entity type, walking and swimming against a stream, crossing a river, and an item stream, sorter, bubble lift and flush farm |
+| `control` | The walking and swimming scenes on their own |
+| `floors` | Sliding on soul sand, honey and ice, dry and in either fluid |
+| `dives` | Bodies thrown past, through and into scattered water, for what breaks a fall |
+| `stands` | An armour stand wherever the other parts put a pig |
+| `nether` | Fast lava |
+| `idle` | Mobs without AI in either fluid, some of which get it back halfway |
+| `bounces` | Falling and sliding on slime and beds, and past the sides and underside of honey |
+| `carts` | Carts thrown in and out of scattered water and lava |
+| `bubbles` | Bodies thrown past and through bubble columns, corners included |
+| `resting` | What a viewer is sent about items and TNT with little happening to them |
+
+The replay checks where a body goes. In `resting` it also checks which packets
+go out. `skip` in `game/tests/streams.rs` lists what it leaves out and why,
+such as mobs that swim or fly by rules recorded elsewhere. Mobs crossing the
+river paddle at random, so those only have to end up within three quarters of a
+block of vanilla's.
+
+## Rivers
+
+`RiverProbe.java` records which way mobs go when there is water or lava about,
+and which of them float in it, for every mob and its young.
+
+```sh
+work="$(mktemp -d)"
+tools/run-java.sh tools/fluid-probe/RiverProbe.java "$work" all
+GLOWBERRY_RIVER_TRACE="$work/rivers.txt" cargo test -p glowberry-server --lib rivers_match_vanilla
+```
+
+`all` takes a long time. Name a part instead, and add `0/3`, `1/3` and `2/3` to
+share its scenes between three servers. Give each a directory of its own and
+point `GLOWBERRY_RIVER_TRACE` at the folder that holds them.
+
+| Part | Covers |
+| --- | --- |
+| `costs` | What each mob makes of every kind of ground, its step height and its range |
+| `cells` | How random cells look to a planner and where it can go from them |
+| `shore` | The same for frogs, turtles, axolotls and drowned, which plan on land and in water |
+| `far` | Goals near the end of a mob's range and beyond it |
+| `aloft` | Routes that start in mid air |
+| `routes` | Whole routes round and over rivers of several widths, depths and detours, with and without a bridge, and among random ponds |
+| `crossings` | How long mobs take to get over and how high they are on the way |
+| `floats`, `shallows` | How high each mob settles in still, flowing and shallow water and lava |
+| `breath` | The air and health of every mob held under water for 440 ticks |
+
+A missing cost means the usual one, including both fire costs for shulkers.
+Costs, cells, routes and breath repeat exactly and have to match exactly, apart
+from the route in `KNOWN` and the mobs in `RESTLESS`. A warden and a silverfish
+can leave before a run ends. The replay names those and fails for any other.
+Paddling is chance, so `crossings`, `floats` and `shallows` compare means over
+their seeds, within four standard errors.

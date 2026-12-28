@@ -24,10 +24,62 @@ use crate::{
 };
 
 impl ComponentType {
+    /// Reports the missing holder to commands. Saved stacks keep the original
+    /// component until its pack is available again.
+    pub fn missing_entry(self, tag: &Tag) -> Option<String> {
+        let missing = |registry: &str, name: &str| {
+            registry_id(registry, name).is_none().then(|| {
+                let prefix = if name.contains(':') { "" } else { "minecraft:" };
+                format!("Failed to get element {prefix}{name} from registry {registry}")
+            })
+        };
+        match self.name() {
+            "minecraft:trim" => {
+                let trim = tag.as_compound()?;
+                missing("minecraft:trim_material", trim.str("material")?)
+                    .or_else(|| missing("minecraft:trim_pattern", trim.str("pattern")?))
+            }
+            "minecraft:banner_patterns" => tag.as_list()?.iter().find_map(|layer| {
+                missing(
+                    "minecraft:banner_pattern",
+                    layer.as_compound()?.str("pattern")?,
+                )
+            }),
+            "minecraft:enchantments" | "minecraft:stored_enchantments" => tag
+                .as_compound()?
+                .iter()
+                .find_map(|(name, _)| missing("minecraft:enchantment", name)),
+            _ => missing(self.entry_registry()?.0, tag.as_str()?),
+        }
+    }
+
     /// Newly generated components can omit default fields. Saved stacks instead
     /// keep the original spelling so a load and save round trip is lossless.
     pub fn canonical_nbt(self, tag: &Tag) -> Option<Tag> {
-        component_value(self, &component(self, tag)?)?.to_nbt()
+        let value = component(self, tag)?;
+        self.check(&value).ok()?;
+        component_value(self, &value)?.to_nbt()
+    }
+}
+
+impl ComponentPatch {
+    pub(super) fn cache_block_predicates(&mut self) {
+        for &(ty, ref value) in &self.added {
+            if matches!(ty.name(), "minecraft:can_break" | "minecraft:can_place_on")
+                && let Some(tag) = component_value(ty, value).and_then(|v| v.to_nbt())
+            {
+                self.block_predicates
+                    .get_or_insert_with(Default::default)
+                    .insert(ty.name(), tag);
+            }
+        }
+    }
+
+    /// Borrow the saved predicate without serialising it on every click.
+    pub fn block_predicates(&self, key: &str) -> Option<&Tag> {
+        self.kept
+            .get(key)
+            .or_else(|| self.block_predicates.as_ref()?.get(key))
     }
 }
 
@@ -76,14 +128,15 @@ impl ItemStack {
         let invalid = DecodeError::Invalid;
         let name = nbt.str("id").ok_or(invalid("saved item has no id"))?;
         let item = StaticRegistry::get("minecraft:item")
-            .and_then(|items| items.id_of(name))
+            .and_then(|items| match name.contains(':') {
+                true => items.id_of(name),
+                false => items.id_of(&format!("minecraft:{name}")),
+            })
             .filter(|&id| id != 0)
             .ok_or(invalid("saved item has an unknown id"))?;
-        let count = match nbt.get("count") {
-            None => 1,
-            Some(Tag::Int(count)) if (1..=99).contains(count) => *count,
-            Some(_) => return Err(invalid("saved item count is not an int from 1 to 99")),
-        };
+        // Vanilla takes any other count for one.
+        let count = nbt.int("count").filter(|count| (1..=99).contains(count));
+        let count = count.unwrap_or(1);
         let patch = match nbt.get("components") {
             None => None,
             Some(Tag::Compound(components)) => read_components(components)?,
@@ -134,6 +187,7 @@ fn component(ty: ComponentType, tag: &Tag) -> Option<Component> {
             ))
         }
         "break_sound" => Component::Other(sound(tag)?),
+        "blocks_attacks" => Component::Other(blocks_attacks(tag.as_compound()?)?),
         "enchantable" => Component::Other(ComponentValue::VarInt(tag.as_compound()?.int("value")?)),
         "repairable" => Component::Other(registry_selection(
             tag.as_compound()?.get("items")?,
@@ -248,6 +302,23 @@ fn component(ty: ComponentType, tag: &Tag) -> Option<Component> {
                 V::List(pages)
             })
         }
+        "sign_text_front" | "sign_text_back" => {
+            use ComponentValue as V;
+            let face = tag.as_compound()?;
+            let lines = |value: &Tag| {
+                let lines = value.as_list()?;
+                (lines.len() == 4).then(|| V::Record(lines.iter().cloned().map(V::Nbt).collect()))
+            };
+            Component::Other(V::Record(
+                [
+                    lines(face.get("messages")?)?,
+                    optional(face, "filtered_messages", lines)?,
+                    V::VarInt(super::dye_id(face.str("color").unwrap_or("black"))?),
+                    V::Bool(face.bool("has_glowing_text").unwrap_or(false)),
+                ]
+                .into(),
+            ))
+        }
         "custom_name" | "item_name" => Component::Text(tag.clone()),
         "recipes"
         | "debug_stick_state"
@@ -357,12 +428,6 @@ fn component(ty: ComponentType, tag: &Tag) -> Option<Component> {
                 V::Bool(data.byte("tracked").unwrap_or(1) != 0),
             ])))
         }
-        "painting/variant" => Component::Other(ComponentValue::VarInt(
-            registry_id("minecraft:painting_variant", tag.as_str()?)? + 1,
-        )),
-        "instrument" => Component::Other(ComponentValue::VarInt(
-            registry_id("minecraft:instrument", tag.as_str()?)? + 1,
-        )),
         "ominous_bottle_amplifier" => {
             let level = tag.as_int()?;
             if !(0..=4).contains(&level) {
@@ -407,13 +472,6 @@ fn component(ty: ComponentType, tag: &Tag) -> Option<Component> {
                 .into(),
             ))
         }
-        "block_transformer" => Component::Other(ComponentValue::VarInt(registry_id(
-            glowberry_data::transform::KEY,
-            tag.as_str()?,
-        )?)),
-        "provides_trim_material" => Component::Other(ComponentValue::VarInt(
-            registry_id("minecraft:trim_material", tag.as_str()?)? + 1,
-        )),
         "provides_banner_patterns" => {
             Component::Other(registry_selection(tag, "minecraft:banner_pattern")?)
         }
@@ -430,7 +488,13 @@ fn component(ty: ComponentType, tag: &Tag) -> Option<Component> {
                     })?;
             Component::Other(ComponentValue::VarInt((pattern << 8 | shape) as i32))
         }
-        "dye" | "base_color" | "tropical_fish/base_color" | "tropical_fish/pattern_color" => {
+        "dye"
+        | "base_color"
+        | "tropical_fish/base_color"
+        | "tropical_fish/pattern_color"
+        | "sheep/color"
+        | "shulker/color"
+        | "cushion/color" => {
             Component::Other(ComponentValue::VarInt(super::dye_id(tag.as_str()?)?))
         }
         "charged_projectiles" | "bundle_contents" => Component::Other(ComponentValue::List(
@@ -500,7 +564,11 @@ fn component(ty: ComponentType, tag: &Tag) -> Option<Component> {
                 .position(|rarity| Some(*rarity) == tag.as_str())?;
             Component::Other(ComponentValue::VarInt(rarity as i32))
         }
-        _ => return None,
+        _ => {
+            let (registry, offset) = ty.entry_registry()?;
+            let id = registry_id(registry, tag.as_str()?)?;
+            Component::Other(ComponentValue::VarInt(id + offset))
+        }
     })
 }
 
@@ -514,6 +582,9 @@ fn explosion(tag: &Tag) -> Option<ComponentValue> {
     use ComponentValue as V;
     let saved = tag.as_compound()?;
     let colours = |key| {
+        if let Some(values) = saved.get(key).and_then(Tag::as_int_array) {
+            return Some(V::List(values.iter().copied().map(V::Int).collect()));
+        }
         let values = saved
             .list(key)
             .unwrap_or_default()
@@ -537,7 +608,8 @@ fn explosion(tag: &Tag) -> Option<ComponentValue> {
     ))
 }
 
-fn profile(data: &Compound) -> Option<ComponentValue> {
+/// A player profile as an item or a mannequin sends it. Nothing is looked up.
+pub(crate) fn profile(data: &Compound) -> Option<ComponentValue> {
     use ComponentValue as V;
     let name = optional(data, "name", string)?;
     let id = optional(data, "id", |tag| {
@@ -579,6 +651,11 @@ fn profile(data: &Compound) -> Option<ComponentValue> {
         ]
         .into(),
     ))
+}
+
+/// Whether every layer of a banner names a pattern and a colour.
+pub fn readable_patterns(layers: &[Tag]) -> bool {
+    banner_patterns(layers).is_some()
 }
 
 fn banner_patterns(layers: &[Tag]) -> Option<ComponentValue> {
@@ -698,13 +775,17 @@ fn optional(
 }
 
 fn filterable(tag: &Tag, rich: bool) -> Option<ComponentValue> {
-    let data = tag.as_compound()?;
     let read = |value: &Tag| {
         if rich {
             Some(ComponentValue::Nbt(value.clone()))
         } else {
             string(value)
         }
+    };
+    // Text on its own is short for text with nothing filtered.
+    let Some(data) = tag.as_compound().filter(|data| data.contains("raw")) else {
+        let bare = [read(tag)?, ComponentValue::Optional(None)];
+        return Some(ComponentValue::Record(bare.into()));
     };
     Some(ComponentValue::Record(
         [read(data.get("raw")?)?, optional(data, "filtered", read)?].into(),
@@ -753,6 +834,58 @@ fn registry_selection(tag: &Tag, registry: &str) -> Option<ComponentValue> {
             .iter()
             .map(|tag| Some(V::VarInt(registry_id(registry, tag.as_str()?)?)))
             .collect::<Option<_>>()?,
+    ))
+}
+
+fn blocks_attacks(data: &Compound) -> Option<ComponentValue> {
+    use ComponentValue as V;
+    let float = |n: f32| V::Float(n.to_bits());
+    let types = |tag: &Tag| registry_selection(tag, "minecraft:damage_type");
+    // An omitted list blocks all damage from the front. An empty list blocks none.
+    let reductions = match data.get("damage_reductions") {
+        None => [V::Record(
+            [float(90.), V::Optional(None), float(0.), float(1.)].into(),
+        )]
+        .into(),
+        Some(list) => list
+            .as_list()?
+            .iter()
+            .map(|entry| {
+                let rule = entry.as_compound()?;
+                Some(V::Record(
+                    [
+                        float(rule.float("horizontal_blocking_angle").unwrap_or(90.)),
+                        optional(rule, "type", types)?,
+                        float(rule.float("base")?),
+                        float(rule.float("factor")?),
+                    ]
+                    .into(),
+                ))
+            })
+            .collect::<Option<_>>()?,
+    };
+    let wear = match data.get("item_damage") {
+        None => [1., 0., 1.],
+        Some(tag) => {
+            let cost = tag.as_compound()?;
+            [
+                cost.float("threshold")?,
+                cost.float("base")?,
+                cost.float("factor")?,
+            ]
+        }
+    };
+    Some(V::Record(
+        [
+            float(data.float("block_delay_seconds").unwrap_or(0.)),
+            float(data.float("disable_cooldown_scale").unwrap_or(1.)),
+            V::List(reductions),
+            V::Record(wear.map(float).into()),
+            optional(data, "bypassed_by", types)?,
+            optional(data, "block_sound", sound)?,
+            optional(data, "disabled_sound", sound)?,
+        ]
+        .into(),
     ))
 }
 
@@ -868,6 +1001,13 @@ fn effect_details(saved: &Compound, depth: u8) -> Option<ComponentValue> {
 }
 
 fn registry_id(registry: &str, name: &str) -> Option<i32> {
+    let qualified;
+    let name = if !name.contains(':') {
+        qualified = format!("minecraft:{name}");
+        &qualified
+    } else {
+        name
+    };
     let id = SyncedRegistry::get(registry)
         .map(|r| r.id_of(name))
         .or_else(|| StaticRegistry::get(registry).map(|r| r.id_of(name)))??;

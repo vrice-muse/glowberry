@@ -3,36 +3,15 @@ use super::*;
 pub(super) const UPDATE_INTERVAL: u32 = 3;
 
 fn metadata(cart: &Cart) -> Bytes {
-    let name = cart
-        .data()
-        .and_then(|n| n.get("CustomName"))
-        .cloned()
-        .map(glowberry_protocol::Text::from_nbt);
-    let mut values = SmallVec::<[_; 6]>::new();
-    if let Some(name) = &name {
-        values.push((
-            play::ENTITY_CUSTOM_NAME,
-            EntityData::OptionalText(Some(name)),
-        ));
-        let visible = cart
-            .data()
-            .and_then(|n| n.bool("CustomNameVisible"))
-            .unwrap_or(false);
-        values.push((play::ENTITY_CUSTOM_NAME_VISIBLE, EntityData::Bool(visible)));
-    }
+    let mut values = SmallVec::<[_; 4]>::new();
     values.push((8, EntityData::VarInt(i32::from(cart.hurt_ticks))));
     values.push((
         9,
         EntityData::VarInt(if cart.hurt_reversed { -1 } else { 1 }),
     ));
     values.push((10, EntityData::Float(cart.hurt)));
-    match cart.kind {
-        Kind::Furnace => values.push((13, EntityData::Bool(cart.fuel > 0))),
-        Kind::Command => values.push((
-            13,
-            EntityData::String(cart.data().and_then(|n| n.str("Command")).unwrap_or("")),
-        )),
-        _ => {}
+    if cart.kind == Kind::Furnace {
+        values.push((13, EntityData::Bool(cart.fuel > 0)));
     }
     encode(&play::SetEntityData {
         entity_id: cart.id,
@@ -53,23 +32,56 @@ pub(in crate::game) fn pairing(cart: &Cart) -> SmallVec<[Bytes; 3]> {
         head_yaw: 0.,
         data: 0,
     }));
-    if cart.fuel > 0
-        || cart.kind == Kind::Command
-        || cart.hurt_ticks > 0
-        || cart.data().is_some_and(|n| n.contains("CustomName"))
+    if cart.fuel > 0 || cart.hurt_ticks > 0 || cart.data().is_some_and(|n| n.contains("CustomName"))
     {
         out.push(metadata(cart));
     }
     if cart.fuse >= 0 {
         out.push(encode(&play::EntityEvent {
             entity_id: cart.id,
-            event: 10,
+            event: super::PRIMED,
         }));
     }
     out
 }
 
+/// A command cart's command and what it last said, which the editor reads.
+/// Vanilla sends them to everyone. Here only those who may edit them get
+/// them, so nobody else can read a command.
+pub(in crate::game) fn orders(cart: &Cart) -> Option<Bytes> {
+    if cart.kind != Kind::Command {
+        return None;
+    }
+    let orders = cart.data().map(Orders::read).unwrap_or_default();
+    let output = orders.output.map_or_else(Text::default, Text::from_nbt);
+    Some(encode(&play::SetEntityData {
+        entity_id: cart.id,
+        values: &[
+            (13, EntityData::String(&orders.command)),
+            (14, EntityData::Text(&output)),
+        ],
+    }))
+}
+
 impl Game {
+    /// Sends a command cart's orders to the operators who see it.
+    pub(super) fn show_orders(&self, slot: Slot) {
+        let cart = self.entities.cart(slot);
+        let mut viewers = self
+            .players
+            .iter()
+            .filter(|p| p.tracking.contains(&cart.id))
+            .filter(|p| self.commands.permission(&self.shared, p.uuid) >= 2)
+            .peekable();
+        if viewers.peek().is_some()
+            && let Some(body) = orders(cart)
+        {
+            for viewer in viewers {
+                viewer.send_bytes(body.clone());
+            }
+        }
+    }
+
     pub(in crate::game) fn sync_cart(&mut self, slot: Slot, has_viewers: bool) {
         let improved = self.world.cart_speed_limit().is_some();
         let cart = self.entities.cart_mut(slot);
@@ -83,10 +95,15 @@ impl Game {
             cart.sync.impulse = false;
             return;
         }
-        if !std::mem::take(&mut cart.sync.impulse)
-            && !cart.sync.dirty
-            && cart.age % UPDATE_INTERVAL != 1
-        {
+        // The client follows the seat. Never replay a passenger's path after dismount.
+        let riding = cart.vehicle != 0;
+        if riding {
+            cart.steps.clear();
+            cart.sync.base = cart.pos;
+            cart.sync.velocity = cart.velocity;
+        }
+        let impulse = std::mem::take(&mut cart.sync.impulse);
+        if !impulse && !cart.sync.dirty && cart.age % UPDATE_INTERVAL != 1 {
             return;
         }
         let mut out = SmallVec::<[Bytes; 4]>::new();
@@ -96,8 +113,8 @@ impl Game {
             out.push(metadata(cart));
         }
         let sync = &mut cart.sync;
-        if improved {
-            if cart.steps.is_empty() && refresh {
+        if improved && !riding {
+            if cart.steps.is_empty() && (refresh || impulse) {
                 cart.steps.push(play::CartStep {
                     position: cart.pos,
                     velocity: cart.velocity,
@@ -118,7 +135,7 @@ impl Game {
         } else {
             use super::super::riding::PositionUpdate;
             let turned = cart.rotation.map(play::pack_angle) != sync.rotation.map(play::pack_angle);
-            let update = if refresh || cart.pos != sync.base || turned {
+            let update = if !riding && (refresh || cart.pos != sync.base || turned) {
                 PositionUpdate::Relative
             } else {
                 PositionUpdate::Skip

@@ -15,13 +15,14 @@ use glowberry_protocol::{
     },
 };
 
-use super::{Game, Player};
+use super::{
+    Game, Player,
+    fixtures::{Blow, Force},
+};
+use crate::game::tables::Cast;
 use crate::{
-    block::{BlockWorld, DirectionExt, Effect, flags, relative},
-    block_entity::{
-        BlockEntityData, StorageBlockEntity, StorageKind,
-        furnace::{Furnace, FurnaceKind},
-    },
+    block::{DirectionExt, Effect, flags, relative},
+    block_entity::{BlockEntityData, StorageBlockEntity, StorageKind, furnace::FurnaceKind},
     container::{OpenContainer, container_sound_pos, is_chest_blocked_by, resolve_chest_pair},
     entity::{intersects, physics},
     player_data,
@@ -30,8 +31,79 @@ use crate::{
 pub(super) mod lock;
 
 impl Game {
+    #[cfg(test)]
     pub(super) fn place_container(&mut self, pos: BlockPos, stack: Option<&ItemStack>) {
+        self.furnish_block(pos, stack, false);
+    }
+
+    pub(super) fn furnish_block(
+        &mut self,
+        pos: BlockPos,
+        stack: Option<&ItemStack>,
+        builder: bool,
+    ) {
         let block = self.world.block(pos).block();
+        if self.world.command_block(pos).is_some() {
+            self.furnish_command_block(pos, stack);
+            return;
+        }
+        let Some(ty) = block.data().block_entity_type() else {
+            return;
+        };
+        let rule = self
+            .rules
+            .placement
+            .get(usize::from(ty.0))
+            .copied()
+            .flatten();
+        if stack.is_none()
+            && matches!(rule, Some(crate::block::placed::Placement::Vault))
+            && let Some(BlockEntityData::Unmodelled(nbt)) =
+                self.world.block_entity_mut(pos).map(|e| &mut e.data)
+        {
+            crate::block::placed::vault_defaults(nbt);
+            return;
+        }
+        if stack.is_none()
+            && matches!(rule, Some(crate::block::placed::Placement::Pot))
+            && let Some(sides) = block
+                .as_item()
+                .default_component("minecraft:pot_decorations")
+            && let Some(BlockEntityData::Display(display)) =
+                self.world.block_entity_mut(pos).map(|e| &mut e.data)
+        {
+            display.extra.insert("sherds", super::json_to_nbt(&sides));
+            return;
+        }
+        if let (Some(stack), Some(rule)) = (stack, rule)
+            && let Some(data) = rule.read(self.world.block(pos), pos, stack, builder)
+        {
+            use crate::block_entity::display::Contents;
+            use glowberry_data::property::{HAS_BOOK, HAS_RECORD};
+            let property = match &data {
+                BlockEntityData::Lectern(desk) if !desk.book.is_empty() => Some(HAS_BOOK),
+                BlockEntityData::Display(d) if matches!(&d.contents,Contents::Disc{item,..} if !item.is_empty()) => {
+                    Some(HAS_RECORD)
+                }
+                _ => None,
+            };
+            self.world.set_block_entity(pos, data);
+            if let Some(property) = property {
+                self.edit_blocks(|level| {
+                    let state = level.block(pos);
+                    if let Some(next) = state.with(property, true) {
+                        level.set_block(pos, next, flags::DEFAULT);
+                    }
+                });
+            }
+            // The original neighbour update ran before the inventory was loaded.
+            if block.data().has_analog_output()
+                || matches!(rule, crate::block::placed::Placement::Comparator)
+            {
+                self.edit_blocks(|level| crate::block::redstone::notify_comparators(level, pos));
+            }
+            return;
+        }
         if let Some(kind) = StorageKind::for_block(block) {
             let mut storage = StorageBlockEntity::new(kind);
             if let crate::block_entity::StorageItems::Crafter { triggered, .. } =
@@ -43,77 +115,9 @@ impl Game {
                     .get(glowberry_data::property::TRIGGERED)
                     == Some(true);
             }
-            if let Some(stack) = stack {
-                storage.unpack_item(stack);
-            }
             self.world
                 .set_block_entity(pos, BlockEntityData::Storage(storage));
-            return;
         }
-        let Some(stack) = stack else { return };
-        if block == glowberry_data::block::DECORATED_POT.block() {
-            let Some(BlockEntityData::Display(d)) =
-                self.world.block_entity_mut(pos).map(|be| &mut be.data)
-            else {
-                return;
-            };
-            if let Some(Some(glowberry_protocol::item::Component::Container(slots))) =
-                crate::enchantments::component(stack, "minecraft:container")
-                && let Some(Some(item)) = slots.first()
-            {
-                d.contents = crate::block_entity::display::Contents::Pot(item.clone());
-            }
-            if let Some(sherds) = stack.to_nbt(|_| {}).and_then(|mut nbt| {
-                nbt.compound_mut("components")?
-                    .remove("minecraft:pot_decorations")
-            }) {
-                d.extra.insert("sherds", sherds);
-                self.send_block_entity(pos);
-            }
-            return;
-        }
-        if tags::block::COPPER_GOLEM_STATUES.contains(block.0)
-            && let Some(Some(glowberry_protocol::item::Component::Text(name))) =
-                crate::enchantments::component(stack, "minecraft:custom_name")
-        {
-            self.name_statue(pos, name.clone());
-            return;
-        }
-        if tags::block::BEEHIVES.contains(block.0) {
-            if let Some(bees) = stack
-                .to_nbt(|_| {})
-                .and_then(|mut nbt| nbt.compound_mut("components")?.remove("minecraft:bees"))
-            {
-                let data = super::mobs::bees::hive_data(pos).with("bees", bees);
-                self.world
-                    .set_block_entity(pos, BlockEntityData::from_nbt(Box::new(data)));
-            }
-            return;
-        }
-        let mut metadata = crate::block_entity::container_metadata(stack);
-        if metadata.is_empty() {
-            return;
-        }
-        let entity = if let Some(kind) = FurnaceKind::from_id(block.name()) {
-            let mut furnace = Furnace::new(kind);
-            furnace.extra = metadata;
-            BlockEntityData::Furnace(Box::new(furnace))
-        } else if matches!(
-            block.name(),
-            "minecraft:beacon" | "minecraft:enchanting_table"
-        ) {
-            if block.name() == "minecraft:enchanting_table" {
-                metadata.remove("lock");
-            }
-            metadata.insert("id", block.name());
-            metadata.insert("x", pos.x);
-            metadata.insert("y", pos.y);
-            metadata.insert("z", pos.z);
-            BlockEntityData::from_nbt(Box::new(metadata))
-        } else {
-            return;
-        };
-        self.world.set_block_entity(pos, entity);
     }
 
     /// Locks check the main hand even when the off hand clicked. Check both
@@ -189,15 +193,7 @@ impl Game {
         {
             let player = &mut self.players[index];
             player.next_container_id = player.next_container_id % 100 + 1;
-            player.send(&SystemChat {
-                text: &Text::from_nbt(
-                    Compound::new()
-                        .with("color", "red")
-                        .with("translate", "container.spectatorCantOpen")
-                        .into(),
-                ),
-                overlay: true,
-            });
+            player.refuse_loot();
             return;
         }
         if kind == StorageKind::ShulkerBox
@@ -238,8 +234,16 @@ impl Game {
                             },
                         );
                     }
-                    self.world
-                        .roll_container_loot(at, self.players[index].effects.luck());
+                    let opener = &self.players[index];
+                    let ready = self.world.roll_container_loot(
+                        at,
+                        opener.luck(),
+                        Some(opener.entity_id),
+                        Cast::around(&self.players, &self.entities),
+                    );
+                    if !ready {
+                        return;
+                    }
                     if self.world.waiting_for_map(at) {
                         self.players[index].waiting_chest = Some(pos);
                         return;
@@ -297,7 +301,7 @@ impl Game {
             || player.vitals.is_dead()
             || player.game_mode == GameMode::Spectator
             || !(0..9).contains(&slot)
-            || !menu.still_valid(player.position, &self.world)
+            || !menu.still_valid(&player.actor(), &self.world)
         {
             return;
         }
@@ -356,7 +360,7 @@ impl Game {
             let transition = count == u32::from(opening);
             if kind == StorageKind::ShulkerBox {
                 // A box sends its event before the sound, a chest after it.
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                let mut level = blocks!(self);
                 level.queue_block_event(pos, 1, count.min(255) as u8);
                 if opening
                     && transition
@@ -368,7 +372,16 @@ impl Game {
             if transition && !sounded {
                 let sound = SoundEventId::from_name(if opening { open } else { close }).unwrap();
                 let pitch = 0.9 + self.rng.next_f32() * 0.1;
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                let mut level = blocks!(self);
+                level.emit_game_event(
+                    pos,
+                    if opening {
+                        glowberry_data::game_event::CONTAINER_OPEN
+                    } else {
+                        glowberry_data::game_event::CONTAINER_CLOSE
+                    },
+                    state,
+                );
                 level.emit(Effect::Sound {
                     except: None,
                     sound: Sound {
@@ -387,7 +400,7 @@ impl Game {
             if kind == StorageKind::ShulkerBox {
                 continue;
             }
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             if kind == StorageKind::Barrel {
                 if transition && let Some(updated) = state.with(OPEN, opening) {
                     level.set_block(pos, updated, flags::DEFAULT);
@@ -423,7 +436,7 @@ impl Game {
                 let direction = state.get(FACING).unwrap_or(Direction::Up);
                 let delta = direction.step().map(|d| f64::from(d) * 0.11);
                 for frame in self.entities.push_from_lid(&self.world, &area, delta) {
-                    self.hit_wall_entity(frame, false, true);
+                    self.knock(frame, Blow::of(Force::Shove));
                 }
                 for player in &mut self.players {
                     if player.game_mode == GameMode::Spectator
@@ -449,5 +462,19 @@ impl Game {
             }
         }
         self.world.shulker_lids.retain(|&(_, step)| step > 0);
+    }
+}
+
+impl Player {
+    pub(super) fn refuse_loot(&self) {
+        self.send(&SystemChat {
+            text: &Text::from_nbt(
+                Compound::new()
+                    .with("color", "red")
+                    .with("translate", "container.spectatorCantOpen")
+                    .into(),
+            ),
+            overlay: true,
+        });
     }
 }

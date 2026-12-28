@@ -21,11 +21,15 @@ use glowberry_protocol::{
 };
 
 use super::{
-    ChunkSender, Game, Player, View, effects::Living, projectiles::HitSource, redstone::Present,
+    ChunkSender, Game, Player, View,
+    effects::Living,
+    fixtures::{Blow, Force},
+    projectiles::HitSource,
     send_effects,
 };
+use crate::game::tables::{Cast, Stage, Who};
 use crate::{
-    block::{self, BlockWorld},
+    block::{self, Actor, BlockWorld, DirectionExt},
     block_entity::{BlockEntityData, StorageKind},
     enchantments::{self as enchanting, Context as EnchantContext},
     entity::{item::BLOCK_DROP_DELAY, physics},
@@ -35,11 +39,11 @@ use crate::{
 };
 
 fn attributed_death(key: String, victim: Text, killer: Text, weapon: Option<&ItemStack>) -> Text {
-    if let Some(Some(Component::Text(name))) =
-        weapon.and_then(|stack| enchanting::component(stack, "minecraft:custom_name"))
+    if let Some(stack) = weapon
+        && let Some(Some(Component::Text(_))) =
+            enchanting::component(stack, "minecraft:custom_name")
     {
-        let label = Text::from_nbt(name.clone()).italic();
-        let item = Text::translate("chat.square_brackets", [label.into()]);
+        let item = super::commands::item_display_name(stack);
         return Text::translate(
             format!("{key}.item"),
             [victim.into(), killer.into(), item.into()],
@@ -167,11 +171,17 @@ fn checked_state(state: native::BlockState) -> Option<BlockState> {
 fn mining_wear(tool: &ItemStack, state: BlockState) -> u16 {
     tool.item()
         .tool()
-        .filter(|_| state.block().data().destroy_speed != 0.0)
+        .filter(|data| {
+            if data.wear_except_fire {
+                !tags::block::FIRE.contains(state.block().0)
+            } else {
+                state.block().data().destroy_speed != 0.0
+            }
+        })
         .map_or(0, |data| data.damage_per_block)
 }
 
-pub(super) fn tool_damage(tool: &ItemStack) -> Option<(i32, i32)> {
+pub(crate) fn tool_damage(tool: &ItemStack) -> Option<(i32, i32)> {
     if tool.has_unit_component("minecraft:unbreakable") {
         return None;
     }
@@ -235,7 +245,13 @@ impl Game {
             return false;
         }
         if previous == GameMode::Spectator || mode == GameMode::Spectator {
+            self.release_camera(index);
+            self.views_changed = true;
+            self.cancel_bow(index);
             self.close_open_container(index, true);
+        }
+        if mode == GameMode::Spectator {
+            self.dismount(index);
         }
         let was_sleeping = mode == GameMode::Spectator && self.wake_without_progress(index);
         let player = &mut self.players[index];
@@ -256,7 +272,10 @@ impl Game {
         });
         player.send(&player.abilities());
         let uuid = player.uuid;
-        if crouching != player.crouching() {
+        if crouching != player.crouching()
+            || previous == GameMode::Spectator
+            || mode == GameMode::Spectator
+        {
             self.fit_stance(index);
             self.sync_player_use(index);
         }
@@ -316,24 +335,26 @@ impl Game {
         }
         let mode = self.players[index].game_mode;
         if mode == GameMode::Creative {
-            if !self.destroy_block(index, pos) {
+            if self.debug_stick(index, pos, super::Hand::Main, true)
+                || !self.destroy_block(index, pos)
+            {
                 self.resend_block(index, pos);
             }
             return;
         }
-        if !mode.may_build() {
+        if !self.players[index].can_break(&self.world, pos) {
             self.resend_block(index, pos);
             return;
         }
         let state = self.world.block(pos);
         let air = state.data().is_air();
         if !air {
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
             if state.block().name() == "minecraft:note_block" {
                 self.players[index]
                     .statistics
                     .custom(glowberry_data::custom_stat::PLAY_NOTEBLOCK);
             }
+            let mut level = blocks!(self);
             (self.rules.behaviour(state).attack)(&mut level, pos, state);
             let effects = level.effects;
             self.apply_effects(effects);
@@ -407,12 +428,13 @@ impl Game {
             let state = self.world.block(pos);
             if state.data().is_air() {
                 self.players[index].digging.delayed = None;
-            // Vanilla times this by the tick digging started rather than the
-            // ticks since, so it almost always finishes here.
-            } else if self.advance_cracks(index, state, pos, start) >= 1.0 {
-                self.players[index].digging.delayed = None;
-                if !self.destroy_block(index, pos) {
-                    self.resend_block(index, pos);
+            } else {
+                let spent = self.players[index].digging.ticks.wrapping_sub(start);
+                if self.advance_cracks(index, state, pos, spent) >= 1.0 {
+                    self.players[index].digging.delayed = None;
+                    if !self.destroy_block(index, pos) {
+                        self.resend_block(index, pos);
+                    }
                 }
             }
         } else if digging.active {
@@ -500,23 +522,62 @@ impl Game {
                 .max(player.effects.level("minecraft:conduit_power"))
                 .min(255) as u8,
             mining_fatigue: player.effects.level("minecraft:mining_fatigue").min(255) as u8,
-            ..MiningModifiers::default()
         };
-        let efficiency =
+        let efficiency = player.tuned("minecraft:mining_efficiency", || {
             enchanting::attribute_value(tool, enchanting::MAIN, "minecraft:mining_efficiency", 0.0)
-                as f32;
-        let submerged = if physics::in_water(&self.world, player.eye_position()) {
-            enchanting::attribute_value(
-                player.inventory.slot(5),
-                enchanting::HEAD,
-                "minecraft:submerged_mining_speed",
-                0.2,
-            ) as f32
+        }) as f32;
+        let submerged = if physics::eyes_in_water(&self.world, player.eye_position()) {
+            player.tuned("minecraft:submerged_mining_speed", || {
+                enchanting::attribute_value(
+                    player.inventory.slot(5),
+                    enchanting::HEAD,
+                    "minecraft:submerged_mining_speed",
+                    0.2,
+                )
+            }) as f32
         } else {
             1.0
         };
+        let speed = player.tuned("minecraft:block_break_speed", || 1.0) as f32;
         let tool = (!tool.is_empty()).then(|| tool.item());
         destroy_progress_with_attributes(state.block(), tool, modifiers, efficiency, submerged)
+            * speed
+    }
+
+    /// Breaks the block at `pos` as if it had lost its support, with whatever
+    /// it held. Returns whether there was one.
+    pub(crate) fn demolish(&mut self, pos: BlockPos) -> bool {
+        let state = self.world.block(pos);
+        if state.data().is_air() {
+            return false;
+        }
+        let mut level = blocks!(self);
+        // Its table can ask about what it holds, so that goes first. A
+        // shulker box takes its contents along.
+        loot::shed(&mut level, pos, state);
+        let contents = level
+            .world_mut()
+            .and_then(|world| world.remove_block_entity(pos))
+            .filter(|data| {
+                !matches!(data, BlockEntityData::Storage(held) if held.kind == StorageKind::ShulkerBox)
+            });
+        level.break_unsupported(pos);
+        let mut effects = level.effects;
+        effects
+            .retain(|effect| !matches!(effect, block::Effect::Drops { pos: at, .. } if *at == pos));
+        if let Some(contents) = contents {
+            self.drop_removed_block_entity(pos, state, contents);
+        }
+        self.apply_effects(effects);
+        let drops = self.world.game_rules();
+        if drops.get_bool("minecraft:block_drops", true)
+            && let Some(xp) = self.rules.experience(state.block())
+        {
+            let [least, most] = xp.range;
+            let points = self.rng.between(least.into(), most.into());
+            self.spawn_experience(block_centre(pos), points as i32);
+        }
+        true
     }
 
     pub(super) fn drop_removed_block_entity(
@@ -537,8 +598,13 @@ impl Game {
             }
             BlockEntityData::Lectern(desk) => self.spawn_block_drop(pos, desk.book),
             BlockEntityData::Display(d) => {
-                for stack in d.into_items(&mut self.world) {
+                let playing = d.contents.playing();
+                for stack in d.into_items(pos, &mut self.world) {
                     self.spawn_block_drop(pos, stack);
+                }
+                if playing {
+                    // The jukebox has told of its end. So does the disc.
+                    self.edit_blocks(|level| crate::block::display::stop(level, pos));
                 }
             }
             BlockEntityData::Campfire(fire) => {
@@ -593,25 +659,32 @@ impl Game {
         pos: BlockPos,
         predicted: bool,
     ) -> Option<(BlockState, bool)> {
+        let operator = self.is_builder(index);
         let Game {
             players,
             world,
+            entities,
             rules,
             changes,
             ..
         } = self;
         let player = &players[index];
-        if !player.game_mode.may_build() {
+        if !player.can_break(world, pos) {
             return None;
         }
         let tool = player.inventory.main_hand().clone();
-        let luck = player.effects.luck();
-        let actor = player.actor();
+        let luck = player.luck();
+        let actor = Actor {
+            operator,
+            ..player.actor()
+        };
         // Breaking the block removes its block entity, so take it first to
         // drop what it holds, and put it back if the block stays.
         let metadata = world.block_entity(pos).and_then(|e| e.metadata()).cloned();
+        let saved = loot::saved_block(world, pos);
         let block_entity = world.remove_block_entity(pos);
-        let mut level = BlockWorld::new(world, rules, changes);
+        let mut level = BlockWorld::new(world, rules, changes)
+            .with_entities(super::Present { entities, players });
         let broke = block::player_break(&mut level, &actor, pos, predicted);
         let effects = std::mem::take(&mut level.effects);
         drop(level);
@@ -642,6 +715,14 @@ impl Game {
             (_, None) => {}
         }
         self.apply_effects(effects);
+        if broke.is_none()
+            && !operator
+            && self.players[index].game_mode == GameMode::Creative
+            && self.rules.needs_operator(self.world.block(pos))
+        {
+            // The client took it away, data and all.
+            self.edit_blocks(|level| level.sync_block_entity(pos));
+        }
         let (state, removed) = broke?;
         if removed && super::mobs::nether::piglin_guarded(state.block()) {
             self.anger_piglins_near_player(index, false);
@@ -679,10 +760,24 @@ impl Game {
                 1,
             );
             self.players[index].add_exhaustion(0.005);
+            if !self
+                .world
+                .game_rules()
+                .get_bool("minecraft:block_drops", true)
+            {
+                return broke;
+            }
             if let Some(stack) = hive_drop {
                 self.spawn_block_drop(pos, stack);
                 return broke;
             }
+            let stage = Stage::when(|| {
+                let cast = Cast::around(&self.players, &self.entities);
+                Stage {
+                    block: saved.as_ref(),
+                    ..Stage::new(cast.by(Who::Player(&self.players[index])))
+                }
+            });
             let drops = state.block().loot_owner().map_or_else(Vec::new, |id| {
                 loot::block_sequence(&mut self.world, id, |world, rng| {
                     loot::block_drops(
@@ -695,6 +790,7 @@ impl Game {
                             luck,
                             explosion_radius: None,
                             block_at: &|at| world.block(at),
+                            stage: stage.map(|stage| (world, stage)),
                         },
                         rng,
                     )
@@ -702,29 +798,29 @@ impl Game {
             });
             for stack in drops {
                 let stack = match &shulker {
-                    Some(storage) => storage.pack_shulker(stack),
-                    None => stack,
+                    Some(storage) if !loot::block_replaced(state) => storage.pack_shulker(stack),
+                    _ => stack,
                 };
                 self.spawn_block_drop(pos, stack);
             }
-            if self
-                .world
-                .game_rules()
-                .get_bool("minecraft:block_drops", true)
-                && let Some((min, max)) = ore_experience(state)
-            {
-                let points = self.rng.between(min, max) as f32;
-                let points = enchanting::modify(
-                    &tool,
-                    enchanting::MAIN,
-                    ValueKind::BlockExperience,
-                    points,
-                    EnchantContext {
-                        item: Some(tool.item()),
-                        ..Living::Player(index).enchantment_context(self)
-                    },
-                    Some(&mut self.rng),
-                ) as i32;
+            if let Some(xp) = self.rules.experience(state.block()) {
+                let [least, most] = xp.range;
+                let points = self.rng.between(least.into(), most.into());
+                let points = if xp.affected_by_enchantments {
+                    enchanting::modify(
+                        &tool,
+                        enchanting::MAIN,
+                        ValueKind::BlockExperience,
+                        points as f32,
+                        EnchantContext {
+                            item: Some(tool.item()),
+                            ..Living::Player(index).enchantment_context(self)
+                        },
+                        Some(&mut self.rng),
+                    ) as i32
+                } else {
+                    points as i32
+                };
                 self.spawn_experience(block_centre(pos), points);
             }
         }
@@ -784,6 +880,25 @@ impl Game {
     /// Runs a block's effects: events and sounds to players, scheduled
     /// ticks, and loot from blocks that broke on their own.
     pub(super) fn apply_effects(&mut self, effects: impl IntoIterator<Item = block::Effect>) {
+        self.apply_effects_with(effects, None);
+    }
+
+    /// Runs a block's effects while collecting item drops into `deferred`
+    /// instead of spawning them immediately, keeping freshly broken block
+    /// drops out of an ensuing wind charge burst.
+    pub(super) fn apply_effects_deferring_drops(
+        &mut self,
+        effects: impl IntoIterator<Item = block::Effect>,
+        deferred: &mut Vec<block::Effect>,
+    ) {
+        self.apply_effects_with(effects, Some(deferred));
+    }
+
+    fn apply_effects_with(
+        &mut self,
+        effects: impl IntoIterator<Item = block::Effect>,
+        mut deferred_drops: Option<&mut Vec<block::Effect>>,
+    ) {
         let mut rest = smallvec::SmallVec::<[block::Effect; 4]>::new();
         #[cfg(test)]
         let effects = effects.into_iter().enumerate();
@@ -796,6 +911,9 @@ impl Game {
                 let sent = match &effect {
                     block::Effect::Event { event, .. } => Some(Traced::Level(*event)),
                     block::Effect::Sound { sound, .. } => Some(Traced::Sound(*sound)),
+                    block::Effect::NamedNote { pos, name } => {
+                        Some(Traced::NamedNote(*pos, name.clone()))
+                    }
                     _ => None,
                 };
                 if let Some(sent) = sent {
@@ -809,6 +927,18 @@ impl Game {
                     }
                 }
             }
+            if matches!(
+                effect,
+                block::Effect::DropItem { .. }
+                    | block::Effect::CarvedDrop { .. }
+                    | block::Effect::FaceDrop { .. }
+                    | block::Effect::Drops { .. }
+                    | block::Effect::EntityDrops { .. }
+            ) && let Some(out) = deferred_drops.as_deref_mut()
+            {
+                out.push(effect);
+                continue;
+            }
             match effect {
                 block::Effect::ScheduleTick { pos, block, delay } => {
                     self.world.schedule_block_tick(pos, block, delay);
@@ -817,10 +947,23 @@ impl Game {
                     self.world
                         .schedule_tick(Kind::Fluid, pos, fluid.0, delay, 0);
                 }
+                block::Effect::Shrieked(pos) => self.answer_shriek(pos),
                 block::Effect::DropItem { pos, stack } => self.spawn_block_drop(pos, stack),
+                block::Effect::CarvedDrop { pos, facing, stack } => {
+                    let [dx, _, dz] = facing.step().map(f64::from);
+                    let [x, _, z] = block_centre(pos);
+                    let at = [x + dx * 0.65, f64::from(pos.y) + 0.1, z + dz * 0.65];
+                    // Both horizontal components have positive jitter, even west and north.
+                    let mut push = |dir: f64| dir * 0.05 + self.rng.next_f64() * 0.02;
+                    let velocity = [push(dx), 0.05, push(dz)];
+                    self.spawn_item(at, velocity, stack, 0, None);
+                }
+                block::Effect::FaceDrop { pos, facing, stack } => {
+                    self.spawn_face_drop(pos, facing, stack);
+                }
                 block::Effect::LiftEntities { area } => {
                     for frame in self.entities.lift_above(&area) {
-                        self.hit_wall_entity(frame, false, true);
+                        self.knock(frame, Blow::of(Force::Shove));
                     }
                     for player in &mut self.players {
                         if player.game_mode != GameMode::Spectator
@@ -836,7 +979,8 @@ impl Game {
                         }
                     }
                 }
-                block::Effect::Drops { pos, state } => {
+                block::Effect::Drops { pos, state } | block::Effect::EntityDrops { pos, state } => {
+                    let breaker = matches!(effect, block::Effect::EntityDrops { .. });
                     if !self
                         .world
                         .game_rules()
@@ -852,10 +996,11 @@ impl Game {
                                     pos,
                                     tool: &ItemStack::EMPTY,
                                     metadata: None,
-                                    breaker: false,
+                                    breaker,
                                     luck: 0.0,
                                     explosion_radius: None,
                                     block_at: &|at| world.block(at),
+                                    stage: Stage::block(world, None),
                                 },
                                 rng,
                             )
@@ -904,9 +1049,23 @@ impl Game {
                     }
                 }
                 block::Effect::Dispense { pos, facing, item } => self.dispense(pos, facing, item),
+                block::Effect::Command { pos } => {
+                    send_effects(&self.players, &mut self.rng, rest.drain(..));
+                    self.run_command_block(pos);
+                }
+                block::Effect::Structure { pos } => {
+                    send_effects(&self.players, &mut self.rng, rest.drain(..));
+                    super::commands::structures::pulse(self, pos);
+                }
                 block::Effect::CopperGolem { pos } => self.build_copper_golem(pos),
                 block::Effect::BuildWither { pos } => self.build_wither(pos),
                 block::Effect::BuildDefender { pos } => self.build_defender(pos),
+                block::Effect::Hatch {
+                    pos,
+                    young,
+                    count,
+                    yaw,
+                } => self.hatch(pos, young, count, yaw),
                 block::Effect::UseRespawnBlock { entity_id, pos } => {
                     if let Some(index) = self.players.iter().position(|p| p.entity_id == entity_id)
                     {
@@ -927,7 +1086,7 @@ impl Game {
                     if let Some(player) = self.players.iter_mut().find(|p| p.entity_id == entity_id)
                     {
                         let mut level =
-                            block::BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                            BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
                         block::display::swap(&mut level, pos, &mut player.inventory);
                         let effects = level.effects;
                         self.apply_effects(effects);
@@ -948,6 +1107,17 @@ impl Game {
                     {
                         self.open_menu(index, pos);
                     }
+                }
+                block::Effect::CausedEvent {
+                    entity_id,
+                    pos,
+                    event,
+                } => {
+                    let player = self.players.iter().find(|p| p.entity_id == entity_id);
+                    let cause = player.map_or_else(Default::default, Player::cause);
+                    let at = crate::world::vibrations::centre(pos);
+                    self.world
+                        .caused_event(&self.rules, event, at, false, cause);
                 }
                 block::Effect::AwardStat {
                     entity_id,
@@ -991,6 +1161,12 @@ impl Game {
                         rest.push(block::Effect::Event { except, event });
                     }
                 }
+                block::Effect::BlockEvent(ref event) => {
+                    if event.kind == 1 && self.is_bell(event.pos) {
+                        self.hear_bell(event.pos);
+                    }
+                    rest.push(effect);
+                }
                 other => rest.push(other),
             }
         }
@@ -999,16 +1175,9 @@ impl Game {
 
     /// Vanilla runs scheduled block ticks, then fluid ticks, before entities.
     pub(super) fn run_scheduled_ticks(&mut self) {
-        // What players did to containers since the last tick.
-        self.notify_container_changes();
         self.world.begin_block_ticks();
         loop {
-            let view = Present {
-                entities: &self.entities,
-                players: &self.players,
-            };
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes)
-                .with_entities(&view);
+            let mut level = blocks!(self);
             let pause = level.run_block_ticks();
             let effects = level.effects;
             self.apply_effects(effects);
@@ -1021,7 +1190,7 @@ impl Game {
         let due = self.world.due_ticks(Kind::Fluid);
         if !due.is_empty() {
             let flows = self.world.flows();
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             for (pos, id) in due {
                 fluid::tick(&mut level, pos, id, flows);
             }
@@ -1033,7 +1202,7 @@ impl Game {
     /// Block events run after every scheduled and random tick, and before
     /// entities, as in vanilla. Pistons and note blocks act here.
     pub(super) fn run_block_events(&mut self) {
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         level.run_block_events();
         let effects = level.effects;
         self.apply_effects(effects);
@@ -1047,7 +1216,7 @@ impl Game {
         let to = player.position;
         let delta: [f64; 3] = std::array::from_fn(|i| to[i] - from[i]);
         let (in_water, cushioned) =
-            player.move_contacts(&self.world, delta, self.shared.config.allow_flight);
+            player.move_contacts(&self.world, delta, self.shared.config.allow_flight.get());
         if was_on_ground && !player.on_ground && delta[1] > 0.0 {
             player.statistics.custom(glowberry_data::custom_stat::JUMP);
             // A jump.
@@ -1055,12 +1224,12 @@ impl Game {
             player.add_exhaustion(cost);
         }
         let horizontal = (delta[0] * delta[0] + delta[2] * delta[2]).sqrt();
+        self.player_tread(index, from, was_on_ground, in_water);
+        let player = &mut self.players[index];
         let centimetres = |d: f64| (d * 100.0).round() as i32;
-        if in_water {
+        if player.motion.wet() {
             // Wading counts horizontal travel. A swimmer also pays for diving.
-            let distance = if player.motion.swimming()
-                || crate::entity::physics::in_water(&self.world, player.actor().eye_position())
-            {
+            let distance = if player.motion.swimming() || player.motion.submerged() {
                 (horizontal * horizontal + delta[1] * delta[1]).sqrt()
             } else {
                 horizontal
@@ -1128,6 +1297,8 @@ impl Game {
                 );
             }
             self.land_on_block(bounds, distance, true);
+            let feet = crate::entity::mob::block_at([to[0], to[1] - 0.000_001, to[2]]);
+            self.tread_on_eggs(feet, Living::Player(index), true);
         }
         if let Some(height) = fall {
             let start = [to[0], to[1] + height, to[2]];
@@ -1160,10 +1331,28 @@ impl Game {
             // In the packet trace sneaking suppresses the bounce, but
             // neither player landing on slime takes damage.
             if rule.bounce_scale() > 0. {
+                if !self.players[index].sneaking {
+                    self.world.foot_event(
+                        &self.rules,
+                        glowberry_data::game_event::BOUNCE,
+                        to,
+                        from,
+                        0.3,
+                        false,
+                    );
+                }
                 self.players[index].bounce(rule);
             }
             if rule != crate::block::LandingRule::Slime {
-                self.hurt_from_landing(index, vitals::Landing { distance, rule });
+                let landing = vitals::Landing { distance, rule };
+                let falls = [
+                    "minecraft:entity.player.small_fall",
+                    "minecraft:entity.player.big_fall",
+                ];
+                self.cushion(landing, to, falls, super::footsteps::PLAYER, Some(index));
+                if let Some(damage) = self.hurt_from_landing(index, landing) {
+                    self.player_crash(index, damage);
+                }
             }
         }
         if crate::entity::mob::block_at(from) != crate::entity::mob::block_at(to) {
@@ -1171,18 +1360,24 @@ impl Game {
         }
     }
 
-    pub(super) fn hurt_from_landing(&mut self, index: usize, landing: vitals::Landing) {
+    fn player_immune_to_falls(&self, index: usize) -> bool {
+        tags::entity_type::FALL_DAMAGE_IMMUNE.contains(Living::Player(index).entity_type(self).0)
+    }
+
+    /// How much a landing hurt, if it did.
+    pub(super) fn hurt_from_landing(
+        &mut self,
+        index: usize,
+        landing: vitals::Landing,
+    ) -> Option<f32> {
         let player = &self.players[index];
-        if !player.may_fly() {
-            let (kind, damage) = landing.damage(
-                player.effects.level("minecraft:jump_boost"),
-                player.crouching(),
-            );
-            if damage > 0.0 {
-                self.players[index].vitals.last_fall_distance = landing.distance;
-                self.hurt(index, kind, damage);
-            }
+        let (kind, damage) = landing.damage(player.fall_care(), player.crouching());
+        if player.may_fly() || damage <= 0. || self.player_immune_to_falls(index) {
+            return None;
         }
+        self.players[index].vitals.last_fall_distance = landing.distance;
+        self.hurt(index, kind, damage);
+        Some(damage)
     }
 
     pub(super) fn land_on_block(
@@ -1206,48 +1401,44 @@ impl Game {
             let volume = (0..3)
                 .map(|axis| bounds.max[axis] - bounds.min[axis])
                 .product();
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             landed(&mut level, pos, distance, volume);
             let effects = level.effects;
             self.apply_effects(effects);
         }
     }
 
-    pub(super) fn check_cramming(&mut self, target: Living, bounds: glowberry_data::Aabb) {
-        let limit = self
-            .world
-            .game_rules()
-            .get_int("minecraft:max_entity_cramming", 24);
-        if limit <= 0 || self.entities.len() + self.players.len() <= limit as usize {
+    /// Eggs give way under one step in a hundred and one landing in three.
+    pub(super) fn tread_on_eggs(&mut self, pos: BlockPos, entity: Living, landed: bool) {
+        let state = self.world.block(pos);
+        if self.rules.behaviour(state).family
+            != glowberry_block_updates::block::vanilla::Family::TurtleEgg
+        {
             return;
         }
-        let mut count = 0;
-        self.entities.visit_sections(&bounds, |slot| {
-            if (slot.is_mob()
-                && self.entities.mob(slot).vehicle == 0
-                && target != Living::Mob(slot)
-                || matches!(slot.pool(), crate::entity::BOATS | crate::entity::CARTS))
-                && self
-                    .entities
-                    .bounds(slot)
-                    .is_some_and(|b| crate::entity::intersects(&bounds, &b))
-            {
-                count += 1;
+        let careful = match entity {
+            Living::Player(index) => !landed && self.players[index].sneaking,
+            Living::Mob(slot) => {
+                let hooks = &self.entities.mob(slot).ty.hooks;
+                hooks.spares_eggs
+                    || (landed && hooks.raids_eggs)
+                    || !self
+                        .world
+                        .game_rules()
+                        .get_bool("minecraft:mob_griefing", true)
             }
-        });
-        for (i, other) in self.players.iter().enumerate() {
-            if target != Living::Player(i)
-                && other.game_mode != GameMode::Spectator
-                && !other.vitals.is_dead()
-                && other.controls.vehicle == 0
-                && crate::entity::intersects(&bounds, &other.hitbox())
-            {
-                count += 1;
-            }
+            Living::Stand(_) => !self
+                .world
+                .game_rules()
+                .get_bool("minecraft:mob_griefing", true),
+        };
+        if careful || self.world.rng.below(if landed { 3 } else { 100 }) != 0 {
+            return;
         }
-        if count >= limit && self.rng.below(4) == 0 {
-            self.effect_damage(target, DamageKind::Cramming, 6.);
-        }
+        let mut level = blocks!(self);
+        block::trample_eggs(&mut level, pos, state);
+        let effects = level.effects;
+        self.apply_effects(effects);
     }
 
     pub(super) fn tick_player_footing(&mut self, index: usize) {
@@ -1263,11 +1454,17 @@ impl Game {
             (at[1] - 0.000_001).floor() as i32,
             at[2].floor() as i32,
         );
+        self.tread_on_eggs(pos, entity, false);
         let state = self.world.block(pos);
         if state.block() == glowberry_data::block::MAGMA_BLOCK.block()
             && !matches!(entity, Living::Player(i) if self.players[i].sneaking)
         {
             self.effect_damage(entity, DamageKind::HotFloor, 1.);
+        }
+        if let Living::Player(index) = entity
+            && state.block() == glowberry_data::block::SCULK_SHRIEKER.block()
+        {
+            self.set_off_shrieker(pos, index);
         }
         let ice = state.block() == glowberry_data::block::BRITTLE_ICE.block();
         let reacts = if ice {
@@ -1281,6 +1478,14 @@ impl Game {
                             .game_rules()
                             .get_bool("minecraft:mob_griefing", true)
                 }
+                Living::Stand(_) => {
+                    !tags::entity_type::DOES_NOT_BREAK_BRITTLE_ICE
+                        .contains(entity.entity_type(self).0)
+                        && self
+                            .world
+                            .game_rules()
+                            .get_bool("minecraft:mob_griefing", true)
+                }
             }
         } else {
             self.rules.behaviour(state).family
@@ -1289,7 +1494,7 @@ impl Game {
                 && !matches!(entity, Living::Player(index) if self.players[index].sneaking)
         };
         if reacts {
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             if ice {
                 crate::block::crack_ice(&mut level, pos);
             } else {
@@ -1328,7 +1533,9 @@ impl Game {
             || (kind.has(damage_tags::IS_FIRE) && !rules.get_bool("minecraft:fire_damage", true))
             || (kind.has(damage_tags::IS_DROWNING)
                 && !rules.get_bool("minecraft:drowning_damage", true))
-            || (kind.has(damage_tags::IS_FALL) && !rules.get_bool("minecraft:fall_damage", true))
+            || (kind.has(damage_tags::IS_FALL)
+                && (!rules.get_bool("minecraft:fall_damage", true)
+                    || self.player_immune_to_falls(index)))
         {
             return false;
         }
@@ -1447,17 +1654,26 @@ impl Game {
                 );
             }
         }
+        for (value, name) in defence
+            .iter_mut()
+            .zip(["minecraft:armor", "minecraft:armor_toughness"])
+        {
+            if !kind.has(damage_tags::BYPASSES_ARMOR) {
+                *value = player.combat_attribute(name, || f64::from(*value)) as f32;
+            }
+        }
         // Immunity prevents waking, but the cooldown on a previous hit does not.
         self.wake_player(index);
         let player = &mut self.players[index];
         let previous_health = player.vitals.health;
+        let [max_health, max_absorption] = [player.max_health(), player.max_absorption()];
         let mut resisted = 0.;
         let mut health_damage = 0.;
-        let Some(taken) = player.vitals.hurt(kind, amount, |hit| {
+        let Some(taken) = player.vitals.hurt(kind, amount, max_health, |hit| {
             let hit = if helmet_hit { hit * 0.75 } else { hit };
             let mut armour = vitals::armour_fraction(hit, defence[0], defence[1]);
             if armour > 0.0
-                && let Some(weapon) = &weapon
+                && let Some(weapon) = weapon.as_ref().or(attack.enchanted_weapon)
             {
                 armour = enchanting::modify(
                     weapon,
@@ -1471,11 +1687,7 @@ impl Game {
             let after_armour = hit * (1.0 - armour.clamp(0.0, 1.0));
             resisted = after_armour * (1.0 - resistance);
             let damage = after_armour * (1.0 - protection.clamp(0.0, 20.0) / 25.0) * resistance;
-            health_damage = if kind.has(damage_tags::BYPASSES_INVULNERABILITY) {
-                damage
-            } else {
-                player.effects.absorb(damage)
-            };
+            health_damage = player.effects.absorb(damage, max_absorption);
             health_damage
         }) else {
             return false;
@@ -1488,6 +1700,13 @@ impl Game {
             .statistics
             .damage(glowberry_data::custom_stat::DAMAGE_RESISTED, resisted);
         if player.vitals.health < previous_health {
+            self.world.caused_event(
+                &self.rules,
+                glowberry_data::game_event::ENTITY_DAMAGE,
+                player.position,
+                false,
+                player.cause(),
+            );
             player
                 .statistics
                 .damage(glowberry_data::custom_stat::DAMAGE_TAKEN, health_damage);
@@ -1511,7 +1730,7 @@ impl Game {
                 source_type,
                 source_cause_id: attack.cause.map(|(id, _)| id),
                 source_direct_id: attack.direct,
-                source_position: None,
+                source_position: attack.position,
             });
             self.players.iter().for_each(|p| p.send_bytes(body.clone()));
         }
@@ -1523,7 +1742,7 @@ impl Game {
         if animate {
             let player = &self.players[index];
             if !kind.has(damage_tags::NO_KNOCKBACK)
-                && let Some((_, pos)) = attack.cause
+                && let Some(pos) = attack.origin()
             {
                 let [mut dx, mut dz] = attack
                     .direction
@@ -1550,19 +1769,25 @@ impl Game {
                     });
                 }
             }
-            if !protected
-                && blocked == 0.
-                && (attack.cause.is_some() || kind.has(damage_tags::IS_EXPLOSION))
-            {
+            if !protected && blocked == 0. {
                 let sound = if player.vitals.is_dead() {
                     "minecraft:entity.player.death"
                 } else {
-                    "minecraft:entity.player.hurt"
+                    kind.player_hurt_sound()
                 };
+                let pos = player.position;
+                if kind == DamageKind::Thorns {
+                    self.entity_sound_from("minecraft:enchant.thorns.hit", pos, 1., 1., 7);
+                }
                 self.combat_sound_except(index, sound);
             }
         }
-        if let Some([x, z]) = facing
+        let thrust = attack.thrust.or(facing).or_else(|| {
+            let slot = self.entities.by_id(attack.cause?.0)?;
+            let yaw = f64::from(self.entities.rotation(slot)[0]).to_radians();
+            Some([-yaw.sin(), yaw.cos()])
+        });
+        if let Some([x, z]) = thrust
             && attack.melee_knockback > 0.0
             && scale > 0.0
         {
@@ -1609,7 +1834,7 @@ impl Game {
             }
             self.attack_criteria(
                 source,
-                None,
+                super::advancements::Victim::Player(index),
                 kind.registry_name(),
                 attack.direct,
                 amount,
@@ -1638,7 +1863,12 @@ impl Game {
             ))
             .then_some(weapon.as_ref())
             .flatten();
-            self.die(index, attack.cause.map(|(id, _)| id), named);
+            self.die(
+                index,
+                attack.cause.map(|(id, _)| id),
+                named,
+                attack.direct.is_some(),
+            );
         }
         if motion != [0.0; 3] {
             self.players[index].set_motion(motion);
@@ -1651,14 +1881,44 @@ impl Game {
         self.hurt(index, DamageKind::GenericKill, f32::MAX);
     }
 
+    /// A spectator has nothing to drop, whatever the game rule says.
+    fn keeps_inventory(&self, index: usize) -> bool {
+        self.players[index].game_mode == GameMode::Spectator
+            || self
+                .world
+                .game_rules()
+                .get_bool("minecraft:keep_inventory", false)
+    }
+
+    fn dropped_experience(&self, index: usize) -> i32 {
+        if self.keeps_inventory(index) {
+            return 0;
+        }
+        let level = self.players[index].experience.level;
+        level.saturating_mul(7).min(100)
+    }
+
     /// Send the death screen and the announcement before dropping the inventory.
-    fn die(&mut self, index: usize, attacker: Option<i32>, weapon: Option<&ItemStack>) {
+    /// `shot` is whether there is something that hit them to name.
+    fn die(&mut self, index: usize, attacker: Option<i32>, weapon: Option<&ItemStack>, shot: bool) {
+        self.release_camera(index);
+        self.world.caused_event(
+            &self.rules,
+            glowberry_data::game_event::ENTITY_DIE,
+            self.players[index].position,
+            false,
+            self.players[index].cause(),
+        );
+        let fed = self.feed_catalyst(self.players[index].position, |game| {
+            game.dropped_experience(index)
+        });
         self.dismount(index);
         let stats = &mut self.players[index].statistics;
         stats.custom(glowberry_data::custom_stat::DEATHS);
         stats.reset(glowberry_data::custom_stat::TIME_SINCE_DEATH);
         stats.reset(glowberry_data::custom_stat::TIME_SINCE_REST);
         self.players[index].record_death(self.world.dimension());
+        self.company_felled(index);
         self.release_leads(self.players[index].entity_id);
         self.cut_line(index);
         let index = if self.guest.is_some() {
@@ -1716,7 +1976,11 @@ impl Game {
                 format!("{key}.message"),
                 [
                     name.into(),
-                    Text::translate(format!("{key}.link"), []).into(),
+                    Text::translate(
+                        "chat.square_brackets",
+                        [Text::translate(format!("{key}.link"), []).into()],
+                    )
+                    .into(),
                 ],
             )
         } else if let Some(slot) = mob {
@@ -1742,7 +2006,7 @@ impl Game {
                 .get(EntityTypeId(player.combat.attacker_type))
                 .map_or("entity.minecraft.player", |ty| ty.translation());
             attributed_death(key, name, Text::translate(translation, []), None)
-        } else if kind == DamageKind::Arrow {
+        } else if kind == DamageKind::Arrow && shot {
             Text::translate(
                 key,
                 [
@@ -1763,6 +2027,12 @@ impl Game {
                 overlay: false,
             });
             let team = self.world.board().team(&player.name);
+            if team
+                .and_then(|t| t.data.str("DeathMessageVisibility"))
+                .is_none_or(|v| v == "always")
+            {
+                super::commands::log_message(&message);
+            }
             for viewer in self.all_players() {
                 let visible = team.is_none_or(|t| match t.data.str("DeathMessageVisibility") {
                     Some("never") => false,
@@ -1776,19 +2046,14 @@ impl Game {
             }
         }
         let position = player.position;
-        let keep_inventory = player.game_mode == GameMode::Spectator
-            || self
-                .world
-                .game_rules()
-                .get_bool("minecraft:keep_inventory", false);
-        let experience = if keep_inventory {
-            0
-        } else {
-            let level = player.experience.level;
+        self.mob_kill_hook(mob, position);
+        let keep_inventory = self.keeps_inventory(index);
+        if fed.is_none() {
+            self.spawn_experience(position, self.dropped_experience(index));
+        }
+        if !keep_inventory {
             self.players[index].experience = Default::default();
-            level.saturating_mul(7).min(100)
-        };
-        self.spawn_experience(position, experience);
+        }
         self.cancel_bow(index);
         let player = &mut self.players[index];
         player.projectile_fire = 0;
@@ -1840,7 +2105,9 @@ impl Game {
         spawn: [f64; 3],
         rotation: [f32; 2],
     ) {
+        self.players[index].camera = None;
         // A fast respawn can remove the old body before its twentieth tick.
+        let hardcore_death = self.world.hardcore() && self.players[index].vitals.is_dead();
         if self.players[index].vitals.is_dead() {
             self.release_effects(Living::Player(index));
             self.players[index].age = 0;
@@ -1849,22 +2116,35 @@ impl Game {
         let arrived = self.dimension() != dimension;
         let index = if arrived {
             let player = self.take_player(index, dimension);
-            self.add_player(player)
+            // A respawn changes the client's dimension before its overlays.
+            self.players.push(player);
+            self.players.len() - 1
         } else {
+            self.unpair_player(index);
             index
         };
         let spawn_info = self.spawn_info(index);
-        let player = &mut self.players[index];
-        player.send(&play::Respawn {
+        self.players[index].send(&play::Respawn {
             spawn: spawn_info,
             data_to_keep: 0,
         });
+        if arrived && self.players[index].game_mode != GameMode::Spectator {
+            self.sleep_progress(false);
+        }
+        let player = &mut self.players[index];
+        player.send(&play::ChangeDifficulty {
+            difficulty: self.world.difficulty() as u8,
+            locked: self.world.difficulty_locked(),
+        });
         player.vitals = Vitals::default();
+        player.death_ticks = 0;
         player.combat = Default::default();
         player.wind_origin = None;
         player.cooldowns = Default::default();
         player.stance = Stance::Standing;
         player.effects = crate::effects::Effects::default();
+        player.respawn_attributes();
+        player.vitals.health = player.max_health();
         player.frozen_ticks = 0;
         player.air = 300;
         player.sent_vitals = None;
@@ -1873,13 +2153,13 @@ impl Game {
         player.tracking.clear();
         player.remove_untracked_bars();
         player.send(&player.abilities());
+        player.changed_attributes(|body| player.send_bytes(body));
         player.sync_experience();
         player.orb_delay = 0;
         player.send(&SetHeldSlot(player.inventory.selected() as i32));
         let Player { inventory, out, .. } = player;
         inventory.send_all(&mut Player::sink(out));
         // Respawn resets the client's view even in the same dimension.
-        player.chunks = ChunkSender::new();
         let center = ChunkPos::containing(spawn[0], spawn[2]);
         let view = View {
             center,
@@ -1890,21 +2170,21 @@ impl Game {
             x: center.x,
             z: center.z,
         });
-        player.chunks.update(view);
+        player.chunks = ChunkSender::new(view);
         self.teleport_player(index, spawn, rotation, [false; 5]);
         let player = &self.players[index];
         self.send_level_info(player);
-        if !arrived {
-            let remove = encode(&play::RemoveEntities(&[player.entity_id]));
-            for other in self.players.iter().filter(|p| p.conn != player.conn) {
-                other.send_bytes(remove.clone());
-            }
-        }
-        self.pair_with_others(player);
         if let Some(data) = player.pairing_data() {
             player.send_bytes(data);
         }
         self.views_changed = true;
+        if hardcore_death {
+            self.set_game_mode(index, GameMode::Spectator);
+            self.world.set_game_rule(
+                glowberry_anvil::gamerules::find_rule("spectators_generate_chunks").unwrap(),
+                glowberry_anvil::RuleValue::Bool(false),
+            );
+        }
     }
 
     /// Players count down their damage cooldown before checking their eyes.
@@ -1943,17 +2223,34 @@ impl Game {
         if player.vitals.is_dead() {
             return;
         }
+        let max_health = player.max_health();
         let natural_regeneration = self
             .world
             .game_rules()
             .get_bool("minecraft:natural_health_regeneration", true);
-        if let Some(damage) = player.vitals.tick_food(
-            difficulty,
-            natural_regeneration,
-            player.effects.player_max_health(),
-        ) {
+        if let Some(damage) = player
+            .vitals
+            .tick_food(difficulty, natural_regeneration, max_health)
+        {
             self.hurt(index, DamageKind::Starve, damage);
         }
+    }
+
+    fn spawn_face_drop(&mut self, pos: BlockPos, facing: Direction, stack: ItemStack) {
+        let mut at = block_centre(pos);
+        let mut velocity = [0.; 3];
+        for (axis, step) in facing.step().into_iter().enumerate() {
+            if step != 0 {
+                // Clear the face by half the item width.
+                at[axis] += f64::from(step) * 0.625;
+                velocity[axis] = f64::from(step) * 0.1 + if axis == 1 { 0.1 } else { 0. };
+            } else {
+                at[axis] += self.rng.between_f64(-0.25, 0.25);
+                velocity[axis] = self.rng.between_f64(if axis == 1 { 0. } else { -0.1 }, 0.1);
+            }
+        }
+        at[1] -= 0.125;
+        self.spawn_item(at, velocity, stack, BLOCK_DROP_DELAY, None);
     }
 
     /// Spawns a block's drop at a random spot inside the block.
@@ -1977,24 +2274,8 @@ impl Game {
     }
 }
 
-fn block_centre(pos: BlockPos) -> [f64; 3] {
+pub(super) fn block_centre(pos: BlockPos) -> [f64; 3] {
     [pos.x, pos.y, pos.z].map(|v| f64::from(v) + 0.5)
-}
-
-fn ore_experience(state: BlockState) -> Option<(i64, i64)> {
-    match state.block().name() {
-        "minecraft:coal_ore" | "minecraft:deepslate_coal_ore" => Some((0, 2)),
-        "minecraft:nether_gold_ore" => Some((0, 1)),
-        "minecraft:lapis_ore" | "minecraft:deepslate_lapis_ore" | "minecraft:nether_quartz_ore" => {
-            Some((2, 5))
-        }
-        "minecraft:diamond_ore"
-        | "minecraft:deepslate_diamond_ore"
-        | "minecraft:emerald_ore"
-        | "minecraft:deepslate_emerald_ore" => Some((3, 7)),
-        "minecraft:redstone_ore" | "minecraft:deepslate_redstone_ore" => Some((1, 5)),
-        _ => None,
-    }
 }
 
 impl Player {
@@ -2015,6 +2296,60 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn mining_matches_vanilla() {
+        let world = TestWorld(std::env::temp_dir().join(Uuid::new_v4().to_string()));
+        let mut game = open_game(&world.0);
+        load(&mut game, ChunkPos { x: 0, z: 0 });
+        let _packets = join_probe(&mut game, [8.5, 81., 7.5]);
+        game.set_game_mode(0, GameMode::Survival);
+        game.rng = crate::rng::Rng::seeded(42);
+        let pos = BlockPos::new(8, 80, 8);
+        let mut gives_xp = |state, silk| {
+            let pick = if silk {
+                r#"diamond_pickaxe[enchantments={"minecraft:silk_touch":1}]"#
+            } else {
+                "diamond_pickaxe"
+            };
+            let tool = crate::game::commands::probe_item(pick);
+            // Some ores roll zero. Keep the same number of attempts as the probe.
+            (0..64).any(|_| {
+                game.entities.remove_where(|_, _| true);
+                game.world.set_block(pos, state);
+                game.players[0]
+                    .inventory
+                    .set_slot(crate::inventory::HOTBAR.start, tool.clone());
+                assert!(game.destroy_block(0, pos));
+                game.entities.orb_slots().next().is_some()
+            })
+        };
+        let shears = loot::farm_stack("shears", 1);
+        assert_eq!(mining_wear(&shears, block::TORCH), 1);
+        assert_eq!(mining_wear(&shears, block::FIRE), 0);
+        assert!(gives_xp(block::SPAWNER, true));
+        assert!(!gives_xp(block::SCULK, true));
+        let Ok(dir) = std::env::var("GLOWBERRY_VANILLA_DUMP") else {
+            return;
+        };
+        let trace = std::fs::read_to_string(std::path::Path::new(&dir).join("mining.txt")).unwrap();
+        for line in trace.lines() {
+            let mut fields = line.split_whitespace();
+            let action = fields.next().unwrap();
+            let id = glowberry_data::BlockId::from_name(fields.next().unwrap()).unwrap();
+            if action == "wear" {
+                assert_eq!(
+                    mining_wear(&shears, id.default_state()),
+                    fields.next().unwrap().parse::<u16>().unwrap(),
+                    "{line}"
+                );
+            } else if action == "xp" {
+                let silk = fields.next() == Some("true");
+                let drops = gives_xp(id.default_state(), silk);
+                assert_eq!(drops, fields.next() == Some("true"), "{line}");
+            }
+        }
+    }
+
+    #[test]
     fn soft_blocks_cushion_falls() {
         let rules = crate::block::Rules::vanilla();
         let damage = |floor, crouching| {
@@ -2022,7 +2357,7 @@ mod tests {
                 distance: 10.,
                 rule: rules.landing(floor),
             }
-            .damage(0, crouching)
+            .damage([vitals::SAFE_FALL_DISTANCE, 1.], crouching)
             .1
         };
         assert_eq!(damage(block::HAY_BLOCK, false), 1.);

@@ -16,7 +16,7 @@ pub(crate) const EMPTY: &str = "minecraft:empty_pool_element";
 pub(crate) const FEATURE: &str = "minecraft:feature_pool_element";
 pub(crate) const LIST: &str = "minecraft:list_pool_element";
 pub(crate) const LEGACY: &str = "minecraft:legacy_single_pool_element";
-const SINGLE: &str = "minecraft:single_pool_element";
+pub(crate) const SINGLE: &str = "minecraft:single_pool_element";
 pub(crate) const RIGID: &str = "rigid";
 pub(crate) const MATCH_TERRAIN: &str = "terrain_matching";
 pub(crate) const MISSING_STAIR: &str =
@@ -134,6 +134,10 @@ struct AliasRecord {
 pub struct Aliases(&'static Image, &'static [Span<AliasRecord>]);
 
 impl Aliases {
+    pub(crate) fn none() -> Self {
+        Self(super::CONTENT.get().image(), &[])
+    }
+
     pub(crate) fn groups(self) -> impl ExactSizeIterator<Item = AliasGroup> {
         self.1
             .iter()

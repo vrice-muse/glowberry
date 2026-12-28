@@ -6,7 +6,12 @@ use glowberry_data::{BlockState, property::Direction};
 use glowberry_protocol::{item::ItemStack, packets::block::BlockPos};
 
 use crate::block::{Behaviour, BlockWorld};
-pub fn read<W: Host>(level: &BlockWorld<'_, W>, pos: BlockPos, state: BlockState) -> u8 {
+pub fn read<W: Host>(
+    level: &BlockWorld<'_, W>,
+    pos: BlockPos,
+    state: BlockState,
+    _: Direction,
+) -> u8 {
     let number = |name: &str| -> u8 {
         state
             .get_str(name)
@@ -22,7 +27,9 @@ pub fn read<W: Host>(level: &BlockWorld<'_, W>, pos: BlockPos, state: BlockState
         "end_portal_frame" => 15 * u8::from(flag("eye")),
         "respawn_anchor" => number("charges") * 15 / 4,
         "beehive" | "bee_nest" => number("honey_level"),
-        _ => level.world().map_or(0, |w| w.inventory_signal(pos, state)),
+        _ => level.world().map_or(0, |w| {
+            w.inventory_signal(pos, state, level.entities.as_ref())
+        }),
     }
 }
 

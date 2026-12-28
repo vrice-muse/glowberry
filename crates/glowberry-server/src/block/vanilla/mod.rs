@@ -12,6 +12,7 @@ pub(crate) mod copper;
 
 pub(crate) mod display;
 mod dripstone;
+pub(crate) mod egg;
 mod end_portal;
 mod fire;
 pub(crate) mod interactions;
@@ -19,10 +20,14 @@ pub(crate) mod lectern;
 pub use fire::burning_at;
 pub(crate) mod brushable;
 pub(crate) mod ice;
+pub(crate) mod placed;
 mod plants;
-pub(crate) use plants::bee_growth;
 #[cfg(test)]
 pub(crate) use plants::grow_test_tree;
+pub(crate) use plants::{
+    bee_growth,
+    berries::{bush_berries, strip_berries},
+};
 pub mod portal;
 pub(crate) use glowberry_block_updates::block::vanilla::rails;
 pub(in crate::block) mod redstone;
@@ -40,7 +45,7 @@ use glowberry_data::{
 
 use glowberry_protocol::{
     item::ItemStack,
-    packets::block::{BlockHit, BlockPos},
+    packets::block::{BlockHit, BlockPos, Hand},
 };
 
 use super::{
@@ -50,6 +55,21 @@ use super::{
 
 pub use glowberry_block_updates::block::vanilla::{Family, has, snow_rests_on};
 use simple::VEGETATION;
+
+static WITHER_ROSE: Behaviour = Behaviour {
+    interior_effect: Some(|_| {
+        Some(crate::block::InsideEffect {
+            shape: glowberry_data::Aabb {
+                min: [0.; 3],
+                max: [1.; 3],
+            },
+            action: crate::block::InsideAction::Wither,
+        })
+    }),
+    family: Family::WitherRose,
+    use_item: plants::feed_plant,
+    ..Behaviour::WITHER_ROSE
+};
 fn id(name: &str) -> BlockId {
     BlockId::from_name(name).unwrap()
 }
@@ -59,6 +79,13 @@ impl Rules {
     pub fn vanilla() -> Self {
         let blocks = StaticRegistry::get("minecraft:block").expect("block registry");
         let mut rules = Rules::new();
+        rules.placement = StaticRegistry::get("minecraft:block_entity_type")
+            .unwrap()
+            .entries
+            .iter()
+            .map(|name| placed::Placement::vanilla(name))
+            .collect();
+        rules.register_vanilla_vibrations();
         for (index, name) in blocks.entries.iter().enumerate() {
             let block = BlockId(index as u16);
             let name = name.strip_prefix("minecraft:").unwrap();
@@ -72,14 +99,24 @@ impl Rules {
                 "jukebox" => rules.register(block, &display::JUKEBOX),
                 "chiseled_bookshelf" => rules.register(block, &display::BOOKS),
                 _ if name.ends_with("_shelf") => rules.register(block, &display::SHELF),
-                "hay_block" | "honey_block" => {
-                    rules.register_landing(block, LandingRule::Cushioned)
-                }
+                "wither_rose" => rules.register(block, &WITHER_ROSE),
+                "hay_block" => rules.register_landing(block, LandingRule::Cushioned),
+                "honey_block" => rules.register_landing(block, LandingRule::Sticky),
+                "powder_snow" => rules.register_landing(block, LandingRule::Powder),
                 "slime_block" => rules.register_landing(block, LandingRule::Slime),
                 _ if glowberry_data::tags::block::BEDS.contains(block.0) => {
                     rules.register_landing(block, LandingRule::Bed)
                 }
                 _ => {}
+            }
+            if let Some(range) = mined_experience(name) {
+                rules.register_experience(
+                    block,
+                    super::MiningExperience {
+                        range,
+                        affected_by_enchantments: name != "spawner",
+                    },
+                );
             }
             usable::register(&mut rules, block, name);
             crate::block_entity::transfer::register_vanilla(&mut rules, block);
@@ -89,23 +126,40 @@ impl Rules {
             redstone::dispenser::powder_snow,
         );
         rules.register_container(id("composter"), &composter::CONTAINER);
+        rules.register_catalyst(id("sculk_catalyst"));
+        rules.register_spring(id("potent_sulfur"));
         cauldron::register_exchanges(&mut rules);
         hive::register(&mut rules);
         rules
     }
 }
 
+fn mined_experience(name: &str) -> Option<[u8; 2]> {
+    Some(match name.strip_prefix("deepslate_").unwrap_or(name) {
+        "coal_ore" => [0, 2],
+        "nether_gold_ore" => [0, 1],
+        "lapis_ore" | "nether_quartz_ore" => [2, 5],
+        "diamond_ore" | "emerald_ore" => [3, 7],
+        "redstone_ore" => [1, 5],
+        "sculk" => [1, 1],
+        "spawner" => [15, 43],
+        "sculk_catalyst" | "sculk_sensor" | "calibrated_sculk_sensor" | "sculk_shrieker" => [5, 5],
+        _ => return None,
+    })
+}
+
 pub(super) fn use_tool(
     level: &mut BlockWorld<'_>,
     actor: &Actor<'_>,
     item: &ItemStack,
+    hand: Hand,
     hit: BlockHit,
     state: BlockState,
 ) -> Option<UseResult> {
     if item.item().name() == "minecraft:bone_meal" {
         return plants::underwater(level, hit, state);
     }
-    interactions::tool(level, actor, item, hit, state)
+    interactions::tool(level, actor, item, hand, hit, state)
         .or_else(|| portal::ignite(level, actor, item, hit))
 }
 
@@ -135,6 +189,7 @@ pub(super) fn extend(family: Family) -> &'static Behaviour {
         Family::DoublePlant => &tall::DOUBLE_PLANT,
         Family::DryGrass => &plants::DRY_GRASS,
         Family::Eyeblossom => &plants::blossom::FLOWER,
+        Family::TurtleEgg => &egg::EGG,
         Family::Farmland => &attachments::FARMLAND,
         Family::FlowerBed => &plants::FLOWER_BED,
         Family::Fire => &fire::FIRE,
@@ -165,6 +220,7 @@ pub(super) fn extend(family: Family) -> &'static Behaviour {
         Family::PaleMossCarpet => &plants::PALE_MOSS_CARPET,
         Family::PitcherCrop => &plants::PITCHER_CROP,
         Family::PointedDripstone => &attachments::POINTED_DRIPSTONE,
+        Family::Spike => &attachments::SPIKE,
         Family::Pot => &interactions::POT,
         Family::PottedBlossom => &plants::blossom::POTTED,
         Family::Pumpkin => &copper::PUMPKIN,
@@ -207,12 +263,13 @@ pub(crate) fn wind_burst(level: &mut BlockWorld<'_>, pos: BlockPos) {
     use glowberry_data::property::{LIT, POWERED, TallHalf};
     let state = level.block(pos);
     let rules = level.rules;
-    if rules.behaviour(state).family == Family::Button {
+    if rules.behaviour(state).press_ticks > 0 {
         usable::press_button(level, pos, state, None);
     } else if rules.behaviour(state).family == Family::Lever {
         usable::pull_lever(level, pos, state);
     } else if rules.behaviour(state).family == Family::Bell {
         glowberry_block_updates::block::vanilla::ring_bell(level, pos, state);
+        level.emit_machine_event(pos, glowberry_data::game_event::BLOCK_CHANGE);
     } else if let Some(open) = state.get(OPEN) {
         if !opens_by_hand(state) || state.get(POWERED) == Some(true) {
             return;
@@ -229,6 +286,7 @@ pub(crate) fn wind_burst(level: &mut BlockWorld<'_>, pos: BlockPos) {
             return;
         };
         level.set_block(pos, set(state, OPEN, !open), flags::SEND);
+        level.emit_machine_event(pos, redstone::swing_event(!open));
         level.play_sound(
             None,
             pos,
@@ -239,13 +297,13 @@ pub(crate) fn wind_burst(level: &mut BlockWorld<'_>, pos: BlockPos) {
     } else if state.get(LIT) == Some(true)
         && (has(tags::block::CANDLES, state) || has(tags::block::CANDLE_CAKES, state))
     {
-        interactions::snuff(level, pos, state);
+        interactions::snuff(level, pos, state, false);
     }
 }
 
 static HEART: Behaviour = Behaviour {
     family: glowberry_block_updates::block::vanilla::Family::Heart,
-    comparator_output: |level, pos, _| {
+    comparator_output: |level, pos, _, _| {
         level
             .world()
             .and_then(|world| world.hearts.iter().find(|heart| heart.pos == pos))
@@ -253,3 +311,41 @@ static HEART: Behaviour = Behaviour {
     },
     ..Behaviour::PILLAR
 };
+
+/// Whether a projectile may break a block, checking the shooter's permissions
+/// and `minecraft:projectiles_can_break_blocks`.
+pub(in crate::block::vanilla) fn projectile_may_break(
+    level: &BlockWorld<'_>,
+    hit: crate::block::ProjectileHit,
+) -> bool {
+    hit.may_break
+        && level.world().is_none_or(|w| {
+            w.game_rules()
+                .get_bool("minecraft:projectiles_can_break_blocks", true)
+        })
+}
+
+/// Breaks a block struck by a projectile when allowed, dropping its loot with
+/// an entity breaker so tables requiring `entity_properties` (e.g. chorus
+/// flowers) drop their item. Says whether it broke.
+pub(in crate::block::vanilla) fn break_by_projectile(
+    level: &mut BlockWorld<'_>,
+    pos: BlockPos,
+    state: BlockState,
+    hit: crate::block::ProjectileHit,
+) -> bool {
+    if !projectile_may_break(level, hit) {
+        return false;
+    }
+    level.level_event(
+        None,
+        glowberry_protocol::packets::block::LevelEvent::DESTROY_BLOCK,
+        pos,
+        i32::from(state.id()),
+    );
+    level
+        .effects
+        .push(crate::block::Effect::EntityDrops { pos, state });
+    level.clear_block(pos);
+    true
+}

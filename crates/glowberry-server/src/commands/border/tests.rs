@@ -73,7 +73,7 @@ fn border_matches_vanilla() {
         let parsed = game.commands.dispatcher.parse(cmd, 0, 4);
         let mut actual = Vec::new();
         if let Some(run) = parsed.execute.filter(|_| parsed.cursor == cmd.len()) {
-            chain::run(
+            run::line(
                 &mut game,
                 Sender::Player(0),
                 cmd,
@@ -82,7 +82,7 @@ fn border_matches_vanilla() {
                 |n| actual.push(n),
             );
         } else {
-            dispatch(&mut game, Sender::Player(0), cmd, 4, None);
+            dispatch(&mut game, Sender::Player(0), cmd, 4);
         }
         let outcomes: Vec<_> = rows
             .lines()
@@ -166,7 +166,7 @@ fn border_matches_vanilla() {
                 .world
                 .tick_at(game.world.game_time() + ticks.parse::<i64>().unwrap()),
             ["extra", cmd] => {
-                dispatch(&mut game, Sender::Player(0), cmd, 4, None);
+                dispatch(&mut game, Sender::Player(0), cmd, 4);
                 drain(&mut packets);
             }
             _ => {}
@@ -224,7 +224,7 @@ fn border_sizes_match_each_tick() {
     let run = |game: &mut Game, cmd: &str| {
         let parsed = game.commands.dispatcher.parse(cmd, 0, 4);
         let mut result = None;
-        chain::run(
+        run::line(
             game,
             Sender::Console,
             cmd,
@@ -248,14 +248,18 @@ fn border_sizes_match_each_tick() {
         "execute in minecraft:the_nether run worldborder set 15 5s",
     );
     let mut rows = trace.lines();
-    let during = rows.find_map(|row| row.strip_prefix("during\t")).unwrap();
-    for (dimension, expected) in [Dimension::Overworld, Dimension::Nether]
-        .into_iter()
-        .zip(during.split('\t'))
-    {
+    let during = rows
+        .find_map(|row| row.strip_prefix("during\t"))
+        .expect("record border-extra again with the command blocks starting the shrink");
+    let (overworld, nether) = during.split_once('\t').unwrap();
+    for (dimension, expected) in [
+        (Dimension::Overworld, overworld),
+        (Dimension::Nether, nether),
+    ] {
         assert_eq!(
             game.world.border_in(dimension).packet.size,
-            expected.parse::<f64>().unwrap()
+            expected.parse::<f64>().unwrap(),
+            "{dimension:?} before the Nether tick"
         );
     }
     let mut count = 0;
@@ -282,10 +286,8 @@ fn border_sizes_match_each_tick() {
             _ => panic!("{row}"),
         };
         let expected = fields.next().unwrap().parse::<f64>().unwrap();
-        assert!(
-            (game.world.border_in(dimension).packet.size - expected).abs() < 1e-10,
-            "{row}"
-        );
+        let actual = game.world.border_in(dimension).packet.size;
+        assert!((actual - expected).abs() < 1e-10, "{row}, got {actual}");
         let result = rows.next().unwrap().strip_prefix("result\ttrue\t").unwrap();
         assert_eq!(run(&mut game, cmd), result.parse::<i32>().unwrap(), "{row}");
         count += 1;

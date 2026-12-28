@@ -14,6 +14,10 @@
 //! With `--hopper` it checks furnace automation, dropped items and redstone locking.
 //! With `--bees` it checks pollination, hive comparators, smoke and harvesting.
 //! With `--farm-animals` it checks milk, stew, dyeing, shearing and grazing.
+//! With `--allay-sniffer` an allay runs errands, dances and is copied.
+//! With `--goat-fox` a goat rams it, a fox carries off an emerald, an armadillo
+//! gives up a scute and a panda sits down to eat.
+//! With `--happy-ghast` it raises a ghastling from a dried ghast and rides it.
 //! With `--farm` it tills and waters a plot, grows wheat and composts seeds.
 //! With `--transform` it checks tool transformations, honeycomb and wear.
 //! With `--trees` it grows an oak, a 2x2 spruce and a huge crimson fungus.
@@ -46,7 +50,10 @@
 //! With `--nether` it lights a portal, goes to the Nether and comes back.
 //! With `--end` it fills an End portal, travels and tests the credits and exit.
 //! Use `run-end.sh` to start a local Glowberry server with the End enabled.
-//! With `--piglin` it barters in the Nether and checks zombified piglin anger.
+//! With `--piglin` it barters in the Nether, checks zombified piglin anger and hears their footsteps.
+//! With `--structure-blocks` it saves a build, loads it turned and grows a
+//! street from a jigsaw block. `--structure-blocks-restart` loads it again.
+//! With `--world-edit` it fills, clones, repaints biomes and places a template.
 //! With `--stay` it never leaves by itself, for measuring a server with a
 //! player in place: `--cmd` can put it there first.
 //! With `--recipe` it unlocks, places and crafts recipes from the recipe
@@ -55,12 +62,22 @@
 //! With `--spawning` it checks natural zombies at night and their absence on peaceful.
 //! With `--villager` it trades with a farmer and checks a baby villager refuses.
 //! With `--village` and `--village-restart` it checks claims and a cartographer map.
+//! With `--far-mobs` and `--far-mobs-restart` it looks for entities summoned far from any player after a kill.
+//! With `--raid` and `--raid-restart` it calls a raid and wins it after a restart.
 //! With `--villager-breed` it feeds villagers and checks they need a bed to breed.
 //! With `--fortress` it fights a blaze, a wither skeleton and a magma cube, and
 //! checks a monster spawner.
 //! With `--slime` it checks hopping, bites, splitting and slimeball drops.
 //! With `--spider` it checks a spider's calm in daylight, its climb into a pen
 //! at night, its bite and drops, and a cave spider's poison.
+//! With `--trials` it fights a trial for its key, opens a vault once and takes
+//! a hit from a breeze.
+//! With `--data` it edits a pig, an open chest and a storage, sets slots and
+//! clears them.
+//! With `--mannequin` it poses, finds and hits a mannequin, and
+//! `--mannequin-restart` checks it afterwards.
+//! With `--displays` it edits, moves, mounts and clicks displays and
+//! interactions and finds them again after a restart.
 //! With `--enderman` it angers an enderman with a stare, waits for one to set
 //! down the sand it was summoned with, and drives one out of water.
 use std::{
@@ -75,7 +92,9 @@ use azalea::{ClientInformation, WalkDirection, core::position::ChunkPos, prelude
 
 mod admin;
 mod advancements;
+mod allay_sniffer;
 mod aquatic;
+mod armour_stands;
 mod beacon;
 mod boat;
 mod border;
@@ -85,30 +104,44 @@ mod buckets;
 mod bundles;
 mod cauldrons;
 mod chat;
+mod client_config;
 mod combat;
+mod command_blocks;
 mod companions;
 mod consume;
 mod copper;
 mod crafter;
 mod creeper;
+mod cushions;
 mod damage;
+mod data;
+mod datapacks;
 mod decor;
+mod displays;
+mod dragon;
 mod effects;
 mod enchant;
 mod enchant_effects;
 mod end;
 mod enderman;
 mod execute;
+mod far_mobs;
 mod farm;
 mod farm_animals;
 mod fish;
 mod fortress;
+mod functions;
 mod ghast;
 mod glide;
+mod goat_fox;
 mod gravity;
+mod guardian;
+mod happy_ghast;
 mod hopper;
 mod illagers;
+mod locations;
 mod loot;
+mod mannequins;
 mod maps;
 mod minecart;
 mod mounts;
@@ -117,11 +150,16 @@ mod piglin;
 mod piston_entities;
 mod plants;
 mod projectiles;
+mod raid;
 mod recipe;
 mod redstone;
 mod ride;
 mod scoreboard;
+mod sculk;
+mod sea_life;
+mod settings;
 mod shelves;
+mod shulkers;
 mod signs;
 mod skeleton;
 mod sleep;
@@ -134,15 +172,22 @@ mod stats;
 mod storage;
 mod storm;
 mod strider;
+mod structure_blocks;
 mod suffocate;
+mod sulphur_cube;
+mod sulphur_spring;
 mod throw;
+mod tick;
 mod timber;
+mod trials;
 mod utility;
 mod villager;
 mod villager_breed;
+mod warden;
 mod wildlife;
 mod wither;
 mod workstations;
+mod world_edit;
 mod zombie;
 mod zombie_variants;
 
@@ -177,6 +222,20 @@ async fn main() -> AppExit {
             "--survival" => state.survival = true,
             "--craft" => state.craft = true,
             "--special-crafting" => state.special_crafting = true,
+            "--structure-blocks" => state.structure_blocks = Some(false),
+            "--structure-blocks-restart" => state.structure_blocks = Some(true),
+            "--far-mobs" => state.far_mobs = Some(false),
+            "--far-mobs-restart" => state.far_mobs = Some(true),
+            "--data" => state.data = Some(false),
+            "--data-restart" => state.data = Some(true),
+            "--displays" => state.displays = Some(false),
+            "--displays-restart" => state.displays = Some(true),
+            "--mannequin" => state.mannequin = Some(false),
+            "--mannequin-restart" => state.mannequin = Some(true),
+            "--cushions" => state.cushions = Some(false),
+            "--cushions-restart" => state.cushions = Some(true),
+            "--armour-stands" => state.armour_stands = Some(false),
+            "--armour-stands-restart" => state.armour_stands = Some(true),
             "--decor" => state.decor = Some(false),
             "--decor-restart" => state.decor = Some(true),
             "--maps" => state.maps = true,
@@ -186,6 +245,13 @@ async fn main() -> AppExit {
             "--smelt" => state.smelt = true,
             "--advancements" => state.advancements = Some(false),
             "--advancements-restart" => state.advancements = Some(true),
+            "--command-blocks" => state.command_blocks = true,
+            "--datapacks" | "--datapacks-restart" => {
+                state.datapacks = Some(arg.ends_with("restart"))
+            }
+            "--functions" => state.functions = Some(false),
+            "--functions-restart" => state.functions = Some(true),
+            "--tick" => state.tick = true,
             "--bundles" => state.bundles = Some(false),
             "--bundles-restart" => state.bundles = Some(true),
             "--loot" => state.loot = Some(false),
@@ -196,15 +262,27 @@ async fn main() -> AppExit {
             "--crafter" => state.crafter = true,
             "--shelves" => state.shelves = true,
             "--aquatic" => state.aquatic = true,
+            "--sulphur-cube" => state.sulphur_cube = true,
+            "--shulkers" => state.shulkers = true,
+            "--dragon" => state.dragon = Some(false),
+            "--dragon-restart" => state.dragon = Some(true),
+            "--sulphur-spring" => state.sulphur_spring = true,
+            "--guardian" => state.guardian = true,
+            "--sea-life" => state.sea_life = true,
             "--bucket" => state.bucket = true,
             "--copper" => state.copper = true,
-            "--wither" => state.wither = true,
+            "--trials" => state.trials = true,
+            "--wither" => state.wither = Some(false),
+            "--wither-restart" => state.wither = Some(true),
             "--cauldron" => state.cauldron = true,
             "--plants" => state.plants = true,
             "--bees" => state.farm = Some(farm::Mode::Bees),
             "--farm" => state.farm = Some(farm::Mode::Farm),
+            "--adventure" => state.farm = Some(farm::Mode::Adventure),
             "--transform" => state.farm = Some(farm::Mode::Transform),
             "--interact" => state.farm = Some(farm::Mode::Interact),
+            "--client-config" => return client_config::run(&name, &addr).await,
+            "--settings" => return settings::run(&name, &addr).await,
             "--consume" => state.consume = true,
             "--growth" => state.farm = Some(farm::Mode::Growth),
             "--trees" => state.farm = Some(farm::Mode::Trees),
@@ -222,11 +300,17 @@ async fn main() -> AppExit {
             "--signs" => state.signs = Some(Default::default()),
             "--piston-entities" => state.piston_entities = true,
             "--redstone" => state.redstone = true,
+            "--sculk" => state.sculk = true,
+            "--allay-sniffer" => state.allay_sniffer = true,
+            "--warden" | "--warden-restart" => state.warden = Some(arg.ends_with("restart")),
             "--glide" => state.glide = Some(glide::Role::Pilot),
             "--glide-watch" => state.glide = Some(glide::Role::Viewer),
             "--border" => state.border = Some(false),
             "--border-restart" => state.border = Some(true),
+            "--locations" => state.locations = Some(false),
+            "--locations-restart" => state.locations = Some(true),
             "--execute" => state.execute = true,
+            "--world-edit" => state.world_edit = true,
             "--admin" => state.admin = Some(false),
             "--admin-watch" => state.admin = Some(true),
             "--chat" => state.chat = Some(false),
@@ -240,6 +324,8 @@ async fn main() -> AppExit {
             "--zombie" => state.zombie = true,
             "--zombie-variants" => state.zombie_variants = true,
             "--illagers" => state.illagers = true,
+            "--raid" => state.raid = Some(raid::Visit::Start),
+            "--raid-restart" => state.raid = Some(raid::Visit::Return),
             "--storm" => state.storm = true,
             "--creeper" => state.creeper = true,
             "--hostiles" => state.hostiles = true,
@@ -267,6 +353,12 @@ async fn main() -> AppExit {
             "--boat-restart" => state.boat = Some(boat::Role::Restart),
             "--minecart" => state.minecart = true,
             "--ride" => state.ride = true,
+            "--goat-fox" | "--goat-fox-restart" => {
+                state.goat_fox = Some(arg.ends_with("restart"));
+            }
+            "--happy-ghast" | "--happy-ghast-restart" => {
+                state.happy_ghast = Some(arg.ends_with("restart"));
+            }
             "--mounts" | "--mounts-restart" => state.mounts = Some(arg.ends_with("restart")),
             "--companions" => state.companions = true,
             "--strider" => state.strider = true,
@@ -315,6 +407,13 @@ pub struct State {
     survival: bool,
     craft: bool,
     special_crafting: bool,
+    far_mobs: Option<bool>,
+    structure_blocks: Option<bool>,
+    armour_stands: Option<bool>,
+    cushions: Option<bool>,
+    data: Option<bool>,
+    displays: Option<bool>,
+    mannequin: Option<bool>,
     decor: Option<bool>,
     decor_wire: decor::Wire,
     maps: bool,
@@ -330,12 +429,24 @@ pub struct State {
     shelves: bool,
     storage: Option<storage::Visit>,
     bundles: Option<bool>,
+    command_blocks: bool,
+    datapacks: Option<bool>,
+    functions: Option<bool>,
+    tick: bool,
     loot: Option<bool>,
     advancements: Option<bool>,
     aquatic: bool,
+    sulphur_cube: bool,
+    /// Whether the server has restarted since the fight.
+    dragon: Option<bool>,
+    shulkers: bool,
+    sulphur_spring: bool,
+    guardian: bool,
+    sea_life: bool,
     bucket: bool,
     copper: bool,
-    wither: bool,
+    trials: bool,
+    wither: Option<bool>,
     cauldron: bool,
     plants: bool,
     farm: Option<farm::Mode>,
@@ -349,11 +460,16 @@ pub struct State {
     suffocate_hits: suffocate::Hits,
     piston_entities: bool,
     redstone: bool,
+    sculk: bool,
+    allay_sniffer: bool,
+    warden: Option<bool>,
     signs: Option<signs::Wire>,
     mob: bool,
     glide: Option<glide::Role>,
     border: Option<bool>,
+    locations: Option<bool>,
     execute: bool,
+    world_edit: bool,
     admin: Option<bool>,
     chat: Option<bool>,
     combat: Option<combat::Role>,
@@ -363,6 +479,7 @@ pub struct State {
     zombie: bool,
     zombie_variants: bool,
     illagers: bool,
+    raid: Option<raid::Visit>,
     storm: bool,
     creeper: bool,
     hostiles: bool,
@@ -387,6 +504,8 @@ pub struct State {
     minecart: bool,
     ride: bool,
     mounts: Option<bool>,
+    goat_fox: Option<bool>,
+    happy_ghast: Option<bool>,
     companions: bool,
     strider: bool,
     recipe: bool,
@@ -410,7 +529,33 @@ pub struct State {
     stay: bool,
 }
 
+// One bot per process, with one outstanding request. Statistics are answered
+// in the play input queue, whereas a command can overtake earlier clicks.
+static INPUT_PROCESSED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+async fn input_barrier(bot: &Client) -> eyre::Result<()> {
+    use azalea::protocol::packets::game::s_client_command::{Action, ServerboundClientCommand};
+    bot.write_packet(ServerboundClientCommand {
+        action: Action::RequestStats,
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        INPUT_PROCESSED.notified(),
+    )
+    .await
+    .map_err(|_| eyre::eyre!("no statistics reply after play input"))
+}
+
 async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
+    if let Event::Packet(packet) = &event
+        && matches!(
+            &**packet,
+            azalea::protocol::packets::game::ClientboundGamePacket::AwardStats(_)
+        )
+    {
+        INPUT_PROCESSED.notify_one();
+    }
+
     if let Some((x, y, z)) = state.ram_position {
         match event {
             Event::Init | Event::Spawn => {
@@ -455,6 +600,23 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
         }
         return Ok(());
     }
+    // Azalea can miss Spawn if the chunk is already loaded. Keep early Init
+    // handlers and deliver one Spawn from readiness, even across respawns.
+    match event {
+        Event::Spawn => Ok(()),
+        Event::Init => {
+            dispatch(bot.clone(), Event::Init, state.clone()).await?;
+            if let Err(error) = buckets::wait_for_spawn(&bot).await {
+                eprintln!("[{}] {error}", bot.username());
+                std::process::exit(1);
+            }
+            dispatch(bot, Event::Spawn, state).await
+        }
+        _ => dispatch(bot, event, state).await,
+    }
+}
+
+async fn dispatch(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     if state.survival {
         return survival(bot, event).await;
     }
@@ -503,6 +665,12 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     if let Some(restart) = state.border {
         return border::handle(bot, event, restart).await;
     }
+    if let Some(restart) = state.locations {
+        return locations::handle(bot, event, restart).await;
+    }
+    if state.world_edit {
+        return world_edit::handle(bot, event).await;
+    }
     if state.execute {
         return execute::handle(bot, event).await;
     }
@@ -545,6 +713,9 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     if state.illagers {
         return illagers::handle(bot, event).await;
     }
+    if let Some(visit) = state.raid {
+        return raid::handle(bot, event, visit).await;
+    }
     if state.zombie_variants {
         return zombie_variants::handle(bot, event).await;
     }
@@ -559,6 +730,15 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     }
     if state.piston_entities {
         return piston_entities::handle(bot, event).await;
+    }
+    if state.sculk {
+        return sculk::handle(bot, event).await;
+    }
+    if state.allay_sniffer {
+        return allay_sniffer::handle(bot, event).await;
+    }
+    if let Some(restart) = state.warden {
+        return warden::handle(bot, event, restart).await;
     }
     if state.redstone {
         return redstone::handle(bot, event).await;
@@ -599,6 +779,12 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     if state.companions {
         return companions::handle(bot, event).await;
     }
+    if let Some(restart) = state.goat_fox {
+        return goat_fox::handle(bot, event, restart).await;
+    }
+    if let Some(restart) = state.happy_ghast {
+        return happy_ghast::handle(bot, event, restart).await;
+    }
     if let Some(restart) = state.mounts {
         return mounts::handle(bot, event, restart).await;
     }
@@ -623,8 +809,11 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     if state.plants {
         return plants::handle(bot, event).await;
     }
-    if state.wither {
-        return wither::handle(bot, event).await;
+    if state.trials {
+        return trials::handle(bot, event).await;
+    }
+    if let Some(restarted) = state.wither {
+        return wither::handle(bot, event, restarted).await;
     }
     if state.copper {
         return copper::handle(bot, event).await;
@@ -632,14 +821,44 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     if state.cauldron {
         return cauldrons::handle(bot, event).await;
     }
+    if state.sea_life {
+        return sea_life::handle(bot, event).await;
+    }
+    if state.guardian {
+        return guardian::handle(bot, event).await;
+    }
     if state.aquatic {
         return aquatic::handle(bot, event).await;
+    }
+    if state.sulphur_cube {
+        return sulphur_cube::handle(bot, event).await;
+    }
+    if state.shulkers {
+        return shulkers::handle(bot, event).await;
+    }
+    if let Some(restarted) = state.dragon {
+        return dragon::handle(bot, event, restarted).await;
+    }
+    if state.sulphur_spring {
+        return sulphur_spring::handle(bot, event).await;
     }
     if state.bucket {
         return buckets::handle(bot, event).await;
     }
     if let Some(restart) = state.advancements {
         return advancements::handle(bot, event, state.book, restart).await;
+    }
+    if state.command_blocks {
+        return command_blocks::handle(bot, event).await;
+    }
+    if state.tick {
+        return tick::handle(bot, event).await;
+    }
+    if let Some(restart) = state.datapacks {
+        return datapacks::handle(bot, event, state.book, restart).await;
+    }
+    if let Some(restart) = state.functions {
+        return functions::handle(bot, event, restart).await;
     }
     if let Some(restart) = state.bundles {
         return bundles::handle(bot, event, restart).await;
@@ -661,6 +880,27 @@ async fn handle(bot: Client, event: Event, state: State) -> eyre::Result<()> {
     }
     if state.smelt {
         return smelt(bot, event).await;
+    }
+    if let Some(restart) = state.structure_blocks {
+        return structure_blocks::handle(bot, event, restart).await;
+    }
+    if let Some(restart) = state.far_mobs {
+        return far_mobs::handle(bot, event, restart).await;
+    }
+    if let Some(restart) = state.data {
+        return data::handle(bot, event, restart).await;
+    }
+    if let Some(restart) = state.displays {
+        return displays::handle(bot, event, restart).await;
+    }
+    if let Some(restart) = state.mannequin {
+        return mannequins::handle(bot, event, restart).await;
+    }
+    if let Some(restart) = state.cushions {
+        return cushions::handle(bot, event, restart).await;
+    }
+    if let Some(restart) = state.armour_stands {
+        return armour_stands::handle(bot, event, restart).await;
     }
     if let Some(restart) = state.decor {
         return decor::handle(bot, event, restart, state.decor_wire).await;
@@ -1257,4 +1497,30 @@ async fn path(bot: Client, event: Event) -> eyre::Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn commands_start_from_init_even_if_spawn_is_missing_or_late() {
+    use azalea::{
+        client_chat::handler::SendChatKindEvent, ecs::message::Messages, entity::InLoadedChunk,
+    };
+
+    let mut world = azalea::ecs::world::World::new();
+    world.init_resource::<Messages<SendChatKindEvent>>();
+    let entity = world.spawn((Account::offline("alice"), InLoadedChunk)).id();
+    let bot = Client::new(entity, Arc::new(world.into()));
+    let state = State {
+        commands: vec!["list".into()],
+        ..Default::default()
+    };
+    for event in [Event::Init, Event::Spawn] {
+        handle(bot.clone(), event, state.clone()).await.unwrap();
+        assert_eq!(
+            bot.ecs
+                .read()
+                .resource::<Messages<SendChatKindEvent>>()
+                .len(),
+            1
+        );
+    }
 }

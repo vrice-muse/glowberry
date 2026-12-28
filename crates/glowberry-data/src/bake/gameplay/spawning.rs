@@ -1,13 +1,14 @@
 use std::sync::OnceLock;
 
-use glowberry_bake::{Error, Pod, Section, Source, Span, Str, Writer, Zeroable};
+use glowberry_bake::{Error, Pod, Resource, Section, Source, Span, Str, Writer, Zeroable};
 use serde_json::Value;
 
-use super::{File, Tag};
+use super::{File, OrderedTags, Tag};
 use crate::{
     BiomeClimate, EntityTypeId, SyncedRegistry,
+    bake::entries::{self, Reader},
     spawns::{
-        Category, SpawnBounds, SpawnCost, SpawnEntry, SpawnList, StructureSpawns, VariantBiome,
+        Category, SpawnBounds, SpawnCost, SpawnEntry, SpawnList, StructureSpawns, VariantPlace,
         VariantRule,
     },
 };
@@ -32,7 +33,9 @@ pub(crate) struct Sections {
     structures: Section<StructureRoot>,
     variants: Section<VariantRoot>,
     light: Section<LightRoot>,
+    colours: Section<Span<Palette>>,
     targets: Section<TargetRoot>,
+    landmarks: Section<LandmarkRoot>,
 }
 
 #[repr(C)]
@@ -99,6 +102,10 @@ struct VariantRegistry {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Rule {
+    /// The structures it takes, or the name of a biome tag only a pack has.
+    names: Span<Str>,
+    /// The least and the most moonlight.
+    moon: [f32; 2],
     tag: Tag,
     priority: i32,
     biome: u16,
@@ -106,12 +113,24 @@ struct Rule {
     id: u8,
 }
 
+impl Rule {
+    const ANY: u8 = 0;
+    const BIOME: u8 = 1;
+    const TAG: u8 = 2;
+    const NAMED_TAG: u8 = 3;
+    const STRUCTURE: u8 = 4;
+    const MOON: u8 = 5;
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LightRoot {
     patrol_start: i32,
     sky: Span<SkyFrame>,
+    sky_factor: Span<SkyFrame>,
+    stars: Span<SkyFrame>,
     surface_slime: [f32; 8],
+    phases: [u8; 8],
     monster: [[u8; 3]; 3],
     padding: [u8; 3],
 }
@@ -122,6 +141,12 @@ struct SkyFrame {
     time: i64,
     level: f32,
     padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LandmarkRoot {
+    dolphin: Span<Str>,
 }
 
 #[repr(C)]
@@ -150,22 +175,30 @@ pub(crate) struct Light {
     pub patrol_start: i32,
     pub sky: &'static [(i64, f32)],
     pub surface_slime: [f32; 8],
+    pub phases: [u8; 8],
     pub monster: [[u8; 3]; 3],
 }
 
 pub(crate) type SpawnTarget = [Option<[f32; 2]>; 6];
 
 impl Sections {
-    pub(crate) fn bake(source: &dyn Source, out: &mut Writer) -> Result<Self, Error> {
+    pub(in crate::bake) fn bake(
+        source: &dyn Source,
+        reader: &mut Reader,
+        out: &mut Writer,
+    ) -> Result<Self, Error> {
         let (biomes, biome_spawn_entries) =
             out.try_section_pair(|records, entries| Ok((biomes(source, records, entries)?, 0)))?;
+        let files = source.resources("worldgen/structure")?;
         Ok(Self {
             biomes,
             biome_spawn_entries,
-            structures: out.try_section(|out| structures(source, out))?,
-            variants: out.try_section(|out| variants(source, out))?,
+            structures: out.try_section(|out| structures(source, &files, out))?,
+            variants: out.try_section(|out| variants(source, reader, &files, out))?,
             light: out.try_section(|out| light(source, out))?,
+            colours: out.try_section(|out| colours(source, out))?,
             targets: out.try_section(|out| targets(source, out))?,
+            landmarks: out.try_section(|out| landmarks(source, out))?,
         })
     }
 }
@@ -249,10 +282,23 @@ pub(crate) fn variant_data() -> &'static Variants {
                     .map(|rule| VariantRule {
                         id: rule.id,
                         priority: rule.priority,
-                        biome: match rule.kind {
-                            0 => VariantBiome::Any,
-                            1 => VariantBiome::One(rule.biome),
-                            2 => VariantBiome::Tag(rule.tag.key()),
+                        place: match rule.kind {
+                            Rule::ANY => VariantPlace::Any,
+                            Rule::BIOME => VariantPlace::Biome(rule.biome),
+                            Rule::TAG => VariantPlace::Biomes(rule.tag.key()),
+                            // Tags are checked as the packs load, so it is
+                            // there.
+                            Rule::NAMED_TAG => {
+                                let name = view.str(view.slice(rule.names)[0]);
+                                crate::TagKey::lookup(BIOMES, name)
+                                    .map_or(VariantPlace::Nowhere, VariantPlace::Biomes)
+                            }
+                            Rule::STRUCTURE => {
+                                let names = view.slice(rule.names).iter();
+                                let names: Vec<_> = names.map(|&name| view.str(name)).collect();
+                                VariantPlace::Structures(names.leak())
+                            }
+                            Rule::MOON => VariantPlace::Moon(rule.moon),
                             _ => unreachable!("invalid baked variant rule"),
                         },
                     })
@@ -261,6 +307,152 @@ pub(crate) fn variant_data() -> &'static Variants {
             })
             .collect::<Vec<_>>()
             .leak()
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Palette {
+    key: Str,
+    base: [u32; 3],
+    biomes: Span<[u32; 2]>,
+    day: Span<[u32; 2]>,
+}
+
+/// Only commands that compare colours need this part of the image.
+pub fn environment_colour(
+    name: &str,
+    dimension: usize,
+    biome: Option<u16>,
+    time: i64,
+) -> Option<[f32; 4]> {
+    static DATA: OnceLock<glowberry_bake::View<Span<Palette>>> = OnceLock::new();
+    let data = DATA.get_or_init(|| crate::bake::section(|root| root.spawning.colours));
+    let row = data
+        .slice(**data)
+        .iter()
+        .find(|p| data.str(p.key) == name)?;
+    let channels = |v: u32| v.to_be_bytes().map(|byte| f32::from(byte) / 255.);
+    let mut base = *row.base.get(dimension)?;
+    if let Some(index) = biome {
+        let overrides = data.slice(row.biomes);
+        if let Ok(at) = overrides.binary_search_by_key(&u32::from(index), |pair| pair[0]) {
+            base = overrides[at][1];
+        }
+    }
+    let base = channels(base);
+    let frames = data.slice(row.day);
+    if dimension != 0 || frames.is_empty() {
+        return Some(base);
+    }
+    let time = time.rem_euclid(24000) as u32;
+    let next = frames.partition_point(|pair| pair[0] <= time);
+    let [start, a] = frames[(next + frames.len() - 1) % frames.len()];
+    let [end, b] = frames[next % frames.len()];
+    let fraction = ((time + 24000 - start) % 24000) as f32 / ((end + 24000 - start) % 24000) as f32;
+    let (a, b) = (channels(a), channels(b));
+    Some(std::array::from_fn(|i| {
+        base[i] * (a[i] + (b[i] - a[i]) * fraction)
+    }))
+}
+
+fn colours(source: &dyn Source, out: &mut Writer) -> Result<Span<Palette>, Error> {
+    // Defaults from the environment reader without a dimension or biome.
+    let defaults = [
+        ("ambient_light_color", 0),
+        ("block_light_tint", 0xffd88c),
+        ("cloud_color", 0),
+        ("fog_color", 0),
+        ("night_vision_color", 0x999999),
+        ("sky_color", 0),
+        ("sky_light_color", 0xffffff),
+        ("sunrise_sunset_color", 0),
+        ("water_fog_color", 0x050533),
+    ];
+    let mut entries = Vec::new();
+    for (name, default) in defaults {
+        let key = format!("minecraft:visual/{name}");
+        let mut base = [default; 3];
+        if name == "sunrise_sunset_color" {
+            // This track replaces its input. Other tracks multiply it.
+            base[0] = 0xffffffff;
+        }
+        entries.push((key, base, Vec::new()));
+    }
+    let read = |file: &File, v: &Value| {
+        v.as_str()
+            .and_then(|s| s.strip_prefix('#'))
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            .ok_or_else(|| file.invalid("expected an environment colour"))
+    };
+    for (i, name) in ["overworld", "the_nether", "the_end"]
+        .into_iter()
+        .enumerate()
+    {
+        let file = File::resource("dimension_type", name);
+        let doc = file.read(source)?;
+        for (key, base, _) in &mut entries {
+            if let Some(value) = doc["attributes"].get(&*key) {
+                base[i] = read(&file, value)?;
+            }
+        }
+    }
+    for (i, name) in SyncedRegistry::get(BIOMES)
+        .unwrap()
+        .entries
+        .iter()
+        .enumerate()
+    {
+        let file = File::resource("worldgen/biome", name);
+        let doc = file.read(source)?;
+        for (key, _, biomes) in &mut entries {
+            if let Some(value) = doc["attributes"].get(&*key) {
+                biomes.push([i as u32, read(&file, value)?]);
+            }
+        }
+    }
+    let file = File::resource("timeline", "day");
+    let doc = file.read(source)?;
+    let mut rows = Vec::new();
+    for (key, base, biomes) in entries {
+        let mut day = Vec::new();
+        if let Some(track) = doc["tracks"].get(&key) {
+            for frame in file.array(&track["keyframes"], "colour keyframes")? {
+                day.push([
+                    file.integer(&frame["ticks"], "ticks")?,
+                    read(&file, &frame["value"])?,
+                ]);
+            }
+            if day.len() < 2
+                || day.iter().any(|f| f[0] >= 24000)
+                || day.windows(2).any(|w| w[0][0] >= w[1][0])
+            {
+                return Err(file.invalid("expected increasing times in the day"));
+            }
+        }
+        rows.push(Palette {
+            key: out.str(&key),
+            base,
+            biomes: out.slice(&biomes),
+            day: out.slice(&day),
+        });
+    }
+    Ok(out.slice(&rows))
+}
+
+/// Read visual tracks only when a command asks for one.
+pub(crate) fn visual_track(stars: bool) -> &'static [(i64, f32)] {
+    type Frames = OnceLock<Box<[(i64, f32)]>>;
+    static SKY: Frames = OnceLock::new();
+    static STARS: Frames = OnceLock::new();
+    let frames = if stars { &STARS } else { &SKY };
+    frames.get_or_init(|| {
+        let data = crate::bake::section_data(|root| root.spawning.light);
+        let root = data.root();
+        data.slice(if stars { root.stars } else { root.sky_factor })
+            .iter()
+            .map(|r| (r.time, r.level))
+            .collect()
     })
 }
 
@@ -278,6 +470,7 @@ pub(crate) fn light_data() -> &'static Light {
                 .collect::<Vec<_>>()
                 .leak(),
             surface_slime: root.surface_slime,
+            phases: root.phases,
             monster: root.monster,
         }
     })
@@ -292,6 +485,24 @@ pub(crate) fn spawn_targets() -> &'static [SpawnTarget] {
             .map(|r| std::array::from_fn(|i| ((r.present & (1 << i)) != 0).then_some(r.ranges[i])))
             .collect::<Vec<_>>()
             .leak()
+    })
+}
+
+pub(crate) fn dolphin_landmarks() -> &'static [&'static str] {
+    static DATA: OnceLock<&[&str]> = OnceLock::new();
+    DATA.get_or_init(|| {
+        let view = crate::bake::section(|root| root.spawning.landmarks);
+        let names = view.slice(view.dolphin).iter().map(|&name| view.str(name));
+        names.collect::<Vec<_>>().leak()
+    })
+}
+
+fn landmarks(source: &dyn Source, out: &mut Writer) -> Result<LandmarkRoot, Error> {
+    let mut tags = OrderedTags::default();
+    let names = tags.entries(source, "worldgen/structure", "minecraft:dolphin_located")?;
+    let names: Vec<_> = names.iter().map(|name| out.str_shared(name)).collect();
+    Ok(LandmarkRoot {
+        dolphin: out.slice(&names),
     })
 }
 
@@ -415,10 +626,14 @@ fn count_range(file: &File, value: &Value) -> Result<(u8, u8), Error> {
     Ok((min, max))
 }
 
-fn structures(source: &dyn Source, out: &mut Writer) -> Result<StructureRoot, Error> {
+fn structures(
+    source: &dyn Source,
+    files: &[Resource],
+    out: &mut Writer,
+) -> Result<StructureRoot, Error> {
     let mut lists: [Vec<Structure>; CATEGORIES.len()] = std::array::from_fn(|_| Vec::new());
-    for resource in source.resources("worldgen/structure")? {
-        let file = File(resource.path);
+    for resource in files {
+        let file = File(resource.path.clone());
         let doc = file.read(source)?;
         for (index, category) in CATEGORIES.into_iter().enumerate() {
             let entry = &doc["spawn_overrides"][category];
@@ -444,43 +659,107 @@ fn structures(source: &dyn Source, out: &mut Writer) -> Result<StructureRoot, Er
     })
 }
 
-fn variants(source: &dyn Source, out: &mut Writer) -> Result<VariantRoot, Error> {
+fn variants(
+    source: &dyn Source,
+    reader: &mut Reader,
+    structures: &[Resource],
+    out: &mut Writer,
+) -> Result<VariantRoot, Error> {
     let biomes = SyncedRegistry::get(BIOMES).expect("biome registry");
+    let mut tags = OrderedTags::default();
     let mut registries = Vec::new();
-    for registry in crate::SYNCED_REGISTRIES
+    for registry in SyncedRegistry::all()
         .iter()
         .filter(|r| r.name.ends_with("_variant"))
     {
+        // Spawn conditions are omitted from the wire, so the packet
+        // budget alone cannot bound the work of choosing a variant.
+        let mut remaining = 4096usize;
         let mut rules = Vec::new();
         let kind = crate::bake::registry_dir(registry.name);
         for (id, name) in registry.entries.iter().enumerate() {
             let file = File::resource(&kind, name);
-            let doc = file.read(source)?;
+            let doc = entries::read(reader, source, registry.name, name)?;
             for entry in doc["spawn_conditions"].as_array().into_iter().flatten() {
                 let condition = &entry["condition"];
-                let mut rule = Rule::zeroed();
+                let mut spend = |count: usize| -> Result<(), Error> {
+                    remaining = remaining.checked_sub(count).ok_or_else(|| {
+                        file.invalid("more than 4096 spawn condition tests in this registry")
+                    })?;
+                    Ok(())
+                };
+                spend(1)?;
+                let mut rule = Rule {
+                    id: u8::try_from(id).map_err(|e| file.invalid(e))?,
+                    priority: file.integer(&entry["priority"], "priority")?,
+                    ..Rule::zeroed()
+                };
                 match condition["type"].as_str() {
-                    None => {}
                     Some("minecraft:biome") => {
-                        let Some(name) = condition["biomes"].as_str() else {
+                        let named = &condition["biomes"];
+                        if let Some(tag) = named.as_str().and_then(|name| name.strip_prefix('#')) {
+                            if crate::generation::BAKED.lookup(BIOMES, tag).is_some() {
+                                rule.kind = Rule::TAG;
+                                rule.tag = Tag::resolve(&file, BIOMES, tag)?;
+                            } else {
+                                rule.kind = Rule::NAMED_TAG;
+                                let name = out.str_shared(tag);
+                                rule.names = out.slice_shared(&[name]);
+                            }
+                            rules.push(rule);
                             continue;
-                        };
-                        if let Some(tag) = name.strip_prefix('#') {
-                            rule.kind = 2;
-                            rule.tag = Tag::resolve(&file, BIOMES, tag)?;
-                        } else {
-                            rule.kind = 1;
-                            rule.biome =
-                                biomes
-                                    .id_of(name)
-                                    .and_then(|id| u16::try_from(id).ok())
-                                    .ok_or_else(|| file.invalid(format!("unknown biome {name}")))?;
                         }
+                        let list = named.as_array().map_or(std::slice::from_ref(named), |l| l);
+                        spend(list.len().saturating_sub(1))?;
+                        for name in list {
+                            let known = name.as_str().and_then(|name| biomes.id_of(name));
+                            rule.kind = Rule::BIOME;
+                            rule.biome = known
+                                .and_then(|id| u16::try_from(id).ok())
+                                .ok_or_else(|| file.invalid(format!("unknown biome {name}")))?;
+                            rules.push(rule);
+                        }
+                        continue;
                     }
-                    Some(_) => continue,
+                    Some("minecraft:structure") => {
+                        rule.kind = Rule::STRUCTURE;
+                        let named = &condition["structures"];
+                        let names = if let Some(tag) =
+                            named.as_str().and_then(|name| name.strip_prefix('#'))
+                        {
+                            let ids = tags.entries(source, "worldgen/structure", tag)?;
+                            spend(ids.len().saturating_sub(1))?;
+                            ids.iter().map(|id| out.str_shared(id)).collect::<Vec<_>>()
+                        } else {
+                            let list = named
+                                .as_array()
+                                .map_or(std::slice::from_ref(named), Vec::as_slice);
+                            spend(list.len().saturating_sub(1))?;
+                            let mut names = Vec::new();
+                            for name in list {
+                                let id = entries::full_id(name)
+                                    .map_err(|problem| file.invalid(problem))?;
+                                // The spawn overrides have already read these files in id order.
+                                if structures.binary_search_by(|r| r.id.cmp(&id)).is_err() {
+                                    return Err(file.invalid(format!("there is no structure {id}")));
+                                }
+                                names.push(out.str_shared(&id));
+                            }
+                            names
+                        };
+                        rule.names = out.slice_shared(&names);
+                    }
+                    Some("minecraft:moon_brightness") => {
+                        rule.kind = Rule::MOON;
+                        let range = &condition["range"];
+                        let bound = |key: &str, open: f64| {
+                            let exact = range.as_f64();
+                            exact.or(range[key].as_f64()).unwrap_or(open) as f32
+                        };
+                        rule.moon = [bound("min", f32::MIN.into()), bound("max", f32::MAX.into())];
+                    }
+                    _ => (),
                 }
-                rule.id = u8::try_from(id).map_err(|e| file.invalid(e))?;
-                rule.priority = file.integer(&entry["priority"], "priority")?;
                 rules.push(rule);
             }
         }
@@ -513,20 +792,23 @@ fn light(source: &dyn Source, out: &mut Writer) -> Result<LightRoot, Error> {
     }
     let file = File::resource("timeline", "day");
     let doc = file.read(source)?;
-    let mut sky = Vec::new();
-    for frame in file.array(
-        &doc["tracks"]["minecraft:gameplay/sky_light_level"]["keyframes"],
-        "sky light keyframes",
-    )? {
-        sky.push(SkyFrame {
-            time: file.integer(&frame["ticks"], "ticks")?,
-            level: file.float(&frame["value"], "sky light level")?,
-            padding: 0,
-        });
-    }
-    if sky.is_empty() {
-        return Err(file.invalid("expected at least one sky light keyframe"));
-    }
+    let mut track = |name: &str| -> Result<_, Error> {
+        let mut values = Vec::new();
+        for frame in file.array(&doc["tracks"][name]["keyframes"], "day keyframes")? {
+            values.push(SkyFrame {
+                time: file.integer(&frame["ticks"], "ticks")?,
+                level: file.float(&frame["value"], "light level")?,
+                padding: 0,
+            });
+        }
+        if values.is_empty() {
+            return Err(file.invalid("expected at least one light keyframe"));
+        }
+        Ok(out.slice(&values))
+    };
+    let sky = track("minecraft:gameplay/sky_light_level")?;
+    let sky_factor = track("minecraft:visual/sky_light_factor")?;
+    let stars = track("minecraft:visual/star_brightness")?;
     let file = File::resource("timeline", "moon");
     let doc = file.read(source)?;
     let track = &doc["tracks"]["minecraft:gameplay/surface_slime_spawn_chance"];
@@ -544,6 +826,23 @@ fn light(source: &dyn Source, out: &mut Writer) -> Result<LightRoot, Error> {
         }
         surface_slime[day] = file.float(&frame["value"], "surface slime chance")?;
     }
+    let track = &doc["tracks"]["minecraft:visual/moon_phase"];
+    let frames = file.array(&track["keyframes"], "moon phases")?;
+    let mut phases = [0; 8];
+    if frames.len() != phases.len() {
+        return Err(file.invalid("expected eight moon phases"));
+    }
+    for (day, frame) in frames.iter().enumerate() {
+        if frame["ticks"] != day * 24_000 {
+            return Err(file.invalid("expected daily moon phases"));
+        }
+        let name = file.text(&frame["value"], "moon phase")?;
+        phases[day] = crate::spawns::MOON_PHASES
+            .iter()
+            .position(|&id| id == name)
+            .ok_or_else(|| file.invalid(format!("unknown moon phase {name}")))?
+            as u8;
+    }
     let file = File::resource("timeline", "early_game");
     let doc = file.read(source)?;
     let frames = file.array(&doc["tracks"][PATROLS]["keyframes"], "patrol keyframes")?;
@@ -555,8 +854,11 @@ fn light(source: &dyn Source, out: &mut Writer) -> Result<LightRoot, Error> {
     }
     Ok(LightRoot {
         patrol_start: file.integer(&after["ticks"], "ticks")?,
-        sky: out.slice(&sky),
+        sky,
+        sky_factor,
+        stars,
         surface_slime,
+        phases,
         monster,
         padding: [0; 3],
     })
@@ -604,4 +906,31 @@ fn targets(source: &dyn Source, out: &mut Writer) -> Result<TargetRoot, Error> {
     Ok(TargetRoot {
         targets: out.slice(&targets),
     })
+}
+
+#[test]
+fn structure_lists_spend_the_spawn_budget_before_lookup() {
+    use glowberry_bake::{LayeredSource, MemorySource};
+    let run = |count, id| {
+        let variant = serde_json::json!({"asset_id":"test:a","baby_asset_id":"test:b",
+            "spawn_conditions":[{"priority":1,"condition":{"type":"structure",
+                "structures":vec![id;count]}}]});
+        let source = LayeredSource {
+            base: crate::tests::files(),
+            overlay: MemorySource::new([(
+                "data/minecraft/cat_variant/all_black.json".into(),
+                variant.to_string().into_bytes(),
+            )]),
+        };
+        Sections::bake(&source, &mut Reader::default(), &mut Writer::new()).err()
+    };
+    let error = run(4097, "test:missing").unwrap().to_string();
+    assert!(error.contains("4096 spawn condition tests"), "{error}");
+    let others = SyncedRegistry::get("minecraft:cat_variant")
+        .unwrap()
+        .entries
+        .len()
+        - 1;
+    assert!(run(4096 - others, "minecraft:swamp_hut").is_none());
+    assert!(run(4097 - others, "minecraft:swamp_hut").is_some());
 }

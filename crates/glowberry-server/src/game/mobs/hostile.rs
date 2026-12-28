@@ -1,12 +1,15 @@
 //! Hostile goals on the game thread, before navigation and movement.
 
 use glowberry_anvil::Difficulty;
-use glowberry_data::{Aabb, block};
+use glowberry_data::{Aabb, block, enchantments::ValueKind};
 use glowberry_protocol::packets::play::GameMode;
 
-use super::{Game, Mob, Player, Pursuit, Slot, Target, distance_squared, melee_attribute};
+use super::{
+    Game, Mob, Player, Pursuit, Slot, Target, distance_squared, melee_attribute, ranged::hand_state,
+};
 use crate::{
     effects::{Effect, EffectId},
+    enchantments::{self, Context, MAIN},
     entity::{
         Entities,
         mob::{
@@ -15,7 +18,9 @@ use crate::{
         },
         physics,
     },
-    game::{effects::Living, ray::Ray},
+    game::{combat, effects::Living, projectiles::HitSource, ray::Ray},
+    vitals::DamageKind,
+    world::World,
 };
 
 impl Game {
@@ -45,8 +50,11 @@ impl Game {
         } else {
             return false;
         };
-        let persistent = self.entities.excluded_from_spawn_caps(slot)
-            || crate::entity::mob::vanilla::zombie::keeps_villager(mob);
+        let keeps_villager = crate::entity::mob::vanilla::zombie::keeps_villager(mob);
+        // A raid holds its raiders here, so this is where one that is over lets go.
+        let persistent = keeps_villager
+            || self.entities.excluded_from_spawn_caps(slot)
+                && !(self.retire_raider(slot) && !self.entities.excluded_from_spawn_caps(slot));
         let mob = self.entities.mob_mut(slot);
         let peaceful = rules.in_peaceful && self.world.difficulty() == Difficulty::Peaceful;
         let mut discard = peaceful;
@@ -92,13 +100,19 @@ impl Game {
         discard
     }
 
-    pub(super) fn tick_hostile_fire(&mut self, slot: Slot, hostile: &Hostile) {
+    pub(super) fn tick_exposed_fire(&mut self, slot: Slot) {
         let mob = self.entities.mob_mut(slot);
         // These boundaries come from the overworld's monsters_burn timeline.
-        let daylight = hostile.burns_in_daylight
-            && mob.health > 0.0
-            && !(12542..23460).contains(&self.world.day_time().rem_euclid(24000));
-        if !daylight && mob.fire <= 0 {
+        let shade = mob
+            .ty
+            .hooks
+            .sunshade
+            .or_else(|| mob.ty.hostile.as_ref()?.burns_in_daylight.then_some("head"))
+            .filter(|_| {
+                mob.health > 0.0
+                    && !(12542..23460).contains(&self.world.day_time().rem_euclid(24000))
+            });
+        if shade.is_none() && mob.fire <= 0 {
             return;
         }
         let [x, y, z] = mob.pos;
@@ -108,15 +122,15 @@ impl Game {
             || self.world.rains_at(eye)
             || self.world.rains_at(feet);
         let damage = mob.tick_fire(wet);
-        if daylight
+        if let Some(shade) = shade
             && !wet
             && self.world.block(feet) != block::POWDER_SNOW
             && self.world.sees_sky(eye)
             && self.rng.next_f32() < 0.04
         {
-            if mob.equipment("head").is_empty() {
+            if mob.equipment(shade).is_empty() {
                 mob.ignite(160);
-            } else if self.rng.below(2) != 0 {
+            } else if shade == "head" && self.rng.below(2) != 0 {
                 self.wear_mob_armour(slot, 5, "head", 1);
             }
         }
@@ -149,29 +163,62 @@ impl Game {
         if self.entities.mob(slot).ty.hooks.flight == Some(crate::entity::mob::FlightGoal::Swoop) {
             return None;
         }
+        if self.entities.mob(slot).ty.hooks.attack == Some(AttackGoal::TuskedHunt) {
+            return self.zoglin_goal(slot, hostile.melee.as_ref()?);
+        }
         if hostile.targeting.search_interval == 0 {
-            self.entities.mob_mut(slot).goal_target = 0;
+            if self.entities.mob(slot).ty.hooks.goal.is_none() {
+                self.entities.mob_mut(slot).goal_target = 0;
+            }
             return None;
         }
         if self.entities.mob(slot).ty.hooks.attack == Some(AttackGoal::Gaze) {
             return self.enderman_goal(slot, hostile);
         }
         let mob = self.entities.mob(slot);
+        if mob.ty.hooks.attack == Some(AttackGoal::Witch)
+            && !self.world.raids.list.is_empty()
+            && let Some(patient) = self.witch_patient(slot)
+        {
+            let id = self.entities.mob(patient).id;
+            let mob = self.entities.mob_mut(slot);
+            if mob.goal_target != id {
+                mob.goal_target = id;
+                let mut state = mob.goals.hostile();
+                state.attack_cooldown = 0;
+                state.unseen = 0;
+                mob.goals.set_hostile(state);
+                mob.reset_navigation();
+            }
+            return self.raider_goal(slot, Some(Living::Mob(patient)), hostile);
+        }
+        let mob = self.entities.mob(slot);
         let update = mob.goal_update();
         let mut state = mob.goals.hostile();
         let range = mob.follow_range();
-        let can_see = |mob: &Mob, player: &Player| {
+        let can_see = |world: &World, mob: &Mob, player: &Player| {
             let [x, y, z] = mob.pos;
             !Ray::between(
                 [x, y + mob.dimensions()[2], z],
                 player.actor().eye_position(),
             )
-            .hits_collision(&self.world)
+            .hits_collision(world)
         };
         let now = self.world.game_time();
+        let universal = self
+            .world
+            .game_rules()
+            .get_bool("minecraft:universal_anger", false);
         let valid = |player: &Player| {
             attackable(player)
-                && super::nether::may_target(mob, player, now)
+                && mob.ty.hooks.neutral.is_none_or(|spec| {
+                    super::neutral::is_angry_at(mob, spec, player, now, universal)
+                })
+                && mob
+                    .ty
+                    .hooks
+                    .can_target_player
+                    .is_none_or(|allow| allow(mob, player))
                 && (!mob.ty.hooks.aquatic_hunter
                     || !physics::Terrain::bright_outside(&self.world)
                     || physics::in_water(&self.world, player.position))
@@ -185,7 +232,17 @@ impl Game {
             })
             .flatten();
         let frostbite = mob.ty.hooks.attack == Some(AttackGoal::IceBalls);
-        let hunts_mobs = frostbite
+        let social = super::company::is_social(mob);
+        // Hoglins hold on to a foe for longer than they would look for one.
+        let hold = if social && !super::company::is_kin(mob) {
+            range.max(super::company::SIGHT)
+        } else {
+            range
+        };
+        let hunts_mobs = social
+            || matches!(mob.ty.hooks.attack, Some(AttackGoal::Beam { .. }))
+            || frostbite
+            || mob.ty.hooks.attack == Some(AttackGoal::Gusts)
             || crate::entity::mob::vanilla::zombie::infects(mob.type_id.name())
             || matches!(mob.ty.hooks.attack, Some(AttackGoal::Raider(_)));
         let mut prey = if hunts_mobs && mob.goal_target != 0 && target.is_none() {
@@ -194,20 +251,21 @@ impl Game {
                 .filter(|&slot| Entities::is_mob(slot))
                 .filter(|&slot| {
                     let prey = self.entities.mob(slot);
-                    can_hunt(mob, prey) && distance_squared(mob.pos, prey.pos) <= range * range
+                    can_hunt(mob, prey) && distance_squared(mob.pos, prey.pos) <= hold * hold
                 })
         } else {
             None
         };
+        let mut acquired_neutral = None;
         if update {
             target = target.filter(|&index| {
                 let player = &self.players[index];
-                if distance_squared(mob.pos, player.position) > range * range
+                if distance_squared(mob.pos, player.position) > hold * hold
                     || !within_height(mob, player)
                 {
                     return false;
                 }
-                let visible = can_see(mob, player);
+                let visible = can_see(&self.world, mob, player);
                 sight = Some(visible);
                 state.unseen = if visible {
                     0
@@ -218,8 +276,19 @@ impl Game {
             });
             let interval = hostile.targeting.search_interval;
             let shy = mob.ty.hooks.shy_in_light && super::spider::too_bright(&self.world, mob);
-            if target.is_none() && !shy && self.rng.below(interval) == 0 {
-                target = self
+            let delayed_neutral =
+                mob.ty.hooks.neutral.is_some() && self.neutral_scan_delayed(mob.id, now);
+            let looks = if social {
+                // Once a second, on one of its goal updates.
+                (mob.ticks.wrapping_add(1).wrapping_add(mob.id as u32)).is_multiple_of(20)
+            } else {
+                !shy && !delayed_neutral && self.rng.below(interval) == 0
+            };
+            // Piglins go for whoever is nearest each time, or for the one who
+            // has wronged them.
+            let fickle = super::company::is_kin(mob);
+            if (target.is_none() || fickle) && looks {
+                let found = self
                     .players
                     .iter()
                     .enumerate()
@@ -231,14 +300,31 @@ impl Game {
                         let [x, y, z] = mob.pos;
                         let eye_distance =
                             distance_squared([x, y + mob.dimensions()[2], z], player.position);
-                        (distance <= visible_range.max(2.0).powi(2))
-                            .then_some((eye_distance, index))
+                        let min_sq = hostile.targeting.min_range * hostile.targeting.min_range;
+                        ((min_sq == 0. || distance > min_sq)
+                            && distance <= visible_range.max(2.0).powi(2))
+                        .then_some((eye_distance, index))
                     })
-                    .filter(|&(_, index)| can_see(mob, &self.players[index]))
-                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .filter(|&(_, index)| can_see(&self.world, mob, &self.players[index]))
+                    .min_by(|a, b| {
+                        let owes = |index: usize| {
+                            fickle && super::nether::piglin_angry_at(mob, &self.players[index])
+                        };
+                        owes(b.1).cmp(&owes(a.1)).then(a.0.total_cmp(&b.0))
+                    })
                     .map(|(_, index)| index);
-                sight = target.map(|_| true);
-                if hunts_mobs && target.is_none() && prey.is_none() {
+                if found.is_some() || target.is_none() {
+                    target = found;
+                    sight = found.map(|_| true);
+                }
+                if mob.ty.hooks.neutral.is_some() {
+                    acquired_neutral = target;
+                }
+                if hunts_mobs
+                    && target.is_none()
+                    && prey.is_none()
+                    && (!social || super::nether::holds_grudge(mob))
+                {
                     prey = nearest_prey(&self.entities, mob, range);
                 }
             }
@@ -279,18 +365,55 @@ impl Game {
             .or_else(|| prey.map(|slot| self.entities.mob(slot).id))
             .unwrap_or(0);
         let mob = self.entities.mob_mut(slot);
+        if let Some(index) = acquired_neutral {
+            super::neutral::bind_target(
+                mob,
+                self.players[index].uuid.as_u128(),
+                now,
+                &mut self.rng,
+            );
+        }
+        // It lets go once it has nobody to aim at or nothing to aim with.
+        if let Some(ranged) = &hostile.ranged
+            && (mob.goal_target != id || hand_state(mob) != 0 && ranged.hand(mob).is_none())
+        {
+            self.lower_weapon(slot);
+        }
+        let mob = self.entities.mob_mut(slot);
+        // Finding prey and setting off after it are independent. Until a
+        // melee goal starts, its unused attack clock times the next check.
+        let interval = mob.ty.hooks.melee_check_interval;
+        let waiting = interval != 0 && state.melee_ticks == 0;
         if mob.goal_target != id {
             mob.goal_target = id;
             state.unseen = 0;
             state.melee_ticks = 0;
-            state.attack_cooldown = 0;
-            mob.reset_navigation();
+            if !waiting {
+                state.attack_cooldown = 0;
+            }
+            // A breeze finishes its stroll. Finding prey on land does not
+            // interrupt a walk to the bank either.
+            if mob.ty.hooks.attack != Some(AttackGoal::Gusts) && !mob.ty.hooks.seeks_shore {
+                mob.reset_navigation();
+            }
             if frostbite {
                 mob.state[4] &= !crate::entity::mob::vanilla::frostbite::THROWING;
             }
-            if hostile.ranged.is_some() {
-                super::ranged::clear(mob);
+        }
+        if waiting {
+            state.attack_cooldown = state.attack_cooldown.saturating_sub(1);
+            if update && state.attack_cooldown == 0 && id == 0 {
+                state.attack_cooldown = interval;
             }
+            if id != 0 && (!update || state.attack_cooldown > 0) {
+                mob.goals.set_hostile(state);
+                return None;
+            }
+        }
+        if let Some(AttackGoal::Beam { elder }) = mob.ty.hooks.attack {
+            mob.goals.set_hostile(state);
+            let victim = target.map(Living::Player).or_else(|| prey.map(Living::Mob));
+            return self.guardian_goal(slot, elder, victim, update);
         }
         if matches!(
             mob.ty.hooks.attack,
@@ -299,6 +422,11 @@ impl Game {
             mob.goals.set_hostile(state);
             let victim = target.map(Living::Player).or_else(|| prey.map(Living::Mob));
             return self.raider_goal(slot, victim, hostile);
+        }
+        if mob.ty.hooks.attack == Some(AttackGoal::Gusts) {
+            mob.goals.set_hostile(state);
+            let victim = target.map(Living::Player).or_else(|| prey.map(Living::Mob));
+            return self.gust_goal(slot, victim);
         }
         if frostbite {
             mob.goals.set_hostile(state);
@@ -313,8 +441,9 @@ impl Game {
             let visible = sight.unwrap_or_else(|| {
                 let mob = self.entities.mob(slot);
                 match victim {
-                    Living::Player(index) => can_see(mob, &self.players[index]),
+                    Living::Player(index) => can_see(&self.world, mob, &self.players[index]),
                     Living::Mob(slot) => sees(mob, mob_eyes(self.entities.mob(slot)), &self.world),
+                    Living::Stand(slot) => sees(mob, self.entities.stand(slot).eye(), &self.world),
                 }
             });
             return Some(self.frostbite_attack(slot, victim, visible));
@@ -324,7 +453,7 @@ impl Game {
                 target.map(|index| distance_squared(mob.pos, self.players[index].position));
             let visible = |mob: &Mob| {
                 sight.unwrap_or_else(|| {
-                    target.is_some_and(|index| can_see(mob, &self.players[index]))
+                    target.is_some_and(|index| can_see(&self.world, mob, &self.players[index]))
                 })
             };
             let moving = pursue(mob, update, distance, &visible);
@@ -358,7 +487,13 @@ impl Game {
             }
             Some(AttackGoal::Hop(hop)) => {
                 mob.goals.set_hostile(state);
-                return self.hop_goal(slot, target, hop);
+                let aim = target.map(|index| super::cube::Aim {
+                    pos: self.players[index].position,
+                    turns: true,
+                    eager: hop.bite(mob).is_some(),
+                    arrived: false,
+                });
+                return self.hop_goal(slot, aim, hop);
             }
             _ => {}
         }
@@ -397,7 +532,7 @@ impl Game {
         if let Some(ranged) = &hostile.ranged
             && let Some(hand) = ranged.hand(mob)
         {
-            let visible = sight.unwrap_or_else(|| can_see(mob, player));
+            let visible = sight.unwrap_or_else(|| can_see(&self.world, mob, player));
             mob.goals.set_hostile(state);
             return Some(self.ranged_goal(
                 slot,
@@ -447,8 +582,8 @@ impl Game {
         );
         if attacks {
             match victim {
-                Living::Player(index) if super::nether::is_tusked(mob) => {
-                    self.hoglin_attack(slot, index, melee.damage);
+                _ if super::nether::is_tusked(mob) => {
+                    self.hoglin_attack(slot, victim, melee.damage);
                 }
                 _ => {
                     if mob.ty.hooks.attack
@@ -489,6 +624,10 @@ impl Game {
                 let mob = self.entities.mob(slot);
                 (mob.pos, mob_eyes(mob), mob.bbox())
             }
+            Living::Stand(slot) => {
+                let stand = self.entities.stand(slot);
+                (stand.pos, stand.eye(), stand.bounds())
+            }
         };
         (
             Target {
@@ -503,6 +642,17 @@ impl Game {
 
     /// A mob's blow with whatever it holds, at `base` damage bare-handed.
     pub(in crate::game) fn strike_living(&mut self, slot: Slot, victim: Living, base: f32) -> bool {
+        self.shove_living(slot, victim, base, None)
+    }
+
+    /// A blow that can come with a push of its own on top of the usual one.
+    pub(in crate::game) fn shove_living(
+        &mut self,
+        slot: Slot,
+        victim: Living,
+        base: f32,
+        shove: Option<Shove>,
+    ) -> bool {
         let mob = self.entities.mob(slot);
         let weapon = mob.equipment("mainhand");
         let base = mob.attribute("minecraft:attack_damage", f64::from(base));
@@ -514,7 +664,7 @@ impl Game {
             2048.0,
         );
         let source = (mob.id, mob.pos);
-        let damage = (damage + mob.effects.attack_modifier()).max(0.0);
+        let mut damage = (damage + mob.effects.attack_modifier()).max(0.0);
         let difficulty = self.world.difficulty();
         let hit_effect = mob.ty.hooks.hit_effect.and_then(|effect| {
             effect(
@@ -526,27 +676,79 @@ impl Game {
                     )),
             )
         });
-        let hurt = match victim {
-            Living::Player(index) => {
-                self.hurt_from(index, mob.ty.hooks.melee_kind, damage, Some(source))
-            }
-            Living::Mob(slot) => self.damage_mob(
-                slot,
-                damage,
-                mob.ty.hooks.melee_kind.registry_name(),
-                Some(source),
-                0,
-                false,
-            ),
+        let mut hit = HitSource::melee(Some(source));
+        let fall = mob.fall as f32;
+        let smash = combat::smashes(&weapon, fall);
+        let kind = if smash {
+            DamageKind::MaceSmash
+        } else {
+            mob.ty.hooks.melee_kind
         };
-        if hurt
-            && let Some((name, duration)) = hit_effect
+        let enchanted = !enchantments::list(&weapon, false).is_empty();
+        let context = enchanted.then(|| Context {
+            attacker: Some(mob.type_id.name()),
+            direct: Some(mob.type_id.name()),
+            damage: Some(kind.registry_name()),
+            ..victim.enchantment_context(self)
+        });
+        if let Some(context) = context {
+            hit.enchanted_weapon = Some(&weapon);
+            damage = enchantments::modify(&weapon, MAIN, ValueKind::Damage, damage, context, None);
+        }
+        if smash {
+            damage += combat::smash_damage(&weapon, fall, context.unwrap_or_default());
+        }
+        if let Some(shove) = shove {
+            hit.thrust = Some(shove.direction);
+            hit.melee_knockback = shove.strength;
+        } else {
+            let own = mob
+                .registered_attribute("minecraft:attack_knockback")
+                .unwrap_or_default();
+            hit.melee_knockback = context.map_or(own, |context| {
+                f64::from(enchantments::modify(
+                    &weapon,
+                    MAIN,
+                    ValueKind::Knockback,
+                    own as f32,
+                    context,
+                    None,
+                ))
+            }) * 0.5;
+            if hit.melee_knockback > 0. {
+                let (sin, cos) = f64::from(mob.yaw).to_radians().sin_cos();
+                hit.thrust = Some([-sin, cos]);
+            }
+        }
+        if !self.apply_melee_hit(victim, kind, damage, hit, &weapon) {
+            return false;
+        }
+        if shove.is_none() && hit.melee_knockback > 0. {
+            let attacker = self.entities.mob_mut(slot);
+            attacker.vel[0] *= 0.6;
+            attacker.vel[2] *= 0.6;
+        }
+        if let Some((name, duration)) = hit_effect
             && let Some(id) = EffectId::named(name)
         {
             self.add_effect(victim, Effect::new(id, duration, 0, true));
         }
-        hurt
+        if smash {
+            self.smash(Living::Mob(slot), victim, victim.bounds(self), fall);
+        }
+        if let Some(context) = context {
+            self.wind_burst(&weapon, source.1, fall);
+            self.weapon_effects(victim, &weapon, context, true);
+        }
+        true
     }
+}
+
+/// A push along the ground, by a unit vector.
+#[derive(Clone, Copy)]
+pub(in crate::game) struct Shove {
+    pub direction: [f64; 2],
+    pub strength: f64,
 }
 
 pub(super) fn mob_eyes(mob: &Mob) -> [f64; 3] {
@@ -583,14 +785,33 @@ fn can_hunt(hunter: &Mob, prey: &Mob) -> bool {
     if prey.health <= 0. || prey.id == hunter.id {
         return false;
     }
+    if super::company::is_social(hunter) {
+        return super::company::resents(hunter, prey);
+    }
     if crate::entity::mob::vanilla::zombie::infects(hunter.type_id.name()) {
         return matches!(
             prey.type_id.name(),
             "minecraft:villager" | "minecraft:iron_golem" | "minecraft:wandering_trader"
         );
     }
+    if matches!(hunter.ty.hooks.attack, Some(AttackGoal::Beam { .. })) {
+        let min_sq = hunter
+            .ty
+            .hostile
+            .as_ref()
+            .map_or(0., |h| h.targeting.min_range * h.targeting.min_range);
+        return matches!(
+            prey.type_id.name(),
+            "minecraft:squid" | "minecraft:glow_squid" | "minecraft:axolotl"
+        ) && (hunter.goal_target == prey.id
+            || min_sq == 0.
+            || distance_squared(hunter.pos, prey.pos) > min_sq);
+    }
     if hunter.ty.hooks.attack == Some(AttackGoal::IceBalls) {
         return prey.villager().is_some();
+    }
+    if hunter.ty.hooks.attack == Some(AttackGoal::Gusts) {
+        return prey.type_id.name() == "minecraft:iron_golem" && hunter.breeze_notices(prey.id);
     }
     let johnny = hunter.ty.hooks.attack
         == Some(AttackGoal::Raider(

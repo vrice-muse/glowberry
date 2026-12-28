@@ -5,8 +5,8 @@ use std::{fmt, sync::OnceLock};
 use glowberry_bake::{Image, Pod, Span, Str, View};
 
 pub use crate::bake::loot::{
-    ConditionRecord, EnchantmentRecord, EntryRecord, FunctionRecord, LevelRecord, NamedNumber,
-    PoolRecord, PropertyRecord,
+    ConditionRecord, EntryRecord, FunctionRecord, LevelRecord, NamedNumber, PoolRecord,
+    PropertyRecord,
 };
 use crate::{
     BlockId, ItemId, TagKey,
@@ -73,6 +73,22 @@ pub fn named_table(id: &str) -> Option<LootTable> {
         })
         .ok()?;
     Some(named[index].table.decode(loot.image()))
+}
+
+/// The full name of every table.
+pub(crate) fn names() -> Vec<String> {
+    let loot = loot();
+    let blocks = (0..loot.by_block.len()).filter_map(|id| {
+        let block = BlockId(id as u16);
+        let (namespace, path) = block.name().split_once(':')?;
+        (block.loot_owner() == Some(block)).then(|| format!("{namespace}:blocks/{path}"))
+    });
+    let named = loot.slice(loot.named).iter();
+    let mut names: Vec<_> = blocks
+        .chain(named.map(|table| loot.str(table.name).to_owned()))
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 /// A list of loot records. Decode each child only when evaluation visits it.
@@ -199,6 +215,7 @@ pub enum LootCondition {
         step: f32,
     },
     SurvivesExplosion,
+    Named(NamedCondition),
     AnyOf(LootList<ConditionRecord>),
     AllOf(LootList<ConditionRecord>),
     Inverted(InvertedCondition),
@@ -216,6 +233,20 @@ pub enum LootCondition {
     Biome(&'static str),
     EntityPresent,
     MatchTool(ToolMatch),
+}
+
+/// A predicate by its name.
+pub struct NamedCondition {
+    pub(crate) name: Str,
+    /// What vanilla has under it.
+    pub stock: LootList<ConditionRecord>,
+}
+
+impl NamedCondition {
+    /// Read only when asked for, as nobody does without packs.
+    pub fn name(&self) -> &'static str {
+        self.stock.image.str(self.name)
+    }
 }
 
 pub struct InvertedCondition(pub(crate) LootList<ConditionRecord>);
@@ -277,7 +308,7 @@ pub enum LootFunctionKind {
         options: TagKey,
     },
     EnchantRandomly {
-        options: LootList<EnchantmentRecord>,
+        options: LootEnchantments,
         only_compatible: bool,
     },
     SetPotion(&'static str),
@@ -303,11 +334,20 @@ pub enum LootFunctionKind {
     CopyBlockEntityComponents(LootList<Str>),
 }
 
-#[derive(Debug)]
-pub struct LootEnchantment {
-    pub name: &'static str,
-    pub max_level: u8,
-    pub supported: ItemSet,
+/// The enchantments a random one is picked from.
+#[derive(Clone, Copy, Debug)]
+pub enum LootEnchantments {
+    Tag(TagKey),
+    Listed(&'static [u16]),
+}
+
+impl LootEnchantments {
+    pub fn ids(self) -> &'static [u16] {
+        match self {
+            Self::Tag(tag) => tag.ids(),
+            Self::Listed(ids) => ids,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -320,6 +360,12 @@ pub enum BonusFormula {
 impl<T: LootRecord<Value: fmt::Debug>> fmt::Debug for LootList<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl fmt::Debug for NamedCondition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {:?}", self.name(), self.stock)
     }
 }
 

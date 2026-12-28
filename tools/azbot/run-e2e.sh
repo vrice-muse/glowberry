@@ -21,13 +21,13 @@ level=flat
 structures=true
 args=("--$mode")
 case "$mode" in
-    scoreboard|chat|sleep|damage|glide|throw|projectiles|enchant-effects|fish|combat|ride|minecart|boat) ;;
-    border|execute|admin|storm|mounts|village-mobs) structures=false ;;
-    walk-flat) args=() ;;
+    client-config|settings|scoreboard|chat|sleep|damage|glide|throw|projectiles|enchant|enchant-effects|fish|combat|ride|minecart|boat) ;;
+    border|execute|world-edit|functions|data|datapacks|tick|command-blocks|structure-blocks|admin|storm|mounts|village-mobs|far-mobs) structures=false ;;
+    walk-flat|remote) args=() ;;
     walk-seed-42) level=normal; args=() ;;
     nether|portal-entities) level=normal; structures=false ;;
-    piglin|ghast|strider|spawning) level=normal ;;
-    decor|utility|wildlife|special-mobs|stats|advancements|survival|craft|special-crafting|maps|effects|beacon|brew|smelt|bucket|aquatic|hopper|brush|crafter|shelves|loot|bundles|storage|copper|wither|cauldron|plants|bees|farm|transform|interact|consume|growth|trees|spread|fire|natural|gravity|villager|village|villager-breed|breed|companions|farm-animals|mob|path|zombie|zombie-variants|illagers|creeper|hostiles|skeleton|slime|spider|enderman|piston-entities|redstone|fortress|recipe|workstations|signs|timber|end|end-eye) ;;
+    piglin|ghast|strider|spawning|locations) level=normal ;;
+    shulkers|dragon|armour-stands|displays|mannequin|decor|cushions|utility|wildlife|special-mobs|stats|advancements|survival|craft|special-crafting|maps|effects|beacon|brew|smelt|bucket|aquatic|sulphur-cube|sulphur-spring|guardian|sea-life|hopper|brush|crafter|shelves|loot|bundles|storage|copper|trials|wither|cauldron|plants|bees|farm|transform|adventure|interact|consume|growth|trees|spread|fire|natural|gravity|villager|village|villager-breed|breed|raid|companions|farm-animals|mob|path|zombie|zombie-variants|illagers|creeper|hostiles|skeleton|slime|spider|enderman|piston-entities|redstone|sculk|warden|allay-sniffer|goat-fox|happy-ghast|fortress|recipe|workstations|signs|timber|end|end-eye) ;;
     *) echo "Unknown bot mode: $mode" >&2; exit 2 ;;
 esac
 
@@ -61,9 +61,11 @@ if [[ $mode == timber ]]; then
 fi
 export GLOWBERRY_ONLINE_MODE=false GLOWBERRY_WHITELIST=false GLOWBERRY_GAMEMODE=survival GLOWBERRY_EXPERIMENTAL_END=false
 export GLOWBERRY_EULA=true
+if [[ $mode == dragon ]]; then export GLOWBERRY_EXPERIMENTAL_END=true; fi
 export GLOWBERRY_VIEW_DISTANCE=6 GLOWBERRY_WORLDGEN_THREADS=2
 export RUST_LOG=info NO_COLOR=1
-address="127.0.0.1:${GLOWBERRY_TEST_PORT:-25650}"
+port=${GLOWBERRY_TEST_PORT:-25650}
+address=127.0.0.1:$port
 
 status=0
 if [[ $mode == end || $mode == end-eye ]]; then
@@ -87,7 +89,7 @@ JSON
             GLOWBERRY_SEED=42 GLOWBERRY_GENERATE_STRUCTURES="$structures" "$server" < "$input" > server.log 2>&1 &
         pid=$!
         deadline=$((SECONDS + 300))
-        until [[ -f server.log ]] && grep -Fq 'listening on' server.log; do
+        until [[ -f server.log ]] && grep -Fq 'net: listening on' server.log; do
             if ! kill -0 "$pid" 2>/dev/null || (( SECONDS >= deadline )); then
                 echo 'Glowberry did not start listening' >&2
                 exit 1
@@ -113,8 +115,12 @@ JSON
                 sleep 0.1
             done
         fi
+        if [[ $mode == remote ]]; then
+            timeout 90 python3 "$root/tools/remote-probe/live.py" "$port" $((port + 1)) $((port + 2)) > observer.log 2>&1 &
+            observer=$!
+        fi
         timeout 300 "$bot" alice "$address" "$@" >> bot.log 2>&1 || status=$?
-        if [[ $mode == mounts && $status == 0 ]]; then
+        if [[ ( $mode == mounts || $mode == goat-fox || $mode == happy-ghast ) && $status == 0 ]]; then
             deadline=$((SECONDS + 30))
             until grep -Fq "left name=alice" server.log; do
                 if (( SECONDS >= deadline )); then echo "Mount rider did not log out" >&2; exit 1; fi
@@ -127,7 +133,11 @@ JSON
             observer=
             cat observer.log >> bot.log
         fi
-        if ! kill -TERM "$pid" 2>/dev/null || ! wait "$pid"; then
+        if [[ ${1:-} == --far-mobs ]]; then
+            # What the save wrote has to be enough on its own.
+            kill -KILL "$pid"
+            wait "$pid" 2>/dev/null || true
+        elif ! kill -TERM "$pid" 2>/dev/null || ! wait "$pid"; then
             echo 'Glowberry exited unexpectedly' >&2
             status=1
         fi
@@ -135,18 +145,95 @@ JSON
     }
     # Protect the bot during setup, including the fortress trip, until it can set the game rules.
     case "$mode" in
-        special-mobs|maps|village|villager|villager-breed|village-mobs|fortress|spider|brew|smelt|ghast|zombie|skeleton|redstone|enderman) echo 'difficulty=peaceful' > server.properties ;;
+        special-mobs|maps|village|villager|villager-breed|village-mobs|fortress|hopper|illagers|glide|wither|spider|brew|smelt|ghast|zombie|skeleton|redstone|sculk|warden|enderman|locations|allay-sniffer|happy-ghast) echo 'difficulty=peaceful' > server.properties ;;
         admin)
             printf "enforce-whitelist=true\nop-permission-level=2\n" > server.properties
             printf '%s\n' '[{"uuid":"40f5db53-a47a-33ee-b1f6-db0e20deded4","name":"alice"}]' > whitelist.json
             ;;
         chat) echo "chat-spam-threshold-seconds=4" > server.properties ;;
+        client-config)
+            cat > server.properties <<'PROPERTIES'
+resource-pack=http\://127.0.0.1\:9/pack.zip
+require-resource-pack=true
+bug-report-link=https\://example.com/bugs
+enable-code-of-conduct=true
+accepts-transfers=true
+PROPERTIES
+            mkdir codeofconduct
+            printf 'Be kind\r\nto others\n' > codeofconduct/en_us.txt
+            ;;
+        settings) printf 'hide-online-players=true\npause-when-empty-seconds=1\n' > server.properties ;;
+        remote)
+            cat > server.properties <<PROPERTIES
+enable-query=true
+query.port=$port
+enable-rcon=true
+rcon.port=$((port + 1))
+rcon.password=swordfish
+management-server-enabled=true
+management-server-port=$((port + 2))
+management-server-secret=0123456789abcdefghijABCDEFGHIJ0123456789
+management-server-tls-enabled=false
+PROPERTIES
+            ;;
     esac
+    if [[ $mode == functions ]]; then
+        pack=world/datapacks/bot
+        mkdir -p "$pack/data/bot/function" "$pack/data/minecraft/tags/function"
+        echo '{"pack":{"description":"","min_format":129,"max_format":129}}' > "$pack/pack.mcmeta"
+        echo '{"values":["bot:load"]}' > "$pack/data/minecraft/tags/function/load.json"
+        echo '{"values":["bot:tick"]}' > "$pack/data/minecraft/tags/function/tick.json"
+        cd "$pack/data/bot/function"
+        printf '%s\n' 'scoreboard objectives add probe dummy' 'scoreboard players set late probe 0' > load.mcfunction
+        echo 'scoreboard players add ticks probe 1' > tick.mcfunction
+        echo 'scoreboard players set late probe 1' > late.mcfunction
+        printf '%s\n' '# Macros' '$give @s $(item) \' '  $(count)' 'return 7' > kit.mcfunction
+        printf '%s\n' 'scoreboard players add runaway probe 1' 'function bot:runaway' > runaway.mcfunction
+        cd "$work"
+    fi
+    if [[ $mode == enchant ]]; then
+        # The expected offers come from the enchanting probe with seed 42.
+        python3 - "$generated/version.json" <<'PYTHON'
+import gzip
+import json
+from pathlib import Path
+import struct
+import sys
+
+player = Path("world/players/data/40f5db53-a47a-33ee-b1f6-db0e20deded4.dat")
+player.parent.mkdir(parents=True, exist_ok=True)
+version = json.loads(Path(sys.argv[1]).read_text())["world_version"]
+with gzip.open(player, "wb") as data:
+    data.write(b"\x0a\0\0")
+    for key, value in [(b"DataVersion", version), (b"XpSeed", 42), (b"XpLevel", 33)]:
+        data.write(struct.pack(">BH", 3, len(key)) + key + struct.pack(">i", value))
+    data.write(b"\0")
+PYTHON
+    fi
+    if [[ $mode == datapacks ]]; then
+        pack=world/datapacks/bot
+        mkdir -p "$pack"/data/bot/{recipe,tags/item,damage_type,enchantment}
+        echo '{"message_id":"bot.zap","scaling":"never","exhaustion":0.1}' > "$pack/data/bot/damage_type/zap.json"
+        cat > "$pack/data/bot/enchantment/keen.json" <<'JSON'
+{"description":"Keen","supported_items":"minecraft:diamond_sword","weight":1,"max_level":2,
+ "min_cost":{"base":1,"per_level_above_first":1},"max_cost":{"base":10,"per_level_above_first":1},
+ "anvil_cost":1,"slots":["mainhand"],"effects":{"minecraft:damage":[{"effect":{"type":"minecraft:add","value":3}}]}}
+JSON
+        echo '{"pack":{"description":"","min_format":129,"max_format":129}}' > "$pack/pack.mcmeta"
+        echo '{"values":["dirt"]}' > "$pack/data/bot/tags/item/fuel.json"
+        echo '{"type":"minecraft:crafting_shapeless","ingredients":["#bot:fuel"],"result":{"id":"minecraft:emerald"}}' \
+            > "$pack/data/bot/recipe/made.json"
+        mkdir -p "$pack"/data/{minecraft/loot_table/blocks,bot/{predicate,item_modifier}}
+        echo '{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:amethyst_shard"}]}]}' \
+            > "$pack/data/minecraft/loot_table/blocks/sand.json"
+        echo '{"type":"minecraft:random_chance","chance":1}' > "$pack/data/bot/predicate/lucky.json"
+        echo '{"type":"minecraft:set_count","count":3}' > "$pack/data/bot/item_modifier/more.json"
+    fi
     if [[ $mode == special-mobs ]]; then
         mkdir -p world/players/stats
         echo '{"stats":{"minecraft:custom":{"minecraft:time_since_rest":1000000000}}}' > world/players/stats/40f5db53-a47a-33ee-b1f6-db0e20deded4.json
     fi
-    if [[ $mode == admin || $mode == village || $mode == mounts ]]; then
+    if [[ $mode == admin || $mode == village || $mode == mounts || $mode == far-mobs ]]; then
         export GLOWBERRY_VIEW_DISTANCE=3
     fi
     if [[ $mode == storm ]]; then
@@ -170,8 +257,28 @@ settings.write_bytes(gzip.compress(data.replace(old, string(b"minecraft:snowy_pl
 PYTHON
     fi
     run_visit "${args[@]}"
-    if [[ ( $mode == border || $mode == scoreboard || $mode == advancements || $mode == loot || $mode == decor || $mode == bundles || $mode == storage || $mode == village || $mode == boat || $mode == mounts ) && $status == 0 ]]; then
+    if [[ ( $mode == border || $mode == locations || $mode == scoreboard || $mode == advancements || $mode == loot || $mode == armour-stands || $mode == displays || $mode == mannequin || $mode == decor || $mode == cushions || $mode == bundles || $mode == functions || $mode == datapacks || $mode == data || $mode == storage || $mode == village || $mode == raid || $mode == wither || $mode == boat || $mode == mounts || $mode == goat-fox || $mode == happy-ghast || $mode == far-mobs || $mode == structure-blocks || $mode == warden || $mode == dragon ) && $status == 0 ]]; then
         mv server.log first-server.log
+        if [[ $mode == wither ]]; then
+            # Keep the difficulty chosen by the bot so the boss survives the restart.
+            echo "difficulty=normal" > server.properties
+        fi
+        if [[ $mode == warden ]]; then
+            # Three more shrieks and their rests would take most of a minute.
+            python3 - world/players/data/40f5db53-a47a-33ee-b1f6-db0e20deded4.dat <<'PYTHON'
+import gzip
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+data = gzip.decompress(path.read_bytes())
+for key, before, after in ((b"warning_level", 1, 3), (b"cooldown_ticks", None, 0)):
+    start = data.index(key) + len(key)
+    assert before in (None, int.from_bytes(data[start : start + 4], "big"))
+    data = data[:start] + after.to_bytes(4, "big") + data[start + 4 :]
+path.write_bytes(gzip.compress(data))
+PYTHON
+        fi
         run_visit "--$mode-restart"
     fi
 fi
@@ -215,6 +322,18 @@ case "$mode" in
             exit 1
         fi
         ;;
+    remote)
+        grep -Fq "chat: [Rcon] hello over RCON" bot.txt
+        grep -Fq "chat: hello from a panel" bot.txt
+        ;;
+    settings) grep -Fq "Hidden players, a pause and an idle kick verified" bot.txt ;;
+    shulkers)
+        grep -Fq "Took Levitation, collected a shell and bottled dragon's breath" bot.txt
+        ;;
+    dragon)
+        grep -Fq "Killed the dragon for its experience, an egg, the exit and a gateway" bot.txt
+        grep -Fq "Came back beside the first gateway" bot.txt
+        ;;
     utility) grep -Fq "Spawned and named a cow in survival" bot.txt ;;
     wildlife)
         grep -Fq "Bat roosted and took flight when the ceiling was removed" bot.txt
@@ -222,18 +341,94 @@ case "$mode" in
         ;;
     piston-entities) grep -Fq "Checked piston lift, honey drag, slime launch and packed shulker" bot.txt ;;
     transform) grep -Fq "Stripped, tilled, flattened, extinguished, scraped and waxed with expected wear" bot.txt ;;
+    armour-stands)
+        [[ $(grep -Eo '^(Dressed|Found) stands .*' bot.txt | cut -d' ' -f2- | sort -u | wc -l) == 1 ]]
+        grep -Fq "Stands kept their armour over the restart and one broke into its drops" bot.txt
+        ;;
+    displays)
+        [[ $(grep '^Displays \[' bot.txt | sort -u | wc -l) == 1 ]]
+        grep -Fq "Edited, moved and clicked displays and hung one over a pig" bot.txt
+        grep -Fq "Displays, clicks and the marker survived the restart" bot.txt
+        ;;
+    mannequin)
+        [[ $(grep '^Mannequin ' bot.txt | sort -u | wc -l) == 1 ]]
+        grep -Fq "Posed, found and hit a mannequin" bot.txt
+        grep -Fq "The mannequin survived the restart" bot.txt
+        ;;
     decor)
         [[ $(grep -c '^Painting ' bot.txt) == 2 ]]
         [[ $(grep '^Painting ' bot.txt | sort -u | wc -l) == 1 ]]
+        ;;
+    cushions)
+        [[ $(grep -c '^Cushion ' bot.txt) == 2 ]]
+        [[ $(grep '^Cushion ' bot.txt | sort -u | wc -l) == 1 ]]
+        grep -Fq "Sat on a cushion and shot a diamond out of its frame" bot.txt
+        grep -Fq "The cushion was still there to sit on after the restart" bot.txt
         ;;
     maps) grep -Fq "explored, zoomed, locked and framed a map and checked both compass targets" bot.txt ;;
     village)
         grep -Fq 'one farmer claimed the composter' bot.txt
         grep -Fq 'unloaded claim survived and map points to the village' bot.txt
         ;;
-    wither) grep -Fq "Wither charged, exploded and took damage" bot.txt ;;
+    raid)
+        grep -Fq 'The same two raiders came back after the restart' bot.txt
+        grep -Fq 'Won the raid after the restart' bot.txt
+        ;;
+    warden)
+        grep -Fq "Only the shrieker that can summon gave a warning" bot.txt
+        grep -Fq "A warden climbed out, followed the footsteps, roared and struck" bot.txt
+        ;;
+    allay-sniffer)
+        grep -Fq "An allay fetched diamonds for a player and a note block, danced and was copied" bot.txt
+        grep -Fq "Two sniffers bred, their egg hatched on moss and a seed they dug up was planted" bot.txt
+        ;;
+    goat-fox)
+        grep -Fq "A goat rammed the bot off its feet" bot.txt
+        grep -Fq "A fox fetched an emerald and carries it" bot.txt
+        grep -Fq "Brushed a scute off an armadillo" bot.txt
+        grep -Fq "A panda sat down with its bamboo" bot.txt
+        grep -Fq "Found the goat with one horn and the fox with its emerald after the restart" bot.txt
+        grep -Fq "Found the panda and its hidden gene after the restart" bot.txt
+        ;;
+    happy-ghast)
+        grep -Fq "Harnessed the grown ghast and flew it up" bot.txt
+        grep -Fq "Kept the seat over the restart and stood on a still ghast" bot.txt
+        ;;
+    sculk)
+        grep -Fq "Sculk sensor lit the lamp for footsteps and a goat horn" bot.txt
+        grep -Fq "A death beside a catalyst spread sculk" bot.txt
+        ;;
+    wither)
+        grep -Fq "Wither charged, exploded and took damage" bot.txt
+        grep -Fq "The same damaged Wither fired again after the restart" bot.txt
+        ;;
     scoreboard) grep -Fq "Sidebar, team and bossbar survived restart" bot.txt ;;
     border) grep -Fq "Moving border survived restart" bot.txt ;;
+    locations) grep -Fq "A forced chunk kept its hopper running before and after the restart" bot.txt ;;
+    tick)
+        grep -Fq "Freeze, step, sprint, stopwatch and random verified" bot.txt
+        grep -Fq "Sprint completed with" bot.txt
+        ;;
+    structure-blocks)
+        grep -Fq "Saved, loaded turned, grew a street, ran a test and refused a survival player" bot.txt
+        grep -Fq "The saved structure loaded again after the restart" bot.txt
+        ;;
+    world-edit) grep -Fq "Strict fill, biomes, template and a clone into the Nether verified" bot.txt ;;
+    datapacks)
+        grep -Fq "Pack tag, recipe and loot followed an edit, a reload and a disable" bot.txt
+        grep -Fq "Pack sword and damage type survived restart" bot.txt
+        ;;
+    functions)
+        grep -Fq "Macro, return, recursion limit and tick tag verified" bot.txt
+        grep -Fq "Scheduled function survived restart" bot.txt
+        ;;
+    data)
+        grep -Fq "Pig named, lit and moved" bot.txt
+        grep -Fq "Slots set and an open chest filled and emptied" bot.txt
+        grep -Fq "Storage written and slots cleared" bot.txt
+        grep -Fq "Attributes, damage, turns, seats, enchanting and sums checked" bot.txt
+        grep -Fq "Storage, the edited pig and an attribute survived restart" bot.txt
+        ;;
     execute) grep -Fq "Execute forks, tags, scores and Nether verified" bot.txt ;;
     admin) grep -Fq "Permission changes and whitelist disconnect verified" bot.txt ;;
     chat) grep -Fq "Chat spam disconnect" bot.txt ;;

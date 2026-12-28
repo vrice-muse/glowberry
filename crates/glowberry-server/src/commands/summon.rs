@@ -2,19 +2,16 @@ use super::*;
 use crate::game::{lightning::NAME as LIGHTNING, mobs::SummonError};
 
 pub(super) fn register(commands: &mut Dispatcher) {
+    let mut kind = Builder::argument("entity", CommandArgument::Resource("minecraft:entity_type"))
+        .suggests(suggest_types);
+    kind.node.hints = Hints::Summonable;
     commands.register(
         Builder::literal("summon").requires(2).then(
-            Builder::argument("entity", CommandArgument::Resource("minecraft:entity_type"))
-                .suggests(suggest_types)
-                .executes_world(summon)
-                .then(
-                    Builder::argument("pos", CommandArgument::Vec3 { auto_center: true })
-                        .executes_world(summon)
-                        .then(
-                            Builder::argument("nbt", CommandArgument::NbtCompound)
-                                .executes_world(summon),
-                        ),
-                ),
+            kind.executes(summon).then(
+                Builder::argument("pos", CommandArgument::Vec3 { auto_center: true })
+                    .executes(summon)
+                    .then(Builder::argument("nbt", CommandArgument::NbtCompound).executes(summon)),
+            ),
         ),
     );
 }
@@ -36,7 +33,7 @@ pub(super) fn suggest_types(game: &Game, _: usize, prefix: &str) -> Vec<Suggesti
 }
 
 fn summon(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), CommandError> {
-    let (origin, yaw, pitch) = source.location(game, context);
+    let (origin, yaw, pitch) = source.location(game);
     let pos = match context.get("pos") {
         Some(Argument::Position(coords)) => {
             let origin = match source {
@@ -83,7 +80,11 @@ pub(super) fn spawn(
         return Err(CommandError::new("commands.summon.invalidPosition"));
     }
     let nbt = match context.get("nbt") {
-        Some(Argument::NbtCompound(nbt)) => Some(nbt.clone()),
+        Some(Argument::NbtCompound(nbt)) => {
+            let mut data = nbt.clone();
+            arguments::item_names(&mut data);
+            Some(data)
+        }
         _ => None,
     };
     if kind == LIGHTNING {

@@ -3,18 +3,22 @@
 //! player reaches the play phase the connection task reads packets for the
 //! game thread and concurrently writes the packets it sends back.
 
+mod offers;
 mod queue;
+mod status;
 
+pub(crate) use offers::{CONDUCT_DIR, Offers};
 pub(crate) use queue::{InboundPermit, Outbound, is_valid_name, offline_uuid};
 #[cfg(any(test, feature = "embedded"))]
 pub(crate) use queue::{OutboundReceiver, play_channel};
+pub(crate) use status::{Listed, icon};
 
 use std::{
     collections::HashMap,
     io,
     net::IpAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
         mpsc::Sender,
     },
@@ -23,7 +27,7 @@ use std::{
 
 use bytes::{Bytes, BytesMut};
 use glowberry_data::{
-    PROTOCOL_VERSION, SYNCED_REGISTRIES, VERSION_NAME, packets::login::serverbound as login_ids,
+    PROTOCOL_VERSION, SyncedRegistry, VERSION_NAME, packets::login::serverbound as login_ids,
 };
 use glowberry_protocol::{
     Clientbound, DecodeError, Text, encode,
@@ -32,10 +36,11 @@ use glowberry_protocol::{
         StreamKey,
     },
     packets::{
+        common::PackAnswer,
         config::{self, ClientInformation, KnownPack},
         handshake::{Intent, Intention},
         login::{self, ProfileProperty},
-        play, status,
+        play,
     },
 };
 use tokio::{
@@ -60,11 +65,22 @@ use crate::{
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+/// All of configuration but the time spent on questions.
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long someone has to answer a question or download a pack. Vanilla has
+/// no limit.
+const QUESTION_TIMEOUT: Duration = Duration::from_secs(600);
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_PENDING_CONNECTIONS: usize = 64;
 const MAX_PENDING_PER_IP: usize = 4;
+/// Clients with a question in front of them. They give up their pending slot,
+/// so people reading or downloading don't keep others from logging in.
+const MAX_ASKED: usize = 256;
+const MAX_ASKED_PER_IP: usize = 16;
+/// The biggest frame from such a client: a click's 64 KiB and its header.
+const ASKED_FRAME: usize = 66 * 1024;
 const MAX_TRACKED_IPS: usize = 4096;
 const IP_REFILL: Duration = Duration::from_secs(2);
 const PACKET_COST: Duration = Duration::from_micros(6_250);
@@ -73,6 +89,9 @@ const PLAY_RATE_GRACE: Duration = Duration::from_secs(5);
 
 const COMPLETION_COST: Duration = Duration::from_millis(50);
 const COMPLETION_BURST: Duration = Duration::from_secs(2);
+// Either query can copy a whole inventory, including nested containers.
+const QUERY_COST: Duration = Duration::from_millis(100);
+const QUERY_BURST: Duration = Duration::from_secs(2);
 const BYTE_COST_NS: u64 = 477; // about 2 MiB per second
 const MAX_CONFIG_PACKETS: usize = 64;
 /// Session lookups at once. Vanilla starts a thread per login with no cap; a
@@ -93,6 +112,8 @@ enum ConnError {
     Decode(#[from] DecodeError),
     #[error("connection closed")]
     Closed,
+    #[error("Client acknowledged config, but none was requested")]
+    UnexpectedConfiguration,
     #[error("too many packets")]
     RateLimited,
     #[error("client is not reading packets fast enough")]
@@ -101,10 +122,39 @@ enum ConnError {
     TimedOut,
     #[error("{0}")]
     Refused(String),
+    /// Something vanilla has a message for, by its translation key.
+    #[error("{0}")]
+    Kicked(&'static str),
+}
+
+const TIMED_OUT: &str = "disconnect.timeout";
+const PACKET_ERROR: &str = "disconnect.packetError";
+const PACK_DECLINED: &str = "multiplayer.requiredTexturePrompt.disconnect";
+const EXCEEDED_RATE: &str = "disconnect.exceeded_packet_rate";
+const UNEXPECTED_COOKIE: &str = "multiplayer.disconnect.unexpected_query_response";
+
+impl ConnError {
+    /// What to tell the client, unless it has already gone.
+    fn reason(&self) -> Option<Text> {
+        match self {
+            Self::Closed | Self::Io(_) => None,
+            Self::Kicked(key) => Some(Text::translate(*key, [])),
+            Self::UnexpectedConfiguration => {
+                use glowberry_nbt::{Compound, Tag};
+                let message = format!("Internal Exception: {ILLEGAL_STATE}: {self}");
+                Some(Text::from_nbt(Tag::compound(
+                    Compound::new()
+                        .with("with", Tag::list([Tag::string(message)]))
+                        .with("translate", "disconnect.genericReason"),
+                )))
+            }
+            error => Some(Text::plain(error.to_string())),
+        }
+    }
 }
 
 /// Stores the time at which the burst allowance will have fully refilled.
-fn charge(next: &mut Instant, now: Instant, cost: Duration, burst: Duration) -> bool {
+pub(crate) fn charge(next: &mut Instant, now: Instant, cost: Duration, burst: Duration) -> bool {
     let deadline = (*next).max(now) + cost;
     if deadline - now > burst {
         return false;
@@ -150,10 +200,14 @@ pub(super) struct PendingConnection {
     _address: Option<OwnedSemaphorePermit>,
 }
 
+/// Counts up to `EACH` connections per address. `ALL` is the most there can be
+/// at once from every address together.
 #[derive(Default)]
-struct PendingAddresses(HashMap<IpAddr, Arc<Semaphore>>);
+struct Addresses<const EACH: usize, const ALL: usize>(HashMap<IpAddr, Arc<Semaphore>>);
 
-impl PendingAddresses {
+type PendingAddresses = Addresses<MAX_PENDING_PER_IP, MAX_PENDING_CONNECTIONS>;
+
+impl<const EACH: usize, const ALL: usize> Addresses<EACH, ALL> {
     fn acquire(
         &mut self,
         ip: IpAddr,
@@ -162,20 +216,51 @@ impl PendingAddresses {
         let Some(ip) = limited_address(ip, connection_burst) else {
             return Ok(None);
         };
-        if self.0.len() >= MAX_PENDING_CONNECTIONS && !self.0.contains_key(&ip) {
-            self.0
-                .retain(|_, slots| slots.available_permits() < MAX_PENDING_PER_IP);
+        if self.0.len() >= ALL && !self.0.contains_key(&ip) {
+            self.0.retain(|_, slots| slots.available_permits() < EACH);
         }
         self.0
             .entry(ip)
-            .or_insert_with(|| Arc::new(Semaphore::new(MAX_PENDING_PER_IP)))
+            .or_insert_with(|| Arc::new(Semaphore::new(EACH)))
             .clone()
             .try_acquire_owned()
             .map(Some)
     }
 }
 
-/// Session lookup slots, timeout and play packet settings shared by all connections.
+/// Slots for clients with a question in front of them.
+struct Asked {
+    slots: Arc<Semaphore>,
+    addresses: Mutex<Addresses<MAX_ASKED_PER_IP, MAX_ASKED>>,
+    connection_burst: u32,
+}
+
+impl Asked {
+    /// `None` if there is nothing to ask.
+    fn new(offers: Option<&Offers>, connection_burst: u32) -> Option<Arc<Self>> {
+        offers?.asks().then(|| {
+            Arc::new(Self {
+                slots: Arc::new(Semaphore::new(MAX_ASKED)),
+                addresses: Mutex::default(),
+                connection_burst,
+            })
+        })
+    }
+
+    /// A slot to hold instead of a pending one, unless the address or everyone
+    /// together has too many.
+    fn slot(&self, ip: IpAddr) -> Option<PendingConnection> {
+        let global = self.slots.clone().try_acquire_owned().ok()?;
+        let mut addresses = self.addresses.lock().expect("asked addresses poisoned");
+        let address = addresses.acquire(ip, self.connection_burst).ok()?;
+        Some(PendingConnection {
+            _global: global,
+            _address: address,
+        })
+    }
+}
+
+/// Session lookup slots, timeouts and play packet settings shared by all connections.
 #[derive(Clone)]
 struct Logins {
     failure: tokio::sync::watch::Receiver<bool>,
@@ -183,7 +268,41 @@ struct Logins {
     custom_transformers: bool,
     guest_payloads: bool,
     lookups: Arc<Semaphore>,
+    keys: Option<Arc<RotatingKey>>,
+    asked: Option<Arc<Asked>>,
+    offers: Option<Arc<Offers>>,
     timeout: Duration,
+    configuration: Duration,
+    question: Duration,
+    keep_alive: Duration,
+}
+
+struct RotatingKey {
+    period: Duration,
+    current: Mutex<Option<(Instant, Exchange)>>,
+}
+
+impl RotatingKey {
+    fn new(seconds: u32) -> Option<Arc<Self>> {
+        (seconds != 0).then(|| {
+            Arc::new(Self {
+                period: Duration::from_secs(seconds.into()),
+                current: Mutex::default(),
+            })
+        })
+    }
+
+    fn acquire(&self) -> Result<Exchange, ring::error::Unspecified> {
+        let mut slot = self.current.lock().expect("login key lock poisoned");
+        if let Some((since, key)) = &*slot
+            && since.elapsed() < self.period
+        {
+            return Ok(key.clone());
+        }
+        let key = Exchange::generate()?;
+        *slot = Some((Instant::now(), key.clone()));
+        Ok(key)
+    }
 }
 
 #[cfg(test)]
@@ -195,7 +314,13 @@ impl Default for Logins {
             custom_transformers: false,
             guest_payloads: false,
             lookups: Arc::new(Semaphore::new(MAX_SESSION_LOOKUPS)),
+            keys: None,
+            asked: None,
+            offers: None,
             timeout: LOGIN_TIMEOUT,
+            configuration: CONFIG_TIMEOUT,
+            question: QUESTION_TIMEOUT,
+            keep_alive: KEEP_ALIVE_INTERVAL,
         }
     }
 }
@@ -203,6 +328,7 @@ impl Default for Logins {
 pub async fn serve(
     shared: Arc<Shared>,
     events: Sender<Event>,
+    offers: Option<Arc<Offers>>,
     guest_payloads: bool,
     improved_carts: bool,
     custom_transformers: bool,
@@ -210,6 +336,14 @@ pub async fn serve(
 ) -> io::Result<()> {
     let listener = TcpListener::bind(shared.config.bind).await?;
     info!("listening on {}", listener.local_addr()?);
+    if shared.config.management.is_some() {
+        shared
+            .admin
+            .read()
+            .expect("admin lock poisoned")
+            .notices
+            .start();
+    }
     let next_conn = AtomicU64::new(0);
     let logins = Logins {
         failure,
@@ -217,7 +351,17 @@ pub async fn serve(
         custom_transformers,
         guest_payloads,
         lookups: Arc::new(Semaphore::new(MAX_SESSION_LOOKUPS)),
+        keys: if shared.config.online_mode {
+            RotatingKey::new(shared.config.key_rotation_period_seconds)
+        } else {
+            None
+        },
+        asked: Asked::new(offers.as_deref(), shared.config.connection_burst),
+        offers,
         timeout: LOGIN_TIMEOUT,
+        configuration: CONFIG_TIMEOUT,
+        question: QUESTION_TIMEOUT,
+        keep_alive: KEEP_ALIVE_INTERVAL,
     };
     let pending = Arc::new(Semaphore::new(MAX_PENDING_CONNECTIONS));
     let mut addresses = PendingAddresses::default();
@@ -246,14 +390,20 @@ pub async fn serve(
         if !throttle.allow(ip, Instant::now()) {
             continue;
         }
-        let conn = next_conn.fetch_add(1, Ordering::Relaxed);
+        let id = next_conn.fetch_add(1, Ordering::Relaxed);
         let pending = PendingConnection {
             _global: global,
             _address: address,
         };
         let (shared, logins, events) = (shared.clone(), logins.clone(), events.clone());
         tokio::spawn(async move {
-            match handle(stream, ip, conn, shared, logins, events, pending).await {
+            let conn = Conn::new(stream, Some(pending));
+            let peer = if shared.config.log_ips {
+                peer.to_string()
+            } else {
+                "hidden".into()
+            };
+            match handle(conn, ip, id, shared, logins, events).await {
                 Ok(()) | Err(ConnError::Closed) => debug!(%peer, "disconnected"),
                 Err(error) => debug!(%peer, "disconnected: {error}"),
             }
@@ -269,10 +419,12 @@ struct Conn {
     decoder: FrameDecoder,
     encoder: FrameEncoder,
     max_frame: usize,
+    /// Held until the player has loaded.
+    pending: Option<PendingConnection>,
 }
 
 impl Conn {
-    fn new(stream: TcpStream) -> Self {
+    fn new(stream: TcpStream, pending: Option<PendingConnection>) -> Self {
         Self {
             stream,
             read_buf: BytesMut::new(),
@@ -280,7 +432,16 @@ impl Conn {
             decoder: FrameDecoder::default(),
             encoder: FrameEncoder::default(),
             max_frame: MAX_FRAME_LEN,
+            pending,
         }
+    }
+
+    /// What the client opened with, left in place for `read`.
+    async fn first_bytes(&mut self) -> Result<&[u8], ConnError> {
+        if self.read_buf.is_empty() && self.stream.read_buf(&mut self.read_buf).await? == 0 {
+            return Err(ConnError::Closed);
+        }
+        Ok(&self.read_buf)
     }
 
     /// Reads the next packet body. Cancel safe.
@@ -307,7 +468,11 @@ impl Conn {
     }
 
     fn queue<P: Clientbound>(&mut self, packet: &P) {
-        self.encoder.encode(&encode(packet), &mut self.write_buf);
+        self.queue_encoded(&encode(packet));
+    }
+
+    fn queue_encoded(&mut self, packet: &Bytes) {
+        self.encoder.encode(packet, &mut self.write_buf);
     }
 
     async fn flush(&mut self) -> io::Result<()> {
@@ -348,18 +513,16 @@ async fn read_frame(
 }
 
 async fn handle(
-    stream: TcpStream,
+    mut conn: Conn,
     peer_ip: IpAddr,
     id: ConnId,
     shared: Arc<Shared>,
     logins: Logins,
     events: Sender<Event>,
-    pending: PendingConnection,
 ) -> Result<(), ConnError> {
-    stream.set_nodelay(true)?;
-    let mut conn = Conn::new(stream);
+    conn.stream.set_nodelay(true)?;
     match before_play(&mut conn, peer_ip, &shared, &logins).await? {
-        Some(profile) => play(conn, peer_ip, id, profile, events, Some(pending), logins).await,
+        Some(profile) => play(conn, peer_ip, id, profile, events, logins, &shared).await,
         None => Ok(()),
     }
 }
@@ -371,6 +534,31 @@ struct Profile {
     /// The skin, in online mode.
     properties: Vec<ProfileProperty>,
     client: ClientInformation,
+    /// The reload the client's tags came from.
+    tables: u32,
+}
+
+/// The last _id in the hostname query wins. An invalid escape anywhere
+/// invalidates the query, even in a field the server does not otherwise use.
+fn allows_connection(allowed: &str, host: &str) -> bool {
+    if allowed.is_empty() {
+        return true;
+    }
+    let Some((_, query)) = host.split_once('?') else {
+        return false;
+    };
+    if query.split('%').skip(1).any(|part| {
+        !part
+            .as_bytes()
+            .first_chunk::<2>()
+            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+    }) {
+        return false;
+    }
+    form_urlencoded::parse(query.as_bytes())
+        .filter_map(|(key, value)| (key == "_id").then_some(value))
+        .last()
+        .is_some_and(|id| !id.is_empty() && allowed.split(',').any(|entry| entry.trim() == id))
 }
 
 /// Runs the phases before play. `None` means the connection was only a
@@ -383,20 +571,48 @@ async fn before_play(
 ) -> Result<Option<Profile>, ConnError> {
     // A 1,024-unit hostname can take three bytes per unit, plus the other fields.
     conn.max_frame = 3_100;
-    let body = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.read())
-        .await
-        .map_err(|_| ConnError::TimedOut)??;
+    let opening = async {
+        // Left unanswered as in vanilla, an old ping waits for its timeout.
+        if shared.config.legacy_status
+            && shared.config.status_replies.get()
+            && let Some(detailed) = status::old_ping(conn.first_bytes().await?)
+        {
+            if shared.config.allowed_connection_ids.is_empty() {
+                conn.stream
+                    .write_all(&status::old_reply(detailed, shared))
+                    .await?;
+            }
+            return Ok(None);
+        }
+        conn.read().await.map(Some)
+    };
+    let opening = tokio::time::timeout(HANDSHAKE_TIMEOUT, opening).await;
+    let Some(body) = opening.map_err(|_| ConnError::TimedOut)?? else {
+        return Ok(None);
+    };
     let intention = Intention::decode(&body)?;
-    conn.max_frame = 1_024;
+    if !allows_connection(&shared.config.allowed_connection_ids, &intention.host) {
+        return Ok(None);
+    }
+    // Leave room for a 5,120-byte cookie and its identifier even when
+    // refusing an unsolicited response before login acknowledgement.
+    conn.max_frame = 6 * 1024;
     match intention.intent {
+        Intent::Status if !shared.config.status_replies.get() => Ok(None),
         Intent::Status => {
             conn.max_frame = 16;
-            tokio::time::timeout(STATUS_TIMEOUT, status(conn, shared))
+            tokio::time::timeout(STATUS_TIMEOUT, status::reply(conn, shared))
                 .await
                 .map_err(|_| ConnError::TimedOut)?
                 .map(|()| None)
         }
-        Intent::Login => {
+        Intent::Transfer if !shared.config.accepts_transfers.get() => {
+            let reason = translated("multiplayer.disconnect.transfers_disabled");
+            let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, refuse_login(conn, &reason)).await;
+            Err(ConnError::Refused("transfer".into()))
+        }
+        // A player sent here by another server logs in like any other.
+        Intent::Login | Intent::Transfer => {
             let protocol = intention.protocol_version;
             if protocol != PROTOCOL_VERSION {
                 // Vanilla's cut-off for clients too old to understand "incompatible".
@@ -433,14 +649,13 @@ async fn before_play(
                 }
             };
             conn.max_frame = MAX_FRAME_LEN;
-            let configured = tokio::time::timeout(CONFIG_TIMEOUT, configure(conn, logins))
-                .await
-                .unwrap_or(Err(ConnError::TimedOut));
-            profile.client = match configured {
-                Ok(settings) => settings,
+            profile.client = match configure(conn, peer_ip, logins, &profile.name).await {
+                Ok((settings, tables)) => {
+                    profile.tables = tables;
+                    settings
+                }
                 Err(error) => {
-                    if !matches!(error, ConnError::Closed | ConnError::Io(_)) {
-                        let reason = Text::plain(error.to_string());
+                    if let Some(reason) = error.reason() {
                         let _ = tokio::time::timeout(
                             DISCONNECT_TIMEOUT,
                             conn.send(&config::Disconnect(&reason)),
@@ -451,44 +666,6 @@ async fn before_play(
                 }
             };
             Ok(Some(profile))
-        }
-        Intent::Transfer => {
-            let reason = translated("multiplayer.disconnect.transfers_disabled");
-            let _ = tokio::time::timeout(DISCONNECT_TIMEOUT, refuse_login(conn, &reason)).await;
-            Err(ConnError::Refused("transfer".into()))
-        }
-    }
-}
-
-async fn status(conn: &mut Conn, shared: &Shared) -> Result<(), ConnError> {
-    let mut sent_status = false;
-    loop {
-        match status::Serverbound::decode(&conn.read().await?)? {
-            status::Serverbound::StatusRequest if !sent_status => {
-                sent_status = true;
-                let mut json = serde_json::json!({
-                    "version": { "name": VERSION_NAME, "protocol": PROTOCOL_VERSION },
-                    "players": {
-                        "max": shared.config.max_players,
-                        "online": shared.online.load(Ordering::Relaxed),
-                        "sample": [],
-                    },
-                    "description": { "text": shared.config.motd },
-                    "enforcesSecureChat": shared.config.secure_chat(),
-                });
-                if let Some(contact) = &shared.config.contact {
-                    json["contact"] = contact.as_str().into();
-                }
-                conn.send(&status::StatusResponse(&json.to_string()))
-                    .await?;
-            }
-            status::Serverbound::StatusRequest => {
-                return Err(DecodeError::Invalid("duplicate status request").into());
-            }
-            status::Serverbound::PingRequest(payload) => {
-                conn.send(&status::PongResponse(payload)).await?;
-                return Ok(());
-            }
         }
     }
 }
@@ -518,27 +695,17 @@ async fn login(
     }
 
     let (uuid, properties) = if shared.config.online_mode {
-        let joined = authenticate(conn, shared, logins, &name, deadline).await?;
+        let joined = authenticate(conn, peer_ip, shared, logins, &name, deadline).await?;
         (joined.uuid, joined.properties)
     } else {
         (offline_uuid(&name), Vec::new())
     };
 
-    let (access, bypasses_limit) = {
-        let mut admin = shared.admin.write().expect("admin lock poisoned");
-        (
-            admin.check_login(uuid, peer_ip),
-            admin.bypasses_player_limit(uuid),
-        )
-    };
-    if let Err(reason_json) = access {
+    // The game asks again when the player joins, which can be minutes later.
+    let online = shared.online.load(Ordering::Relaxed);
+    if let Err(reason_json) = shared.admit(uuid, peer_ip, online) {
         refuse_login(conn, &reason_json).await?;
-        return Err(ConnError::Refused("banned or not whitelisted".into()));
-    }
-
-    if !bypasses_limit && shared.online.load(Ordering::Relaxed) >= shared.config.max_players {
-        refuse_login(conn, &translated("multiplayer.disconnect.server_full")).await?;
-        return Err(ConnError::Refused("server full".into()));
+        return Err(ConnError::Refused("not admitted".into()));
     }
 
     let threshold = shared.config.compression_threshold;
@@ -576,7 +743,9 @@ async fn login(
                 uuid,
                 name,
                 properties,
-                client: ClientInformation::default(), // configuration fills this in
+                // Configuration fills these in.
+                client: ClientInformation::default(),
+                tables: 0,
             })
         }
         other => Err(unexpected(conn, other).await),
@@ -586,12 +755,17 @@ async fn login(
 /// Verifies the key exchange and session before asking the client to encrypt.
 async fn authenticate(
     conn: &mut Conn,
+    peer_ip: IpAddr,
     shared: &Shared,
     logins: &Logins,
     name: &str,
     deadline: Instant,
 ) -> Result<auth::Joined, ConnError> {
-    let exchange = Exchange::generate().map_err(|_| io::Error::other("generating X25519 key"))?;
+    let exchange = logins
+        .keys
+        .as_deref()
+        .map_or_else(Exchange::generate, RotatingKey::acquire)
+        .map_err(|_| io::Error::other("generating X25519 key"))?;
     let salt = getrandom::u64().map_err(io::Error::other)? as i64;
     let server_key = exchange.public;
     conn.send(&login::KeyRequest {
@@ -625,12 +799,13 @@ async fn authenticate(
     let digest = keys.auth_digest;
 
     let (url, player) = (shared.config.session_server.clone(), name.to_owned());
+    let address = shared.config.prevent_proxy_connections.then_some(peer_ip);
     let lookups = logins.lookups.clone();
     let lookup = async move {
         let permit = lookups.acquire_owned().await.expect("never closed");
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            auth::has_joined(&url, &player, &digest, deadline.into_std())
+            auth::has_joined(&url, &player, &digest, address, deadline.into_std())
         })
         .await
     };
@@ -653,6 +828,8 @@ async fn authenticate(
                 other => return Err(unexpected(conn, other).await),
             }
             info!("Authenticated {name} with UUID {}", joined.uuid);
+            let admin = shared.admin.read();
+            admin.expect("admin lock poisoned").notices.activity();
             Ok(joined)
         }
         Ok(Ok(None)) => {
@@ -716,53 +893,210 @@ async fn unexpected(conn: &mut Conn, packet: login::Serverbound) -> ConnError {
 }
 
 /// Offers vanilla's data pack, sends registries (in full if the client lacks
-/// the pack) and tags, and returns the client's settings.
-async fn configure(conn: &mut Conn, logins: &Logins) -> Result<ClientInformation, ConnError> {
-    let core = KnownPack::vanilla_core();
-    conn.queue(&config::Brand("glowberry"));
-    conn.queue(&config::UpdateEnabledFeatures(if logins.improved_carts {
-        &["minecraft:vanilla", "minecraft:minecart_improvements"]
-    } else {
-        &["minecraft:vanilla"]
-    }));
-    conn.queue(&config::SelectKnownPacks(std::slice::from_ref(&core)));
-    conn.flush().await?;
-
-    let mut client = ClientInformation::default();
-    let mut sent_registries = false;
-    let mut bytes_left = MAX_UNCOMPRESSED_LEN;
-    for _ in 0..MAX_CONFIG_PACKETS {
-        let frame = conn.read_frame().await?;
-        bytes_left = bytes_left
-            .checked_sub(frame.body_len())
-            .ok_or(ConnError::RateLimited)?;
-        match config::Serverbound::decode(&frame.decode()?)? {
-            config::Serverbound::ClientInformation(info) => client = info,
-            config::Serverbound::SelectKnownPacks(packs) if !sent_registries => {
-                sent_registries = true;
-                let with_contents = !packs.contains(&core);
-                for registry in SYNCED_REGISTRIES {
-                    conn.queue(&config::RegistryData {
-                        registry,
-                        with_contents: with_contents
-                            || (logins.custom_transformers
-                                && registry.name == glowberry_data::transform::KEY),
-                    });
-                }
-                conn.queue(&config::UpdateTags);
-                conn.queue(&config::FinishConfiguration);
-                conn.flush().await?;
+/// the pack) and tags, and asks what the operator wants asked. Returns the
+/// client's settings and which reload the tags came from.
+async fn configure(
+    conn: &mut Conn,
+    ip: IpAddr,
+    logins: &Logins,
+    name: &str,
+) -> Result<(ClientInformation, u32), ConnError> {
+    let offers = logins.offers.as_deref();
+    let mut client = Configuring::new(conn, ip, logins);
+    within(client.deadline, client.sync_registries(logins)).await?;
+    if let Some(offers) = offers {
+        if let Some(conduct) = client.conduct {
+            client.ask(conduct, Step::CodeOfConduct, logins).await?;
+        }
+        if let Some(pack) = &offers.pack {
+            let answered = client.ask(&pack.packet, Step::ResourcePack, logins).await;
+            if let Err(ConnError::Kicked(PACK_DECLINED)) = answered {
+                info!("{name} declined the required resource pack");
             }
-            config::Serverbound::FinishConfiguration if sent_registries => return Ok(client),
-            config::Serverbound::SelectKnownPacks(_) | config::Serverbound::FinishConfiguration => {
-                return Err(
-                    DecodeError::Invalid("unexpected configuration acknowledgement").into(),
-                );
-            }
-            _ => {}
+            answered?;
         }
     }
-    Err(ConnError::RateLimited)
+    within(client.deadline, async {
+        client.conn.send(&config::FinishConfiguration).await?;
+        client.wait(Step::Finish).await
+    })
+    .await?;
+    Ok((client.settings, client.tables))
+}
+
+async fn within<T>(
+    deadline: Instant,
+    work: impl Future<Output = Result<T, ConnError>>,
+) -> Result<T, ConnError> {
+    let result = tokio::time::timeout_at(deadline, work).await;
+    result.unwrap_or(Err(ConnError::TimedOut))
+}
+
+/// What the server is waiting for the client to acknowledge or answer.
+#[derive(Clone, Copy)]
+enum Step {
+    KnownPacks,
+    CodeOfConduct,
+    ResourcePack,
+    Finish,
+}
+
+/// A client on its way from login to play, with what is left of its budget.
+struct Configuring<'a> {
+    conn: &'a mut Conn,
+    ip: IpAddr,
+    offers: Option<&'a Offers>,
+    settings: ClientInformation,
+    /// The code of conduct in the client's language, if there is one to accept.
+    conduct: Option<&'a Bytes>,
+    knows_core_pack: bool,
+    /// The reload the client's tags came from.
+    tables: u32,
+    /// When the time for everything but questions runs out.
+    deadline: Instant,
+    /// Whether it holds one of the slots for clients with a question.
+    asked: bool,
+    packets_left: usize,
+    bytes_left: usize,
+    keep_alive: Option<i64>,
+}
+
+impl<'a> Configuring<'a> {
+    fn new(conn: &'a mut Conn, ip: IpAddr, logins: &'a Logins) -> Self {
+        let offers = logins.offers.as_deref();
+        Self {
+            conn,
+            ip,
+            offers,
+            settings: ClientInformation::default(),
+            conduct: offers.and_then(|offers| offers.conduct("")),
+            knows_core_pack: false,
+            tables: 0,
+            deadline: Instant::now() + logins.configuration,
+            asked: false,
+            packets_left: MAX_CONFIG_PACKETS,
+            bytes_left: MAX_UNCOMPRESSED_LEN,
+            keep_alive: None,
+        }
+    }
+
+    /// Leaves the registries queued for whatever comes next to flush.
+    async fn sync_registries(&mut self, logins: &Logins) -> Result<(), ConnError> {
+        let core = KnownPack::vanilla_core();
+        self.conn.queue(&config::Brand("glowberry"));
+        if let Some(links) = self.offers.and_then(|offers| offers.links.as_ref()) {
+            self.conn.queue_encoded(links);
+        }
+        self.conn
+            .queue(&config::UpdateEnabledFeatures(if logins.improved_carts {
+                &["minecraft:vanilla", "minecraft:minecart_improvements"]
+            } else {
+                &["minecraft:vanilla"]
+            }));
+        self.conn
+            .queue(&config::SelectKnownPacks(std::slice::from_ref(&core)));
+        self.conn.flush().await?;
+
+        self.wait(Step::KnownPacks).await?;
+        for registry in SyncedRegistry::all() {
+            self.conn.queue(&config::RegistryData {
+                registry,
+                with_contents: !self.knows_core_pack
+                    || (logins.custom_transformers
+                        && registry.name == glowberry_data::transform::KEY),
+            });
+        }
+        // Counted first, so a reload in between is noticed.
+        self.tables = glowberry_data::swaps();
+        self.conn.queue(&config::UpdateTags);
+        Ok(())
+    }
+
+    /// Puts a question to whoever is at the other end and waits for the answer.
+    /// The client has to stay in touch meanwhile, as in play.
+    async fn ask(
+        &mut self,
+        question: &Bytes,
+        step: Step,
+        logins: &Logins,
+    ) -> Result<(), ConnError> {
+        if !self.asked
+            && let Some(slot) = logins.asked.as_ref().and_then(|asked| asked.slot(self.ip))
+        {
+            self.conn.pending = Some(slot);
+            self.asked = true;
+        }
+        self.conn.max_frame = ASKED_FRAME;
+        self.conn.queue_encoded(question);
+        within(self.deadline, async { Ok(self.conn.flush().await?) }).await?;
+        // The registries went through here. Don't hold on to that much.
+        self.conn.write_buf = BytesMut::new();
+
+        let asked = Instant::now();
+        let give_up = asked + logins.question;
+        for id in 0.. {
+            let next_check = give_up.min(Instant::now() + logins.keep_alive);
+            if let Ok(answer) = tokio::time::timeout_at(next_check, self.wait(step)).await {
+                answer?;
+                break;
+            }
+            if self.keep_alive.is_some() || next_check == give_up {
+                return Err(ConnError::Kicked(TIMED_OUT));
+            }
+            self.keep_alive = Some(id);
+            let check = config::KeepAlive(id);
+            let sent = async { Ok(self.conn.send(&check).await?) };
+            within(give_up.min(Instant::now() + WRITE_TIMEOUT), sent).await?;
+        }
+        self.deadline += asked.elapsed();
+        Ok(())
+    }
+
+    /// Reads until the client completes `step`. Completing any other is an
+    /// error, as is declining a required pack at any time. Cancel safe.
+    async fn wait(&mut self, step: Step) -> Result<(), ConnError> {
+        use config::Serverbound as Packet;
+        loop {
+            let frame = self.conn.read_frame().await?;
+            self.packets_left = (self.packets_left.checked_sub(1)).ok_or(ConnError::RateLimited)?;
+            self.bytes_left =
+                (self.bytes_left.checked_sub(frame.body_len())).ok_or(ConnError::RateLimited)?;
+            let body = frame.decode()?;
+            match (step, Packet::decode(&body)?) {
+                (_, Packet::ResourcePack(PackAnswer::Declined))
+                    if self.offers.is_some_and(Offers::pack_required) =>
+                {
+                    return Err(ConnError::Kicked(PACK_DECLINED));
+                }
+                (Step::KnownPacks, Packet::SelectKnownPacks(packs)) => {
+                    self.knows_core_pack = packs.contains(&KnownPack::vanilla_core());
+                    return Ok(());
+                }
+                (Step::CodeOfConduct, Packet::AcceptCodeOfConduct)
+                | (
+                    Step::ResourcePack,
+                    Packet::ResourcePack(PackAnswer::Settled | PackAnswer::Declined),
+                )
+                | (Step::Finish, Packet::FinishConfiguration) => return Ok(()),
+                (
+                    _,
+                    Packet::ResourcePack(PackAnswer::Working) | Packet::ModList | Packet::Other(_),
+                ) => {}
+                (_, Packet::CookieResponse) => return Err(ConnError::Kicked(UNEXPECTED_COOKIE)),
+                (_, Packet::KeepAlive(id)) => {
+                    if self.keep_alive.take_if(|sent| *sent == id).is_none() {
+                        return Err(ConnError::Kicked(TIMED_OUT));
+                    }
+                    self.packets_left += 1;
+                }
+                (_, Packet::ClientInformation(settings, language)) => {
+                    self.settings = settings;
+                    self.conduct = self.offers.and_then(|offers| offers.conduct(language));
+                }
+                _ => return Err(ConnError::Kicked(PACKET_ERROR)),
+            }
+        }
+    }
 }
 
 /// Hands the player to the game thread and pumps packets both ways until
@@ -773,8 +1107,8 @@ async fn play(
     id: ConnId,
     profile: Profile,
     events: Sender<Event>,
-    pending: Option<PendingConnection>,
     mut logins: Logins,
+    shared: &Shared,
 ) -> Result<(), ConnError> {
     let Conn {
         mut stream,
@@ -782,13 +1116,20 @@ async fn play(
         mut write_buf,
         mut decoder,
         mut encoder,
+        pending,
         ..
     } = conn;
     let (mut reader, mut writer) = stream.split();
     let (mut out, queue) = queue::play_channel();
     out.pending = pending;
+    out.tables = profile.tables;
 
-    info!(name = %profile.name, uuid = %profile.uuid, "joined");
+    let ip = if shared.config.log_ips {
+        peer_ip.to_string()
+    } else {
+        "hidden".into()
+    };
+    info!(name = %profile.name, uuid = %profile.uuid, ip, "joined");
     let joining = Joining {
         conn: id,
         ip: peer_ip,
@@ -802,28 +1143,28 @@ async fn play(
         return Ok(());
     }
 
+    let handling = PlayHandling {
+        guest_payloads: logins.guest_payloads,
+        pack_required: logins.offers.as_ref().is_some_and(|o| o.pack_required()),
+        rate_limit: shared.config.rate_limit,
+    };
+    let compressed = shared.config.compression_threshold.is_some();
     let result = tokio::select! {
         Ok(()) = logins.failure.changed() => Ok(()),
-        result = read_play(&mut reader, &mut read_buf, &mut decoder, id, &events, &queue, logins.guest_payloads) => result,
-        result = write_play(&mut writer, &mut write_buf, &mut encoder, &queue) => result,
+        result = read_play(&mut reader, &mut read_buf, &mut decoder, id, &events, &queue, handling) => result,
+        result = write_play(&mut writer, &mut write_buf, &mut encoder, &queue, compressed) => result,
     };
     drop(queue);
     let _ = events.send(Event::Leave { conn: id });
     let reason = if *logins.failure.borrow() {
-        Some("Internal server error".to_owned())
+        Some(Text::plain("Internal server error"))
     } else {
-        match &result {
-            Ok(()) | Err(ConnError::Closed | ConnError::Io(_)) => None,
-            Err(error) => Some(error.to_string()),
-        }
+        result.as_ref().err().and_then(ConnError::reason)
     };
     if let Some(reason) = reason {
         // A cancelled write may have put a prefix on the wire. Finish it
         // before sending the reason, or close if the socket stays blocked.
-        encoder.encode(
-            &encode(&play::Disconnect(&Text::plain(reason))),
-            &mut write_buf,
-        );
+        encoder.encode(&encode(&play::Disconnect(&reason)), &mut write_buf);
         let _ =
             tokio::time::timeout(DISCONNECT_TIMEOUT, writer.write_all_buf(&mut write_buf)).await;
     }
@@ -844,10 +1185,12 @@ async fn write_play(
     buf: &mut BytesMut,
     encoder: &mut FrameEncoder,
     queue: &queue::OutboundReceiver,
+    compressed: bool,
 ) -> Result<(), ConnError> {
     let mut next = tokio::time::timeout(CONFIG_TIMEOUT, queue.recv())
         .await
         .map_err(|_| ConnError::TimedOut)??;
+    let mut release = false;
     while let Some(body) = next {
         encoder.encode(&body, buf);
         // Batch whatever else is already queued into the same write.
@@ -855,6 +1198,9 @@ async fn write_play(
             let Some(body) = queue.pop()? else { break };
             encoder.encode(&body, buf);
         }
+        // write_buf hides consumed capacity. Remember a large allocation
+        // even when the next batch fits in its small remaining tail.
+        release |= compressed && buf.capacity() > 128;
         while !buf.is_empty() {
             let written = tokio::time::timeout(WRITE_TIMEOUT, writer.write_buf(buf))
                 .await
@@ -864,12 +1210,70 @@ async fn write_play(
             }
             queue.wrote()?;
         }
-        if buf.capacity() > 64 * 1024 {
+        if release {
+            next = queue.pop()?;
+            if next.is_some() {
+                continue;
+            }
+        }
+        // Uncompressed chunks benefit from reusing storage across bursts.
+        if release || buf.capacity() > 64 * 1024 {
             *buf = BytesMut::new();
+            release = false;
         }
         next = queue.recv().await?;
     }
     Ok(())
+}
+
+/// Counts packets for `rate-limit`. As in vanilla a second's count moves the
+/// average by a quarter, so a short burst can go over the limit.
+struct RateLimit {
+    limit: u32,
+    second_ends: Instant,
+    count: u32,
+    average: f32,
+}
+
+impl RateLimit {
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// `None` without a limit.
+    fn new(limit: u32, now: Instant) -> Option<Self> {
+        (limit > 0).then(|| Self {
+            limit,
+            second_ends: now + Self::SECOND,
+            count: 0,
+            average: 0.,
+        })
+    }
+
+    /// Counts a packet. The average is the error once it is over the limit.
+    fn count(&mut self, now: Instant) -> Result<(), f32> {
+        while now >= self.second_ends {
+            self.average = self.average * 0.75 + self.count as f32 * 0.25;
+            self.count = 0;
+            if self.average > self.limit as f32 {
+                return Err(self.average);
+            }
+            if self.average < 0.01 {
+                // Nothing left of what was sent before a silence.
+                self.average = 0.;
+                self.second_ends = now;
+            }
+            self.second_ends += Self::SECOND;
+        }
+        self.count += 1;
+        Ok(())
+    }
+}
+
+/// What the connection task does with packets the game may not need.
+#[derive(Clone, Copy)]
+struct PlayHandling {
+    guest_payloads: bool,
+    pack_required: bool,
+    rate_limit: u32,
 }
 
 async fn read_play(
@@ -879,17 +1283,23 @@ async fn read_play(
     id: ConnId,
     events: &Sender<Event>,
     queue: &queue::OutboundReceiver,
-    guest_payloads: bool,
+    handling: PlayHandling,
 ) -> Result<(), ConnError> {
     let mut packets = Instant::now();
     let mut bytes = packets;
     let mut completions = packets;
+    let mut queries = packets;
     let mut overloaded_since = None;
+    let mut limit = RateLimit::new(handling.rate_limit, packets);
     let packet_burst = PACKET_COST * PACKET_BURST;
     let byte_burst = Duration::from_nanos(BYTE_COST_NS * MAX_UNCOMPRESSED_LEN as u64);
     loop {
         let frame = read_frame(reader, buf, decoder, MAX_FRAME_LEN).await?;
         let now = Instant::now();
+        if let Some(Err(rate)) = limit.as_mut().map(|limit| limit.count(now)) {
+            warn!("a player went over rate-limit with {rate} packets a second");
+            return Err(ConnError::Kicked(EXCEEDED_RATE));
+        }
         let body_len = frame.body_len();
         let byte_cost = Duration::from_nanos(BYTE_COST_NS * body_len as u64);
         let packet_debt = packets.saturating_duration_since(now);
@@ -913,14 +1323,30 @@ async fn read_play(
         bytes = bytes.max(now) + byte_cost;
 
         let permit = queue.admit_packet(body_len).await;
-        let packet = play::Serverbound::decode_play(&frame.decode()?, guest_payloads)?;
-        if matches!(
-            packet,
-            play::Serverbound::Other(_) | play::Serverbound::ModList
-        ) {
-            continue;
+        let packet = play::Serverbound::decode_play(&frame.decode()?, handling.guest_payloads)?;
+        match packet {
+            // Only a guest offers packs during play, and it isn't told of the
+            // answers. A client that no longer wants the server's own must go.
+            play::Serverbound::ResourcePack(PackAnswer::Declined) if handling.pack_required => {
+                return Err(ConnError::Kicked(PACK_DECLINED));
+            }
+            play::Serverbound::CookieResponse => {
+                return Err(ConnError::Kicked(UNEXPECTED_COOKIE));
+            }
+            play::Serverbound::Other(
+                glowberry_data::packets::play::serverbound::CONFIGURATION_ACKNOWLEDGED,
+            ) => {
+                return Err(ConnError::UnexpectedConfiguration);
+            }
+            play::Serverbound::ResourcePack(_)
+            | play::Serverbound::Other(_)
+            | play::Serverbound::ModList => continue,
+            _ => {}
         }
         let allowed = match &packet {
+            play::Serverbound::TagQuery { .. } => {
+                charge(&mut queries, now, QUERY_COST, QUERY_BURST)
+            }
             play::Serverbound::CommandSuggestion { .. } => {
                 charge(&mut completions, now, COMPLETION_COST, COMPLETION_BURST)
             }
@@ -945,7 +1371,10 @@ async fn read_play(
 
 #[cfg(test)]
 mod tests {
+    mod configuration;
     mod panic;
+    mod status;
+    use crate::world::wait::{HANG, skip};
     use std::{
         io::{BufRead, BufReader, Write},
         sync::atomic::AtomicUsize,
@@ -974,11 +1403,16 @@ mod tests {
                 ..Config::default()
             },
             online: AtomicUsize::new(0),
+            listed: Default::default(),
+            icon: None,
             session_id: Uuid::nil(),
-            admin: std::sync::RwLock::new(crate::admin::AdminLists::load(
-                std::env::temp_dir().join("glowberry-net-test-empty"),
-                false,
-            )),
+            admin: std::sync::RwLock::new(
+                crate::admin::AdminLists::load(
+                    std::env::temp_dir().join("glowberry-net-test-empty"),
+                    false,
+                )
+                .unwrap(),
+            ),
             shutdown: tokio::sync::Notify::new(),
         }
     }
@@ -1122,11 +1556,11 @@ mod tests {
             .unwrap();
         let (server, peer) = listener.accept().await.unwrap();
         let server = tokio::spawn(async move {
-            let mut conn = Conn::new(server);
+            let mut conn = Conn::new(server, None);
             before_play(&mut conn, peer.ip(), &shared, &logins).await
         });
         let client = Client {
-            conn: Conn::new(client),
+            conn: Conn::new(client, None),
         };
         (client, server)
     }
@@ -1188,6 +1622,51 @@ mod tests {
         serde_json::json!({ "translate": key })
     }
 
+    #[test]
+    fn connection_ids_are_case_sensitive_and_optional_only_without_a_list() {
+        assert!(allows_connection("", "host?_id=demo&x=%"));
+        for host in ["host", "host?id=demo", "host?_id=Demo", "host?_id="] {
+            assert!(!allows_connection("demo", host), "{host}");
+        }
+    }
+
+    #[test]
+    fn connection_ids_use_the_last_decoded_value_and_check_the_whole_query() {
+        let allowed = "demo, a b,abc:123";
+        for query in ["_id=a+b", "_id=abc%3A123", "%5fid=demo", "_id=bad&_id=demo"] {
+            assert!(
+                allows_connection(allowed, &format!("host?{query}")),
+                "{query}"
+            );
+        }
+        assert!(!allows_connection(allowed, "host?_id=demo&_id=bad"));
+        assert!(!allows_connection(allowed, "host?_id=demo&x=%"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn login_keys_rotate_without_invalidating_an_outstanding_challenge() {
+        let keys = RotatingKey::new(Config::default().key_rotation_period_seconds).unwrap();
+        let first = keys.acquire().unwrap();
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert_eq!(keys.acquire().unwrap().public, first.public);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_ne!(keys.acquire().unwrap().public, first.public);
+        assert!(RotatingKey::new(0).is_none());
+
+        let client = Exchange::generate().unwrap();
+        let server_key = first.public;
+        let client_key = client.public;
+        let transcript = Transcript {
+            salt: 42,
+            client_name: "alice",
+            server_key: &server_key,
+            client_key: &client_key,
+        };
+        let server = first.agree(&client_key, &transcript).unwrap();
+        let client = client.agree(&server_key, &transcript).unwrap();
+        assert_eq!(server.auth_digest, client.auth_digest);
+    }
+
     #[tokio::test]
     async fn online_login_encrypts_and_uses_the_session_profile() {
         let (url, session_server) = fake_session_server(
@@ -1227,6 +1706,50 @@ mod tests {
             session_server.join().unwrap(),
             format!("GET /session/minecraft/hasJoined?username=alice&serverId={hash} HTTP/1.1")
         );
+    }
+
+    #[tokio::test]
+    async fn prevent_proxy_connections_names_the_players_address() {
+        let (url, session_server) = fake_session_server(204, "");
+        let mut shared = shared(&url);
+        shared.config.prevent_proxy_connections = true;
+        let (mut client, server) = start(shared, Logins::default()).await;
+        let (.., hash) = handshake(&mut client, false).await;
+        client.disconnected().await;
+        assert!(server.await.unwrap().is_err());
+        assert_eq!(
+            session_server.join().unwrap(),
+            format!(
+                "GET /session/minecraft/hasJoined?username=alice&serverId={hash}&ip=127.0.0.1 \
+                 HTTP/1.1"
+            )
+        );
+    }
+
+    #[test]
+    fn rate_limit_goes_by_a_moving_average() {
+        let start = Instant::now();
+        let rate = |second: u32, packets: u32, limit: &mut RateLimit| {
+            let now = start + Duration::from_secs(second.into());
+            (0..packets).try_for_each(|_| limit.count(now))
+        };
+        assert!(RateLimit::new(0, start).is_none());
+        // Four times the limit for one second is as far as it goes.
+        let mut limit = RateLimit::new(10, start).unwrap();
+        assert_eq!(rate(0, 40, &mut limit), Ok(()));
+        assert_eq!(rate(1, 10, &mut limit), Ok(()));
+        let mut limit = RateLimit::new(10, start).unwrap();
+        assert_eq!(rate(0, 44, &mut limit), Ok(()));
+        assert_eq!(rate(1, 1, &mut limit), Err(11.));
+        // A steady rate has to stay over it for a while.
+        let mut limit = RateLimit::new(10, start).unwrap();
+        let ends = (0..20).find(|&second| rate(second, 12, &mut limit).is_err());
+        assert_eq!(ends, Some(7));
+        // And a long silence forgets a burst.
+        let mut limit = RateLimit::new(10, start).unwrap();
+        assert_eq!(rate(0, 40, &mut limit), Ok(()));
+        assert_eq!(rate(3600, 40, &mut limit), Ok(()));
+        assert_eq!(rate(3601, 1, &mut limit), Ok(()));
     }
 
     #[tokio::test]
@@ -1329,8 +1852,13 @@ mod tests {
         // Connections land in the backlog and are never answered.
         let session_server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", session_server.local_addr().unwrap());
-        let (mut client, server) = start(shared(&url), logins(1, Duration::from_secs(1))).await;
+        let logins = logins(1, HANG);
+        let (mut client, server) = start(shared(&url), logins.clone()).await;
         handshake(&mut client, false).await;
+        while logins.lookups.available_permits() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        skip(HANG).await;
         let reason = translated("multiplayer.disconnect.slow_login");
         assert_eq!(client.disconnected().await, reason);
         assert!(matches!(server.await.unwrap(), Err(ConnError::TimedOut)));
@@ -1340,7 +1868,7 @@ mod tests {
     async fn queued_lookups_leave_with_their_client() {
         let session_server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", session_server.local_addr().unwrap());
-        let logins = logins(1, Duration::from_secs(10));
+        let logins = logins(1, HANG);
 
         // The first login takes the only lookup and hangs on the session server.
         let (mut first, first_server) = start(shared(&url), logins.clone()).await;
@@ -1353,7 +1881,7 @@ mod tests {
         let (mut second, second_server) = start(shared(&url), logins.clone()).await;
         handshake(&mut second, false).await;
         drop(second);
-        let left = tokio::time::timeout(Duration::from_secs(5), second_server).await;
+        let left = tokio::time::timeout(HANG, second_server).await;
         assert!(matches!(left, Ok(Ok(Err(ConnError::Closed)))));
 
         // Once the first lookup ends, nothing else reaches the session server.
@@ -1369,8 +1897,13 @@ mod tests {
 
     #[tokio::test]
     async fn the_login_timer_stops_at_the_acknowledgement() {
-        let timeout = Duration::from_millis(300);
-        let (mut client, server) = start(offline(), logins(1, timeout)).await;
+        use glowberry_data::packets::configuration::clientbound as config;
+        let timeout = HANG;
+        let logins = Logins {
+            configuration: timeout * 3,
+            ..logins(1, timeout)
+        };
+        let (mut client, server) = start(offline(), logins).await;
         client.begin(PROTOCOL_VERSION, 2, "alice").await;
         let threshold = client.compression_threshold().await;
         let (id, payload) = client.recv().await;
@@ -1379,7 +1912,8 @@ mod tests {
         client.acknowledge_login(threshold);
         client.flush().await;
 
-        tokio::time::sleep(timeout * 2).await;
+        while client.recv().await.0 != config::SELECT_KNOWN_PACKS {}
+        skip(timeout * 2).await;
         client.select_core_pack();
         client.send(config_ids::FINISH_CONFIGURATION, |_| {});
         client.flush().await;
@@ -1423,7 +1957,7 @@ mod tests {
             ] {
                 assert_eq!(client.recv().await.0, expected);
             }
-            for registry in SYNCED_REGISTRIES {
+            for registry in SyncedRegistry::all() {
                 let (id, payload) = client.recv().await;
                 assert_eq!(id, ids::REGISTRY_DATA);
                 let mut r = Reader::new(&payload);
@@ -1484,13 +2018,43 @@ mod tests {
         for _ in 0..3 {
             client.recv().await;
         }
-        for _ in SYNCED_REGISTRIES {
+        for _ in SyncedRegistry::all() {
             assert_eq!(client.recv().await.0, ids::REGISTRY_DATA);
         }
         assert_eq!(client.recv().await.0, ids::UPDATE_TAGS);
         assert_eq!(client.recv().await.0, ids::FINISH_CONFIGURATION);
         assert_eq!(client.recv().await.0, ids::DISCONNECT);
-        assert!(matches!(server.await.unwrap(), Err(ConnError::Decode(_))));
+        assert!(matches!(
+            server.await.unwrap(),
+            Err(ConnError::Kicked(PACKET_ERROR))
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_compressed_connections_release_a_burst_with_a_small_tail() {
+        for compressed in [false, true] {
+            let (send, queue) = queue::play_channel();
+            let mut encoder = FrameEncoder::default();
+            if compressed {
+                // Keep the first frame large enough to fill a batch.
+                encoder.enable_compression(128 * 1024);
+            }
+            send.send(Bytes::from(vec![1; 64 * 1024]));
+            send.send(Bytes::from_static(b"tail"));
+            drop(send);
+
+            let mut buf = BytesMut::with_capacity(64 * 1024 + 64);
+            write_play(
+                &mut tokio::io::sink(),
+                &mut buf,
+                &mut encoder,
+                &queue,
+                compressed,
+            )
+            .await
+            .unwrap();
+            assert_eq!(buf.capacity() == 0, compressed);
+        }
     }
 
     #[tokio::test]
@@ -1503,31 +2067,36 @@ mod tests {
             .unwrap();
         let (server, peer) = listener.accept().await.unwrap();
         let (send, events) = std::sync::mpsc::channel();
-        let server = tokio::spawn(play(
-            Conn::new(server),
-            peer.ip(),
-            1,
-            Profile {
-                uuid: Uuid::nil(),
-                name: "alice".into(),
-                properties: Vec::new(),
-                client: ClientInformation::default(),
-            },
-            send,
-            None,
-            Logins::default(),
-        ));
+        let server = tokio::spawn(async move {
+            let shared = offline();
+            play(
+                Conn::new(server, None),
+                peer.ip(),
+                1,
+                Profile {
+                    uuid: Uuid::nil(),
+                    name: "alice".into(),
+                    properties: Vec::new(),
+                    client: ClientInformation::default(),
+                    tables: glowberry_data::swaps(),
+                },
+                send,
+                Logins::default(),
+                &shared,
+            )
+            .await
+        });
 
         let mut client = Client {
-            conn: Conn::new(stream),
+            conn: Conn::new(stream, None),
         };
         // Valid but unused packets also count against the connection's rate.
         for _ in 0..PACKET_BURST * 5 {
-            client.send(inbound::CLIENT_TICK_END, |_| {});
+            client.send(inbound::PONG, |out| out.put_i32(0));
         }
         client.flush().await;
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(10), client.recv())
+            tokio::time::timeout(HANG, client.recv())
                 .await
                 .expect("sustained flood did not close the connection")
                 .0,
@@ -1540,6 +2109,51 @@ mod tests {
             Event::Leave { conn: 1 }
         ));
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn both_debug_queries_share_a_burst_separate_from_suggestions() {
+        use glowberry_data::packets::play::serverbound as ids;
+
+        let mut burst = BytesMut::new();
+        let mut encoder = FrameEncoder::default();
+        for id in [
+            ids::COMMAND_SUGGESTION,
+            ids::ENTITY_TAG_QUERY,
+            ids::BLOCK_ENTITY_TAG_QUERY,
+        ]
+        .into_iter()
+        .cycle()
+        .take(32)
+        {
+            let mut body = BytesMut::new();
+            body.put_varint(id);
+            body.put_varint(1);
+            if id == ids::BLOCK_ENTITY_TAG_QUERY {
+                body.put_i64(0);
+            } else {
+                body.put_varint(0);
+            }
+            encoder.encode(&body, &mut burst);
+        }
+        let (_out, queue) = queue::play_channel();
+        let (send, events) = std::sync::mpsc::channel();
+        let result = read_play(
+            &mut &burst[..],
+            &mut BytesMut::new(),
+            &mut FrameDecoder::default(),
+            1,
+            &send,
+            &queue,
+            PlayHandling {
+                guest_payloads: false,
+                pack_required: false,
+                rate_limit: 0,
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(ConnError::RateLimited)));
+        assert_eq!(events.try_iter().count(), 31);
     }
 
     #[tokio::test]
@@ -1566,12 +2180,16 @@ mod tests {
                 1,
                 &send,
                 &queue,
-                false,
+                PlayHandling {
+                    guest_payloads: false,
+                    pack_required: false,
+                    rate_limit: 0,
+                },
             )
             .await
         });
         let mut queued = Vec::new();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HANG, async {
             while queued.len() < PACKET_BURST as usize {
                 queued.extend(events.try_iter());
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1582,7 +2200,7 @@ mod tests {
         assert_eq!(queued.len(), PACKET_BURST as usize);
         assert!(!task.is_finished());
         queued.clear();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(HANG, async {
             let mut received = PACKET_BURST;
             while received < 300 {
                 match events.try_recv() {
@@ -1647,7 +2265,7 @@ mod tests {
     #[test]
     fn mapped_peer_matches_ipv4_ban() {
         let dir = tempfile::tempdir().unwrap();
-        let mut lists = crate::admin::AdminLists::load(dir.path(), false);
+        let mut lists = crate::admin::AdminLists::load(dir.path(), false).unwrap();
         lists
             .ban_ip("192.0.2.1".into(), "Server".into(), None)
             .unwrap();
@@ -1731,7 +2349,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let shared = Shared {
-            admin: std::sync::RwLock::new(crate::admin::AdminLists::load(&dir, true)),
+            admin: std::sync::RwLock::new(crate::admin::AdminLists::load(&dir, true).unwrap()),
             ..offline()
         };
         let (mut client, server) = start(shared, Logins::default()).await;
@@ -1743,7 +2361,7 @@ mod tests {
         );
         assert!(server.await.unwrap().is_err());
 
-        let mut lists = crate::admin::AdminLists::load(&dir, false);
+        let mut lists = crate::admin::AdminLists::load(&dir, false).unwrap();
         lists.ban_player(
             offline_uuid("Bob"),
             "Bob".into(),
@@ -1761,7 +2379,7 @@ mod tests {
         assert_eq!(reason["with"][0], "Rule break");
         assert!(server.await.unwrap().is_err());
 
-        let mut lists = crate::admin::AdminLists::load(&dir, false);
+        let mut lists = crate::admin::AdminLists::load(&dir, false).unwrap();
         lists.ban_ip("127.0.0.1".into(), "Server".into(), Some("Spam".into()));
         let shared = Shared {
             admin: std::sync::RwLock::new(lists),

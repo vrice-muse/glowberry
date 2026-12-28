@@ -9,7 +9,10 @@ use std::{
 };
 
 use super::{
-    ChunkPos, Dimension, Loaded, World, bench, entity_storage::EntityWrite, io, pipeline::around,
+    ChunkPos, Dimension, Loaded, World, bench,
+    entity_storage::{EntityWrite, WriteMode},
+    io,
+    pipeline::around,
     storage, timing,
 };
 use crate::{
@@ -58,7 +61,8 @@ pub fn run(config: &Config, args: impl Iterator<Item = String>) -> Result<(), St
         .map_err(|e| format!("creating fresh world {}: {e}", config.world.display()))?;
     let mut world = World::open(config)?;
     let shutdown = select_dimension(&mut world, dimension);
-    if let Some(order) = order {
+    // Chunks made whole, with nothing to decorate, have no order to follow.
+    if let Some(order) = order.filter(|_| world.staged.is_some()) {
         generate_in_order(&mut world, positions, order)?;
     } else if reverse {
         for pos in positions.rev() {
@@ -149,7 +153,7 @@ fn generate_in_order(
     let generator = world
         .staged
         .clone()
-        .ok_or("ordered pregeneration requires a normal world")?;
+        .ok_or("ordered pregeneration requires a decorated world")?;
     let mut terrain = HashMap::new();
     let mut scratch = glowberry_terrain::Scratch::default();
     for &centre in &order {
@@ -175,6 +179,16 @@ fn generate_in_order(
         let mut chunk = terrain
             .remove(&pos)
             .expect("the decoration order covers the sample");
+        chunk.remember_support(pos, |other| terrain.get(&other).map(Box::as_ref));
+        if let Some(saved) = &mut chunk.retained {
+            storage::finish_ruins(pos, &mut saved.extra, |at, index| {
+                let placed = terrain
+                    .get(&at)
+                    .map(Box::as_ref)
+                    .or_else(|| world.chunks.get(&at))?;
+                storage::ruin_height(&placed.retained.as_ref()?.extra, pos, index)
+            });
+        }
         storage::finish_generated_rooms(&mut chunk, |room, _| match room {
             storage::Room::Flagged { chunk, .. } => order.contains(&chunk),
             storage::Room::Mineshaft { at, .. } => terrain
@@ -204,8 +218,10 @@ fn generate_in_order(
         if !entries.is_empty() {
             save_entities(world, pos, entries, None);
         }
-        storage::finish_generating(world.chunks.get_mut(&pos).unwrap());
+        world.finish_generated_chunk(pos);
     }
+    // There is no next tick to settle light from the bonus chest's torches.
+    world.light.drain(&mut Loaded(&mut world.chunks));
     Ok(())
 }
 
@@ -215,18 +231,17 @@ fn save_entities(
     entries: Vec<crate::entity::saved::StoredEntity>,
     extra: Option<std::sync::Arc<glowberry_nbt::Compound>>,
 ) {
-    world.save_entities(
-        pos,
-        EntityWrite {
-            entries: entries
-                .into_iter()
-                .enumerate()
-                .map(|(index, entry)| (index as i32, entry))
-                .collect(),
-            extra,
-            append: false,
-        },
-    );
+    let write = EntityWrite {
+        entries: entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, entry)| (index as i32, entry))
+            .collect(),
+        extra,
+        mode: WriteMode::Whole,
+    };
+    // Nothing is simulated, so no entity can be in two places.
+    world.save_entities(vec![(pos, write)], Vec::new());
 }
 
 const PREGEN_BENCH_USAGE: &str = "usage: glowberry pregen-bench [--dimension ID] [--seed N] [--threads N] [--warmup-blocks N] [--centre-x N] [--centre-z N] [--radius-blocks N] [--world DIR] [--keep-world] [--json] [--fingerprint | --record-reference FILE | --check-reference FILE]";
@@ -643,7 +658,7 @@ impl Square {
                     };
                     ready.insert(pos, loaded);
                 }
-                ready.remove(&wanted)
+                take_ordered(&mut ready, wanted)
             });
             if world.arrived_chunks() == before {
                 return Err("chunk IO stopped before ordered promotion".into());
@@ -732,10 +747,90 @@ fn dir_size(path: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
+/// The game normally receives chunks in handoff order. The ordered pass can
+/// promote one ahead of a neighbour the pipeline already handed to us.
+fn take_ordered(ready: &mut HashMap<ChunkPos, io::Loaded>, at: ChunkPos) -> Option<io::Loaded> {
+    let mut arrival = ready.remove(&at)?;
+    if !ready.is_empty()
+        && let io::Loaded::Chunk { chunk, .. } = &mut arrival
+    {
+        chunk.remember_support(at, |other| match ready.get(&other) {
+            Some(io::Loaded::Chunk { chunk, .. }) => Some(chunk),
+            _ => None,
+        });
+    }
+    Some(arrival)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use glowberry_block_updates::scheduled::TickStorage;
+
+    #[test]
+    fn ordered_spawn_has_a_lit_bonus_chest() {
+        use glowberry_data::block;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut world = World::open(&Config {
+            world: root.path().to_owned(),
+            seed: Some(42),
+            level_type: LevelType::Flat,
+            generate_structures: true,
+            bonus_chest: true,
+            inline_io: true,
+            ..Config::default()
+        })
+        .unwrap();
+        let pos = world.state().bonus_chest.unwrap();
+        generate_in_order(&mut world, std::iter::once(pos), around(pos, 1).collect()).unwrap();
+        let chunk = &world.chunks[&pos];
+        let mut chests = Vec::new();
+        chunk.block_positions(pos, block::CHEST.block(), |at| chests.push(at));
+        assert_eq!(chests.len(), 1);
+        assert_eq!(world.block_light(chests[0]), 13);
+        world.shutdown();
+    }
+
+    #[test]
+    fn generated_tick_queues_match_vanilla() {
+        let Some(dir) = std::env::var_os("GLOWBERRY_GENERATED_TICKS") else {
+            return;
+        };
+        let dir = Path::new(&dir);
+        let root = tempfile::tempdir().unwrap();
+        let mut world = World::open(&Config {
+            world: root.path().to_owned(),
+            seed: Some(-7201781277196754223),
+            generate_structures: false,
+            inline_io: true,
+            ..Config::default()
+        })
+        .unwrap();
+        let centre = ChunkPos { x: 0, z: 0 };
+        let positions = (-6..=6).flat_map(|z| (-6..=6).map(move |x| ChunkPos { x, z }));
+        let order = read_order(&dir.join("decoration-order.txt"), positions.clone()).unwrap();
+        generate_in_order(&mut world, positions, order).unwrap();
+
+        let mut regions = glowberry_anvil::RegionStorage::new(
+            dir.join("world/dimensions/minecraft/overworld/region"),
+            glowberry_anvil::Compression::default(),
+            4,
+        );
+        // One ring for shape updates and one for their neighbours.
+        for pos in around(centre, 4) {
+            let bytes = regions.read(pos.x, pos.z).unwrap().unwrap();
+            let expected = storage::read_data(&bytes).unwrap();
+            let actual = storage::save(pos, &world.chunks[&pos], world.time);
+            for key in ["block_ticks", "fluid_ticks"] {
+                assert_eq!(
+                    actual.extra.list(key).unwrap_or_default(),
+                    expected.extra.list(key).unwrap_or_default(),
+                    "{key} at {pos:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_delayed_first_row_holds_back_the_window() {
@@ -770,10 +865,7 @@ mod tests {
                 z: square.min_z,
             };
             world.chunk(at);
-            while world.waiting_chunks() > 0 {
-                world.tick();
-                thread::yield_now();
-            }
+            world.wait_for_chunks();
             let pos = BlockPos::new(at.x * 16, 0, at.z * 16);
             world.schedule_block_tick(pos, block::STONE.block(), 37);
             world.schedule_tick(Kind::Fluid, pos, block::WATER.data().fluid.kind().0, 19, 0);
@@ -877,10 +969,7 @@ mod tests {
         let mut world =
             World::open_with_packs(&config, MobRegistry::vanilla(), &root.join("mods")).unwrap();
         world.chunk(ChunkPos { x: 0, z: 0 });
-        while world.waiting_chunks() > 0 {
-            world.tick();
-            thread::yield_now();
-        }
+        world.wait_for_chunks();
         // The read succeeded. Block only the region file the save must create.
         let region = Dimension::Overworld.folder(&root).join("region");
         fs::create_dir_all(region.join("r.0.0.mca")).unwrap();
@@ -893,5 +982,50 @@ mod tests {
                 .is_err()
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ordered_promotion_finds_a_wall_still_in_the_arrival_queue() {
+        use crate::{block_entity::LocalPos, world::chunk::Chunk};
+        use glowberry_data::block;
+        use glowberry_protocol::packets::block::BlockPos;
+
+        // On seed -7201781277196754223 the east wall can arrive first.
+        let pos = BlockPos::new(-17, -14, -80);
+        let at = ChunkPos::of_block(pos);
+        let east = ChunkPos { x: at.x + 1, ..at };
+        let vein = block::SCULK_VEIN.with_str("east", "true").unwrap();
+        let mut growth = Chunk::empty();
+        growth.freeze_worldgen_heightmaps();
+        growth.set_block(15, pos.y, 0, vein);
+        growth
+            .generation
+            .as_mut()
+            .unwrap()
+            .post_processing
+            .push(LocalPos::from_block(pos).unwrap());
+        let mut wall = Chunk::empty();
+        wall.set_block(0, pos.y, 0, block::DEEPSLATE);
+        let mut ready = [(at, growth), (east, wall)]
+            .map(|(pos, chunk)| {
+                (
+                    pos,
+                    io::Loaded::Chunk {
+                        pos,
+                        chunk: Box::new(chunk),
+                        entities: Ok(None),
+                        arrival: io::Arrival::Decorated,
+                    },
+                )
+            })
+            .into();
+        let Some(io::Loaded::Chunk { chunk, .. }) = take_ordered(&mut ready, at) else {
+            panic!("missing marked chunk");
+        };
+        crate::world::tests::scratch_world("ordered-wall", |world| {
+            world.chunks.insert(at, chunk);
+            world.finish_generated_shapes(at);
+            assert_eq!(world.block(pos), vein);
+        });
     }
 }

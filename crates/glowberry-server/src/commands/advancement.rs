@@ -52,17 +52,10 @@ fn suggest(_: &Game, _: usize, prefix: &str) -> Vec<Suggestion> {
 }
 
 fn scope(context: &Context<'_>) -> Result<(Vec<u16>, Option<u16>), CommandError> {
-    let Some(Argument::String(raw)) = context.get("advancement") else {
+    let Some(Argument::String(id)) = context.get("advancement") else {
         return Ok(((0..tree::count() as u16).collect(), None));
     };
-    let id = if raw.contains(':') {
-        raw.to_string()
-    } else {
-        format!("minecraft:{raw}")
-    };
-    let i = tree::find(&id).ok_or_else(|| {
-        CommandError::with_args("advancement.advancementNotFound", [id.into()], None)
-    })?;
+    let i = tree::find(id).expect("the parser checks the id");
     if let Some(Argument::String(name)) = context.get("criterion") {
         let c = tree::get(i)
             .criteria()
@@ -101,7 +94,9 @@ fn change(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), 
     if targets.is_empty() {
         return Err(CommandError::new("argument.entity.notfound.player"));
     }
-    let sender = source.conn(game);
+    let source = source.pinned(game);
+    let source_name = source.name(game);
+    let home = game.dimension();
     let grant = context.has_literal("grant");
     let (entries, criterion) = scope(context)?;
     let mut changed = false;
@@ -121,7 +116,7 @@ fn change(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), 
             game.flush_advancements(index, false, false);
         }
     }
-    let source = Sender::restore(game, sender);
+    game.enter(home);
     let mut args = Vec::<TranslationArg>::new();
     if let Some(c) = criterion {
         args.push(tree::criterion_name(c).to_owned().into());
@@ -153,6 +148,6 @@ fn change(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), 
     if !changed {
         return Err(CommandError::with_args(key, args, None));
     }
-    feedback(game, source, Text::translate(key, args));
+    feedback_from(game, source, &source_name, Text::translate(key, args));
     Ok(())
 }

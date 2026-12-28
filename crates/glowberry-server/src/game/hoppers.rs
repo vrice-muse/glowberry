@@ -3,7 +3,7 @@ use glowberry_protocol::packets::block::BlockPos;
 
 use super::Game;
 use crate::{
-    block::{BlockWorld, DirectionExt, relative},
+    block::{DirectionExt, relative},
     block_entity::transfer::{Container, HOPPER_DELAY, HopperContents, hopper_facing},
     entity::{Slot, physics::is_full_block},
     world::HopperTick,
@@ -72,7 +72,9 @@ impl Game {
     ) {
         let hopper = Container::hopper(pos);
         if matches!(contents, HopperContents::PendingLoot) {
-            hopper.unpack(&mut self.world);
+            if !hopper.unpack(&mut self.world) {
+                return;
+            }
             let storage = self
                 .world
                 .block_entity(pos)
@@ -116,7 +118,9 @@ impl Game {
             return self.push_to_vehicle(hopper, relative(pos, facing));
         };
         let face = facing.opposite();
-        target.unpack(&mut self.world);
+        if !target.unpack(&mut self.world) {
+            return false;
+        }
         if target.rules.push_one.is_none() && target.full(&self.world, face) {
             return false;
         }
@@ -128,7 +132,7 @@ impl Game {
             let one = stack.with_count(1);
             let rest = stack.with_count(stack.count() - 1);
             if let Some(push) = target.rules.push_one {
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                let mut level = blocks!(self);
                 if !push(&mut level, relative(pos, facing), face, &one) {
                     continue;
                 }
@@ -155,13 +159,15 @@ impl Game {
                     hopper.insert(world, Direction::Up, one, None) == 1
                 };
             if let Some(pull) = source.rules.pull_below {
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                let mut level = blocks!(self);
                 let success = pull(&mut level, above, &mut insert);
                 let effects = level.effects;
                 self.apply_effects(effects);
                 return success;
             }
-            source.unpack(&mut self.world);
+            if !source.unpack(&mut self.world) {
+                return false;
+            }
             return super::vehicle_storage::pull_one(&mut self.world, source, insert);
         }
         if let Some(vehicle) = self.container_vehicle(above) {
@@ -208,7 +214,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        block::{BlockWorld, flags},
+        block::flags,
         block_entity::{BlockEntityData, StorageBlockEntity, StorageKind, furnace},
         entity::item::{DroppedItem, LIFETIME},
         game::entity_chunks::tests::{TestWorld, load, open_game},
@@ -225,7 +231,7 @@ mod tests {
     }
 
     fn place(game: &mut Game, pos: BlockPos, state: BlockState) {
-        let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+        let mut level = blocks!(game);
         level.set_block(pos, state, flags::DEFAULT);
     }
 
@@ -260,6 +266,62 @@ mod tests {
     }
 
     #[test]
+    fn a_distant_teleport_stops_the_old_hopper_before_its_next_turn() {
+        let (_dir, mut game) = test_game();
+        let home = [4.5, -60., 4.5];
+        let _rx = crate::game::entity_chunks::tests::join_probe(&mut game, home);
+        let source = BlockPos::new(4, -60, 6);
+        let below = relative(source, Direction::Down);
+        place(&mut game, below, block::BARREL);
+        place(&mut game, source, block::HOPPER);
+        let hopper = Container::at(&game.world, &game.rules, source).unwrap();
+        assert!(hopper.set(&mut game.world, 0, stack("stone", 2)));
+        game.world.finish_inventory_ticks();
+        game.tick();
+        game.teleport_player(0, [512., -60., 512.], [0.; 2], [false; 5]);
+        game.tick();
+        assert!(game.world.loaded(ChunkPos::of_block(source)).is_none());
+        game.teleport_player(0, home, [0.; 2], [false; 5]);
+        let chunk = ChunkPos::of_block(source);
+        let mut wait = crate::world::wait::Wait::new("return to the hopper");
+        while game.world.chunk(chunk).is_none() {
+            wait.on_world(&game.world);
+            game.tick();
+        }
+        let barrel = Container::at(&game.world, &game.rules, below).unwrap();
+        for _ in 0..7 {
+            assert_eq!(barrel.get(&game.world, 0).count(), 1);
+            game.tick();
+        }
+        assert_eq!(barrel.get(&game.world, 0).count(), 2);
+    }
+
+    #[test]
+    fn rejected_pull_reads_the_remaining_slots_again() {
+        let (_dir, mut game) = test_game();
+        let pos = BlockPos::new(4, 0, 4);
+        let other = relative(pos, Direction::East);
+        let chest = block::CHEST.with(FACING, Direction::North).unwrap();
+        place(&mut game, pos, chest.with_str("type", "left").unwrap());
+        place(&mut game, other, chest.with_str("type", "right").unwrap());
+        game.world.remove_block_entity(other);
+        let source = Container::at(&game.world, &game.rules, pos).unwrap();
+        assert!(source.set(&mut game.world, 27, stack("stone", 1)));
+        let dirt = stack("dirt", 2);
+        let moved =
+            super::super::vehicle_storage::pull_one(&mut game.world, source, |world, one| {
+                if one.item() == dirt.item() {
+                    return true;
+                }
+                assert!(source.set(world, 53, dirt.clone()));
+                false
+            });
+        assert!(moved);
+        assert_eq!(source.get(&game.world, 27).count(), 1);
+        assert_eq!(source.get(&game.world, 53).count(), 1);
+    }
+
+    #[test]
     fn double_chest_feeds_a_shulker_in_slot_order_without_nesting_boxes() {
         let (_dir, mut game) = test_game();
         let hopper = BlockPos::new(4, 0, 4);
@@ -268,7 +330,7 @@ mod tests {
         let box_pos = relative(hopper, Direction::East);
 
         {
-            let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+            let mut level = blocks!(game);
             let chest = block::CHEST.with(FACING, Direction::North).unwrap();
             level.set_block(
                 left,
@@ -319,6 +381,61 @@ mod tests {
             Container::hopper(hopper).get(&game.world, 0),
             &nested
         ));
+    }
+
+    #[test]
+    fn insert_fills_a_partial_stack_then_creates_the_missing_chest_half() {
+        let (_dir, mut game) = test_game();
+        let left = BlockPos::new(4, 0, 4);
+        let right = relative(left, Direction::East);
+        let chest = block::CHEST.with(FACING, Direction::North).unwrap();
+        place(&mut game, left, chest.with_str("type", "left").unwrap());
+        place(&mut game, right, chest.with_str("type", "right").unwrap());
+        game.world.remove_block_entity(left);
+        let target = Container::at(&game.world, &game.rules, left).unwrap();
+        for slot in 0..26 {
+            assert!(target.set(&mut game.world, slot, stack("stone", 63)));
+        }
+        assert!(target.set(&mut game.world, 26, stack("iron_ingot", 63)));
+        let iron = stack("iron_ingot", 3);
+        assert_eq!(
+            target.insert(&mut game.world, Direction::Up, &iron, None),
+            3
+        );
+        assert_eq!(target.get(&game.world, 26).count(), 64);
+        assert_eq!(target.get(&game.world, 27).count(), 2);
+    }
+
+    #[test]
+    fn rejected_insert_rechecks_the_next_slot_in_face_order() {
+        use crate::block_entity::transfer::ContainerRules;
+
+        static RULES: ContainerRules = ContainerRules {
+            slot_count: 5,
+            face_slots: Some(|_| &[3, 1, 0]),
+            items: |world, pos| (Container::hopper(pos).rules.items)(world, pos),
+            set: |world, pos, slot, item| {
+                let hopper = Container::hopper(pos);
+                if slot == 3 {
+                    assert!(hopper.set(world, 1, stack("stone", 64)));
+                    return false;
+                }
+                hopper.set(world, slot, item)
+            },
+            ..ContainerRules::OPAQUE
+        };
+        let (_dir, mut game) = test_game();
+        let pos = BlockPos::new(4, 0, 4);
+        place(&mut game, pos, hopper(Direction::Down));
+        let mut target = Container::hopper(pos);
+        target.rules = &RULES;
+        let iron = stack("iron_ingot", 1);
+        assert_eq!(
+            target.insert(&mut game.world, Direction::Up, &iron, None),
+            1
+        );
+        assert_eq!(target.get(&game.world, 1).count(), 64);
+        assert_eq!(target.get(&game.world, 0).item(), iron.item());
     }
 
     #[test]

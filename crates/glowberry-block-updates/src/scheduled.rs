@@ -322,6 +322,19 @@ impl ChunkTicks {
         now: i64,
         mut visit: impl FnMut(&'static str, BlockPos, i32, i32),
     ) {
+        self.for_each_pending(kind, at, now, |id, pos, delay, priority| {
+            visit(kind.name(id), pos, delay, i32::from(priority))
+        });
+    }
+
+    /// Visits the ticks waiting for `kind` in the order they were asked for.
+    pub fn for_each_pending(
+        &self,
+        kind: Kind,
+        at: ChunkPos,
+        now: i64,
+        mut visit: impl FnMut(u16, BlockPos, i32, i8),
+    ) {
         let queue = &self.queues[kind as usize];
         if queue.is_empty() {
             return;
@@ -335,7 +348,7 @@ impl ChunkTicks {
                 .due
                 .saturating_sub(now)
                 .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-            visit(kind.name(tick.id), pos, delay, i32::from(tick.priority));
+            visit(tick.id, pos, delay, tick.priority);
         }
     }
 }
@@ -401,6 +414,10 @@ pub trait TickStorage {
     fn ticking_mut(&mut self) -> &mut HashSet<ChunkPos>;
     /// Can this chunk run due work with its neighbours now? A false result leaves it pending.
     fn ready(&self, at: ChunkPos) -> bool;
+    /// Must block events here wait, although the chunk is loaded?
+    fn events_wait(&self, _at: ChunkPos) -> bool {
+        false
+    }
     /// Allocate a dimension-wide tie breaker for a new tick, in insertion order.
     fn next_order(&mut self) -> i64;
     /// Current absolute game tick. It must remain fixed during a phase.
@@ -497,13 +514,19 @@ pub trait TickStorage {
     /// The next block event to run. Events queued while others run join the
     /// end of the same run.
     fn take_block_event(&mut self) -> Option<BlockEvent> {
-        let events = self.events();
-        let event = events.queue.get(events.run).copied()?;
-        events.run += 1;
-        Some(event)
+        loop {
+            let events = self.events();
+            let event = events.queue.get(events.run).copied()?;
+            events.run += 1;
+            if !self.events_wait(ChunkPos::of_block(event.pos)) {
+                return Some(event);
+            }
+            self.defer_block_event();
+        }
     }
 
-    /// Keeps the event just taken for a later tick: its chunk isn't there.
+    /// Keeps the event just taken for a later tick: its chunk isn't there or
+    /// isn't ticking.
     fn defer_block_event(&mut self) {
         let events = self.events();
         events.queue.swap(events.deferred, events.run - 1);

@@ -25,6 +25,29 @@ pub enum Component {
     Other(ComponentValue),
 }
 
+/// Enchantments and block properties are maps, so their order means nothing.
+impl PartialEq for Component {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Integer(a), Self::Integer(b)) => a == b,
+            (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Lore(a), Self::Lore(b)) => a == b,
+            (Self::Enchantments(a), Self::Enchantments(b)) => same_entries(a, b),
+            (Self::EntityData(a), Self::EntityData(b)) => a == b,
+            (Self::CustomData(a), Self::CustomData(b)) => a == b,
+            (Self::Container(a), Self::Container(b)) => a == b,
+            (Self::BlockState(a), Self::BlockState(b)) => same_entries(a, b),
+            (Self::Other(a), Self::Other(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Whether both hold the same entries, in any order. No entry comes twice.
+pub(super) fn same_entries<T: PartialEq>(a: &[T], b: &[T]) -> bool {
+    a.len() == b.len() && a.iter().all(|entry| b.contains(entry))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Enchantment {
     /// The id in the synced enchantment registry.
@@ -32,7 +55,7 @@ pub struct Enchantment {
     pub level: u8,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EntityData {
     /// The id in the entity or block entity type registry.
     pub kind: i32,
@@ -46,8 +69,8 @@ pub struct BlockStateProperty {
 }
 
 /// NBT known to have a compound root.
-#[derive(Clone, Debug)]
-pub struct CompoundData(Tag);
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompoundData(pub(super) Tag);
 
 impl CompoundData {
     pub fn new(compound: Compound) -> Self {
@@ -61,7 +84,7 @@ impl CompoundData {
 
 /// Values for components that currently need wire support but no game logic.
 /// Records retain field order and floating-point values retain their wire bits.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ComponentValue {
     Unit,
     Bool(bool),
@@ -83,6 +106,17 @@ pub enum ComponentValue {
 }
 
 impl ComponentType {
+    /// The registry and the wire offset of a component that names one entry.
+    /// A holder with an inline form reserves zero for that form.
+    pub(super) fn entry_registry(self) -> Option<(&'static str, i32)> {
+        let name = self.name().strip_prefix("minecraft:")?;
+        match schema::component_shape(name).ok()? {
+            schema::Shape::Registry(registry) => Some((registry, 0)),
+            schema::Shape::RegistryOrInline(registry, _) => Some((registry, 1)),
+            _ => None,
+        }
+    }
+
     pub(super) fn read_value(
         self,
         r: &mut Reader<'_>,
@@ -197,7 +231,7 @@ impl Component {
 }
 
 impl ComponentValue {
-    fn write(&self, out: &mut impl BufMut) -> Result<(), DecodeError> {
+    pub(crate) fn write(&self, out: &mut impl BufMut) -> Result<(), DecodeError> {
         match self {
             Self::Unit => {}
             Self::Bool(value) => out.put_bool(*value),

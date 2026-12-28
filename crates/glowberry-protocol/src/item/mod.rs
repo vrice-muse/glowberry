@@ -4,7 +4,10 @@ mod component;
 mod dispense;
 mod hashed;
 mod persistent;
+mod public;
 mod saved;
+pub(crate) use saved::profile;
+pub use saved::readable_patterns;
 #[cfg(test)]
 mod tests;
 
@@ -22,16 +25,22 @@ use crate::{
     nbt::{Compound, Tag},
 };
 
+use component::same_entries;
 pub use component::{
     BlockStateProperty, Component, ComponentValue, CompoundData, Enchantment, EntityData,
 };
 pub use hashed::{HashedPatchMap, HashedStack, UnsupportedComponentHash};
+pub use public::public_data;
 
 pub fn dye_id(colour: &str) -> Option<i32> {
     persistent::DYE_COLOURS
         .iter()
         .position(|&name| name == colour)
         .map(|id| id as i32)
+}
+
+pub fn dye_name(id: u8) -> Option<&'static str> {
+    persistent::DYE_COLOURS.get(usize::from(id)).copied()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,6 +56,13 @@ pub struct ItemStack {
     patch: Option<Arc<ComponentPatch>>,
     count: i32,
     item: ItemId,
+}
+
+/// Same item, same count, same components. Empty stacks are all alike.
+impl PartialEq for ItemStack {
+    fn eq(&self, other: &Self) -> bool {
+        self.count == other.count && self.same_kind(other)
+    }
 }
 
 impl Default for ItemStack {
@@ -86,6 +102,22 @@ impl ItemStack {
         self.patch.as_ref()
     }
 
+    /// Same item and components, whatever the count. Empty stacks are all
+    /// alike.
+    pub fn same_kind(&self, other: &Self) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return self.is_empty() && other.is_empty();
+        }
+        self.item == other.item
+            && match (&self.patch, &other.patch) {
+                (None, None) => true,
+                // Interning mostly settles it. Two orders of the same
+                // components are two patches, though.
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                _ => false,
+            }
+    }
+
     /// The same stack with `count` items.
     pub fn with_count(&self, count: i32) -> Self {
         Self::new(self.item, count, self.patch.clone())
@@ -114,11 +146,15 @@ impl ItemStack {
             }
             removed.extend(patch.removed.iter().copied().filter(|ty| *ty != kind));
             kept = patch.kept.clone();
+            if !kept.is_empty() {
+                kind.forget(&mut kept);
+            }
         }
         if let Some(value) = value {
             added.push((kind, value));
         }
         let patch = ComponentPatch {
+            block_predicates: None,
             added: added.into(),
             removed: removed.into(),
             kept,
@@ -241,6 +277,16 @@ impl ComponentType {
         registry_entries("minecraft:data_component_type").unwrap()[usize::from(self.0)]
     }
 
+    /// Takes this component out of saved components, set or removed, with or
+    /// without vanilla's namespace.
+    pub fn forget(self, components: &mut Compound) {
+        let name = self.name();
+        for name in [name, name.trim_start_matches("minecraft:")] {
+            components.remove(name);
+            components.remove(&format!("!{name}"));
+        }
+    }
+
     fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         Ok(Self(
             read_registry_id(r, "minecraft:data_component_type")? as u16
@@ -265,7 +311,10 @@ impl ComponentType {
             return Err(DecodeError::Invalid("item component does not match type"));
         }
         // A template's saved-only components have no wire representation.
-        // Keep its validated patch when a bundle is edited or loaded.
+        // Keep the validated templates when a container or bundle is edited or loaded.
+        if matches!(value, Component::Container(_)) {
+            return Ok(value.clone());
+        }
         if self.name() == "minecraft:bundle_contents"
             && let Component::Other(ComponentValue::List(items)) = value
             && items
@@ -286,6 +335,17 @@ pub struct ComponentPatch {
     /// saved keys. They are written back as they were read; clients never
     /// see them.
     kept: Compound,
+    /// Shared by every stack with this patch. Only adventure items need storage.
+    block_predicates: Option<Box<Compound>>,
+}
+
+/// The order the components came in means nothing.
+impl PartialEq for ComponentPatch {
+    fn eq(&self, other: &Self) -> bool {
+        same_entries(&self.removed, &other.removed)
+            && same_entries(&self.added, &other.added)
+            && self.kept == other.kept
+    }
 }
 
 impl ComponentPatch {
@@ -316,6 +376,7 @@ impl ComponentPatch {
             }
         }
         Self {
+            block_predicates: None,
             added: added.into(),
             removed: removed.into(),
             kept,
@@ -399,6 +460,7 @@ impl ComponentPatch {
         }
 
         Self {
+            block_predicates: None,
             added: added.into(),
             removed: removed.into(),
             kept: Compound::new(),
@@ -450,7 +512,7 @@ impl ComponentPatch {
         Ok(())
     }
 
-    fn intern(self) -> Result<Option<Arc<Self>>, DecodeError> {
+    fn intern(mut self) -> Result<Option<Arc<Self>>, DecodeError> {
         if self.added.is_empty() && self.removed.is_empty() && self.kept.is_empty() {
             return Ok(None);
         }
@@ -462,6 +524,7 @@ impl ComponentPatch {
         static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
         let bytes = self.intern_key()?;
+        self.cache_block_predicates();
         let mut guard = POOL.lock().unwrap();
         let pool = guard.get_or_insert_with(|| Pool {
             hash: RandomState::new(),
@@ -503,13 +566,20 @@ impl ComponentPatch {
         // Equal previews can contain different saved-only values. Nested
         // patches are already interned, so their identity distinguishes them
         // without serialising the contents a second time.
+        let mut include = |stack: &ItemStack| {
+            bytes.put_u64(stack.patch().map_or(0, |patch| Arc::as_ptr(patch) as u64));
+        };
         for (kind, component) in &self.added {
-            if let Component::Other(ComponentValue::List(items)) = component
+            if let Component::Container(slots) = component {
+                for stack in slots.iter().flatten() {
+                    include(stack);
+                }
+            } else if let Component::Other(ComponentValue::List(items)) = component
                 && kind.name() == "minecraft:bundle_contents"
             {
                 for item in items {
                     if let ComponentValue::Stack(stack) = item {
-                        bytes.put_u64(stack.patch().map_or(0, |patch| Arc::as_ptr(patch) as u64));
+                        include(stack);
                     }
                 }
             }

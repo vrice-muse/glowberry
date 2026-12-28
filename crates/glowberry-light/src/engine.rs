@@ -21,7 +21,8 @@
 use glowberry_data::BlockState;
 
 use crate::{
-    Channel, ChunkLight, Height, SectionLight,
+    BorderFaces, Channel, ChunkLight, Height, SectionLight,
+    border::FaceSection,
     chunk::{bits, local_index, mask_range},
     occlusion,
 };
@@ -147,7 +148,7 @@ impl Direction {
     }
 
     /// Local coordinates on a horizontal face.
-    fn face_column(self, along: usize) -> (usize, usize) {
+    pub(crate) fn face_column(self, along: usize) -> (usize, usize) {
         match self {
             Direction::North => (along, 0),
             Direction::South => (along, 15),
@@ -234,6 +235,9 @@ pub struct Relighter {
     trims: Vec<([i32; 2], u64)>,
     /// Changed sections reported for other chunks than the one written.
     reports: Vec<([i32; 2], Channel, u64)>,
+    /// Undo log for temporary neighbour mutations during [`Self::prelight_region`].
+    prelight_undo: Vec<(u8, u8, u8, u16, u8)>,
+    recording_prelight_undo: bool,
     /// Chunks with changed sections waiting to be taken.
     /// Faces checked during the current drain, recorded after spreading so a
     /// chunk copied before its light changes keeps its old mask.
@@ -256,6 +260,8 @@ impl Relighter {
             emitters: Vec::new(),
             trims: Vec::new(),
             reports: Vec::new(),
+            prelight_undo: Vec::new(),
+            recording_prelight_undo: false,
             settled: Vec::new(),
             changed: Vec::new(),
         }
@@ -410,6 +416,412 @@ impl Relighter {
         self.spreads[channel as usize][1].clear();
     }
 
+    /// Pre-lights any unlit chunks in a 3x3 region (slot `(dz + 1) * 3 + (dx + 1)`,
+    /// centre at slot 4) in isolation, temporarily spreads light >= `min_level`
+    /// across shared faces inside the region (plus any finished neighbours
+    /// supplied via `borders`) within `y_range`, runs `sample_centre` on the
+    /// centre while neighbourhood seams are settled, and restores every chunk in
+    /// the region (including the centre) back to its pure isolated pre-light.
+    ///
+    /// Because the centre leaves with its pure isolated pre-light unchanged,
+    /// final chunk light on the game thread is independent of pre-lighting by
+    /// construction and settles every seam identically to a fresh relight.
+    ///
+    /// Returns the centre chunk's isolated [`BorderFaces`] and whatever
+    /// `sample_centre` extracted.
+    pub fn prelight_region<C: LitChunk, R>(
+        &mut self,
+        region: &mut [Option<&mut C>; 9],
+        borders: &[Option<&BorderFaces>; 9],
+        min_level: u8,
+        y_range: Option<(i32, i32)>,
+        sample_centre: impl FnOnce(&C) -> R,
+    ) -> (BorderFaces, R) {
+        for chunk in region.iter_mut().flatten() {
+            if !chunk.light().has_levels() {
+                self.prelight(&mut **chunk);
+            }
+        }
+        let centre_borders = BorderFaces::extract(
+            region[4].as_deref().expect("prelight region holds centre"),
+            self.height,
+        );
+
+        let sections = self.height.light_sections();
+        let mut orig_meta = [([0u64; 2], [0u64; 2], false); 9];
+        let mut was_uniform = [[0u64; 2]; 9];
+        for (slot, chunk) in region.iter().enumerate() {
+            if let Some(chunk) = chunk.as_deref() {
+                let light = chunk.light();
+                orig_meta[slot] = (light.written, light.touched, light.is_unsaved());
+                for ch in Channel::BOTH {
+                    let mut mask = 0u64;
+                    for index in 0..sections {
+                        if matches!(light.layer(ch, index), SectionLight::Uniform(_)) {
+                            mask |= 1 << index;
+                        }
+                    }
+                    was_uniform[slot][ch as usize] = mask;
+                }
+            }
+        }
+
+        let min_spread = min_level.saturating_add(1).max(2);
+        let min_light_y = self.height.min_light_y();
+        let max_light_y = min_light_y + sections as i32 * 16 - 1;
+        let (y_lo, y_hi, sec_range) = if let Some((lo, hi)) = y_range {
+            if lo > hi {
+                let sampled =
+                    sample_centre(region[4].as_deref().expect("prelight region holds centre"));
+                return (centre_borders, sampled);
+            }
+            let reach = i32::from(15u8.saturating_sub(min_level));
+            let y_lo = lo.saturating_sub(reach).max(min_light_y);
+            let y_hi = hi.saturating_add(reach).min(max_light_y);
+            if y_lo > y_hi {
+                let sampled =
+                    sample_centre(region[4].as_deref().expect("prelight region holds centre"));
+                return (centre_borders, sampled);
+            }
+            let first = ((y_lo - min_light_y) >> 4).clamp(0, sections as i32) as usize;
+            let last = (((y_hi - min_light_y) >> 4) + 1).clamp(0, sections as i32) as usize;
+            (y_lo, y_hi, first..last)
+        } else {
+            (min_light_y, max_light_y, 0..sections)
+        };
+
+        struct RegionWorld<'a, 'b, C>(&'a mut [Option<&'b mut C>; 9]);
+        #[inline]
+        fn slot_of(x: i32, z: i32) -> Option<usize> {
+            let ux = (x + 1) as u32;
+            let uz = (z + 1) as u32;
+            (ux < 3 && uz < 3).then(|| (uz * 3 + ux) as usize)
+        }
+        impl<C: LitChunk> LightWorld for RegionWorld<'_, '_, C> {
+            type Chunk = C;
+            fn chunk(&self, x: i32, z: i32) -> Option<&Self::Chunk> {
+                self.0[slot_of(x, z)?].as_deref()
+            }
+            fn chunk_mut(&mut self, x: i32, z: i32) -> Option<&mut Self::Chunk> {
+                self.0[slot_of(x, z)?].as_deref_mut()
+            }
+        }
+
+        self.prelight_undo.clear();
+        self.recording_prelight_undo = true;
+        let mut world = RegionWorld(region);
+        for z in -1..=1i32 {
+            for x in -1..=0i32 {
+                let a = ((z + 1) * 3 + (x + 1)) as usize;
+                let b = a + 1;
+                match (world.0[a].as_deref(), world.0[b].as_deref()) {
+                    (Some(ca), Some(cb)) => {
+                        self.seed_region_face(
+                            [x, z],
+                            Direction::East,
+                            ca.light(),
+                            cb.light(),
+                            min_spread,
+                            sec_range.clone(),
+                            y_lo,
+                            y_hi,
+                        );
+                    }
+                    (None, Some(_)) => {
+                        if let Some(ba) = borders[a] {
+                            self.seed_border_face(
+                                &mut world,
+                                [x + 1, z],
+                                Direction::East,
+                                ba,
+                                min_spread,
+                                sec_range.clone(),
+                                y_lo,
+                                y_hi,
+                            );
+                        }
+                    }
+                    (Some(_), None) => {
+                        if let Some(bb) = borders[b] {
+                            self.seed_border_face(
+                                &mut world,
+                                [x, z],
+                                Direction::West,
+                                bb,
+                                min_spread,
+                                sec_range.clone(),
+                                y_lo,
+                                y_hi,
+                            );
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        for z in -1..=0i32 {
+            for x in -1..=1i32 {
+                let a = ((z + 1) * 3 + (x + 1)) as usize;
+                let b = a + 3;
+                match (world.0[a].as_deref(), world.0[b].as_deref()) {
+                    (Some(ca), Some(cb)) => {
+                        self.seed_region_face(
+                            [x, z],
+                            Direction::South,
+                            ca.light(),
+                            cb.light(),
+                            min_spread,
+                            sec_range.clone(),
+                            y_lo,
+                            y_hi,
+                        );
+                    }
+                    (None, Some(_)) => {
+                        if let Some(ba) = borders[a] {
+                            self.seed_border_face(
+                                &mut world,
+                                [x, z + 1],
+                                Direction::South,
+                                ba,
+                                min_spread,
+                                sec_range.clone(),
+                                y_lo,
+                                y_hi,
+                            );
+                        }
+                    }
+                    (Some(_), None) => {
+                        if let Some(bb) = borders[b] {
+                            self.seed_border_face(
+                                &mut world,
+                                [x, z],
+                                Direction::North,
+                                bb,
+                                min_spread,
+                                sec_range.clone(),
+                                y_lo,
+                                y_hi,
+                            );
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        for channel in Channel::BOTH {
+            self.spread_min(&mut world, channel, min_spread);
+        }
+        self.recording_prelight_undo = false;
+
+        let sampled = sample_centre(region[4].as_deref().expect("prelight region holds centre"));
+
+        let mut modified = 0u16;
+        while let Some((slot, ch, index, local, old)) = self.prelight_undo.pop() {
+            let slot_idx = usize::from(slot);
+            modified |= 1 << slot_idx;
+            let channel = if ch == 0 {
+                Channel::Sky
+            } else {
+                Channel::Block
+            };
+            if let Some(chunk) = region[slot_idx].as_deref_mut() {
+                chunk
+                    .light_mut()
+                    .set(channel, usize::from(index), usize::from(local), old);
+            }
+        }
+        if self.prelight_undo.capacity() > 8192 {
+            self.prelight_undo.shrink_to(8192);
+        }
+        for slot in 0..9 {
+            if modified & (1 << slot) == 0 {
+                continue;
+            }
+            if let Some(chunk) = region[slot].as_deref_mut() {
+                let light = chunk.light_mut();
+                let (written, touched, unsaved) = orig_meta[slot];
+                light.written = written;
+                light.touched = touched;
+                light.set_unsaved(unsaved);
+                for ch in Channel::BOTH {
+                    for index in bits(was_uniform[slot][ch as usize]) {
+                        light.layer_mut(ch, index).collapse();
+                    }
+                }
+            }
+        }
+        (centre_borders, sampled)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn seed_region_face(
+        &mut self,
+        [x, z]: [i32; 2],
+        direction: Direction,
+        light: &ChunkLight,
+        other: &ChunkLight,
+        min_spread: u8,
+        sec_range: std::ops::Range<usize>,
+        y_lo: i32,
+        y_hi: i32,
+    ) {
+        for channel in Channel::BOTH {
+            for index in sec_range.clone() {
+                if let (SectionLight::Uniform(a), SectionLight::Uniform(b)) =
+                    (light.layer(channel, index), other.layer(channel, index))
+                    && ((*a).max(*b) < min_spread || a.abs_diff(*b) <= 1)
+                {
+                    continue;
+                }
+                let bottom = self.height.min_light_y() + index as i32 * 16;
+                let y_start = bottom.max(y_lo);
+                let y_end = (bottom + 16).min(y_hi + 1);
+                for along in 0..16 {
+                    let (lx, lz) = direction.face_column(along);
+                    for y in y_start..y_end {
+                        let pos = [x * 16 + lx as i32, y, z * 16 + lz as i32];
+                        let across = direction.step(pos);
+                        let a = light.get(channel, index, local_index(lx, y, lz));
+                        let b = other.get(channel, index, local_at(across));
+                        if a >= min_spread && a > b + 1 {
+                            self.spreads[channel as usize][usize::from(a)].push(Entry::towards(
+                                pos,
+                                a,
+                                direction.bit(),
+                            ));
+                        } else if b >= min_spread && b > a + 1 {
+                            self.spreads[channel as usize][usize::from(b)].push(Entry::towards(
+                                across,
+                                b,
+                                direction.opposite().bit(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Seeds sky light crossing from a finished neighbour's [`BorderFaces`] into
+    /// an adjacent chunk inside [`Self::prelight_region`].
+    #[allow(clippy::too_many_arguments)]
+    fn seed_border_face<W: LightWorld>(
+        &mut self,
+        world: &mut W,
+        [dst_x, dst_z]: [i32; 2],
+        direction: Direction,
+        border: &BorderFaces,
+        min_spread: u8,
+        sec_range: std::ops::Range<usize>,
+        y_lo: i32,
+        y_hi: i32,
+    ) {
+        if !self.height.sky {
+            return;
+        }
+        let min_light_y = self.height.min_light_y();
+        let dst_face = direction.opposite();
+        let face = border.face(direction);
+        for index in sec_range {
+            let section = &face[index];
+            let bottom = min_light_y + index as i32 * 16;
+            let y_start = bottom.max(y_lo);
+            let y_end = (bottom + 16).min(y_hi + 1);
+            if y_start >= y_end {
+                continue;
+            }
+            match section {
+                FaceSection::Uniform(level) => {
+                    let level = *level;
+                    if level < min_spread {
+                        continue;
+                    }
+                    if let Some(chunk) = world.chunk(dst_x, dst_z)
+                        && let SectionLight::Uniform(cur) = chunk.light().layer(Channel::Sky, index)
+                        && *cur >= level - 1
+                    {
+                        continue;
+                    }
+                    for y in y_start..y_end {
+                        for along in 0..16usize {
+                            let (tx, tz) = dst_face.face_column(along);
+                            let pos = [dst_x * 16 + tx as i32, y, dst_z * 16 + tz as i32];
+                            if let Some((idx, lit)) = world.chunk(dst_x, dst_z).and_then(|c| {
+                                self.lit_through_fast(
+                                    c,
+                                    Channel::Sky,
+                                    glowberry_data::block::AIR,
+                                    false,
+                                    level,
+                                    direction,
+                                    pos,
+                                )
+                            }) && let Some(chunk) = world.chunk_mut(dst_x, dst_z)
+                            {
+                                self.light_up_min(
+                                    chunk,
+                                    Channel::Sky,
+                                    direction,
+                                    pos,
+                                    idx,
+                                    lit,
+                                    min_spread,
+                                );
+                            }
+                        }
+                    }
+                }
+                FaceSection::Mixed { sky, occluders } => {
+                    let i_start = ((y_start - bottom) as usize) << 4;
+                    let i_end = ((y_end - bottom) as usize) << 4;
+                    let mut occ = 0usize;
+                    for i in i_start..i_end {
+                        while occ < occluders.len() && usize::from(occluders[occ].0) < i {
+                            occ += 1;
+                        }
+                        let byte = sky[i >> 1];
+                        let level = if i & 1 == 0 { byte & 0x0F } else { byte >> 4 };
+                        if level < min_spread {
+                            continue;
+                        }
+                        let (from, from_occludes) =
+                            if occ < occluders.len() && usize::from(occluders[occ].0) == i {
+                                (occluders[occ].1, true)
+                            } else {
+                                (glowberry_data::block::AIR, false)
+                            };
+                        let (ly, along) = (i >> 4, i & 15);
+                        let y = bottom + ly as i32;
+                        let (tx, tz) = dst_face.face_column(along);
+                        let pos = [dst_x * 16 + tx as i32, y, dst_z * 16 + tz as i32];
+                        if let Some((idx, lit)) = world.chunk(dst_x, dst_z).and_then(|c| {
+                            self.lit_through_fast(
+                                c,
+                                Channel::Sky,
+                                from,
+                                from_occludes,
+                                level,
+                                direction,
+                                pos,
+                            )
+                        }) && let Some(chunk) = world.chunk_mut(dst_x, dst_z)
+                        {
+                            self.light_up_min(
+                                chunk,
+                                Channel::Sky,
+                                direction,
+                                pos,
+                                idx,
+                                lit,
+                                min_spread,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// A chunk was added to the world. Light it if needed and settle newly
     /// shared faces.
     pub fn chunk_loaded(&mut self, x: i32, z: i32) {
@@ -450,7 +862,9 @@ impl Relighter {
         for &[x, z] in &loads {
             self.add_area(world, x, z);
         }
-        for &[x, _, z] in &edits {
+        let runs = edits.chunk_by(|&a, &b| same_chunk(a, b));
+        for run in runs.clone() {
+            let [x, _, z] = run[0];
             self.add_area(world, x >> 4, z >> 4);
         }
         for &[x, z] in &self.area {
@@ -460,8 +874,13 @@ impl Relighter {
         }
 
         self.seed_loads(world, &loads);
-        for &pos in &edits {
-            self.seed_edit(world, pos);
+        for run in runs {
+            // Every edit sees the final blocks. Only the first edit in a
+            // column can move its sky boundary, but every voxel still seeds.
+            let mut scanned = [0u16; 16];
+            for &pos in run {
+                self.seed_edit(world, pos, &mut scanned);
+            }
         }
 
         for channel in Channel::BOTH {
@@ -783,7 +1202,12 @@ impl Relighter {
         }
     }
 
-    fn seed_edit<W: LightWorld>(&mut self, world: &mut W, [x, y, z]: [i32; 3]) {
+    fn seed_edit<W: LightWorld>(
+        &mut self,
+        world: &mut W,
+        [x, y, z]: [i32; 3],
+        scanned: &mut [u16; 16],
+    ) {
         let height = self.height;
         let (cx, cz) = (x >> 4, z >> 4);
         let (lx, lz) = ((x & 15) as usize, (z & 15) as usize);
@@ -823,7 +1247,31 @@ impl Relighter {
             }
         }
 
-        // The column's open-sky top.
+        if scanned[lz] & (1 << lx) == 0 {
+            scanned[lz] |= 1 << lx;
+            self.seed_column(world, x, z);
+        }
+
+        // The voxel itself.
+        for channel in Channel::BOTH {
+            let pos = [x, y, z];
+            let Some(voxel) = probe(world, height, channel, pos) else {
+                return;
+            };
+            self.set_level(world, channel, pos, voxel.base);
+            // Even from 0: the neighbours are queued to spread into it again.
+            self.removals[channel as usize].push(Entry::new(pos, voxel.level));
+            if voxel.base > 0 {
+                self.spreads[channel as usize][usize::from(voxel.base)]
+                    .push(Entry::new(pos, voxel.base));
+            }
+        }
+    }
+
+    fn seed_column<W: LightWorld>(&mut self, world: &mut W, x: i32, z: i32) {
+        let height = self.height;
+        let (cx, cz) = (x >> 4, z >> 4);
+        let (lx, lz) = ((x & 15) as usize, (z & 15) as usize);
         let Some(chunk) = world.chunk(cx, cz) else {
             return;
         };
@@ -842,21 +1290,6 @@ impl Relighter {
             } else {
                 self.set_level(world, Channel::Sky, pos, 15);
                 self.spreads[Channel::Sky as usize][15].push(Entry::new(pos, 15));
-            }
-        }
-
-        // The voxel itself.
-        for channel in Channel::BOTH {
-            let pos = [x, y, z];
-            let Some(voxel) = probe(world, height, channel, pos) else {
-                return;
-            };
-            self.set_level(world, channel, pos, voxel.base);
-            // Even from 0: the neighbours are queued to spread into it again.
-            self.removals[channel as usize].push(Entry::new(pos, voxel.level));
-            if voxel.base > 0 {
-                self.spreads[channel as usize][usize::from(voxel.base)]
-                    .push(Entry::new(pos, voxel.base));
             }
         }
     }
@@ -1004,8 +1437,12 @@ impl Relighter {
     /// steps write strictly dimmer levels (`<= level - 1`) and are applied once
     /// the current level bucket drains, preserving final light values identically.
     fn spread<W: LightWorld>(&mut self, world: &mut W, channel: Channel) {
+        self.spread_min(world, channel, 2);
+    }
+
+    fn spread_min<W: LightWorld>(&mut self, world: &mut W, channel: Channel, min_spread: u8) {
         let height = self.height;
-        for level in (2..16u8).rev() {
+        for level in (min_spread..16u8).rev() {
             self.across_spread.clear();
             let bucket = usize::from(level);
             while let Some(&first) = self.spreads[channel as usize][bucket].last() {
@@ -1040,7 +1477,9 @@ impl Relighter {
                                 direction,
                                 pos,
                             ) {
-                                self.light_up(chunk, channel, direction, pos, index, lit);
+                                self.light_up_min(
+                                    chunk, channel, direction, pos, index, lit, min_spread,
+                                );
                             }
                         }
                     }
@@ -1080,7 +1519,9 @@ impl Relighter {
                     }
                     for (direction, pos, index, lit) in near.into_iter().flatten() {
                         if let Some(chunk) = world.chunk_mut(cx, cz) {
-                            self.light_up(chunk, channel, direction, pos, index, lit);
+                            self.light_up_min(
+                                chunk, channel, direction, pos, index, lit, min_spread,
+                            );
                         }
                     }
                 }
@@ -1096,7 +1537,7 @@ impl Relighter {
                         if let Some((index, lit)) =
                             self.lit_through_fast(chunk, channel, src, src_occ, level, dir, p)
                         {
-                            self.light_up(chunk, channel, dir, p, index, lit);
+                            self.light_up_min(chunk, channel, dir, p, index, lit, min_spread);
                         }
                         idx += 1;
                         if idx >= across_len {
@@ -1120,7 +1561,7 @@ impl Relighter {
                         )
                     }) && let Some(chunk) = world.chunk_mut(x, z)
                     {
-                        self.light_up(chunk, channel, direction, pos, index, lit);
+                        self.light_up_min(chunk, channel, direction, pos, index, lit, min_spread);
                     }
                     idx += 1;
                 }
@@ -1166,9 +1607,11 @@ impl Relighter {
         Some((index, lit))
     }
 
-    /// Lights a voxel that light reached from the other side of `direction`.
+    /// Lights a voxel that light reached from the other side of `direction`,
+    /// enqueuing further spread only when `lit >= min_spread`.
     #[inline(always)]
-    fn light_up<C: LitChunk>(
+    #[allow(clippy::too_many_arguments)]
+    fn light_up_min<C: LitChunk>(
         &mut self,
         chunk: &mut C,
         channel: Channel,
@@ -1176,9 +1619,10 @@ impl Relighter {
         pos: [i32; 3],
         index: usize,
         lit: u8,
+        min_spread: u8,
     ) {
         self.set_in(chunk, channel, pos, index, lit);
-        if lit >= 2 {
+        if lit >= min_spread {
             // The voxel behind this one has already settled at a brighter level.
             let directions = Direction::ALL_BITS & !direction.opposite().bit();
             self.spreads[channel as usize][usize::from(lit)]
@@ -1316,6 +1760,17 @@ impl Relighter {
         let (lx, lz) = ((x & 15) as usize, (z & 15) as usize);
         let light = chunk.light_mut();
         let local = local_index(lx, y, lz);
+        if self.recording_prelight_undo {
+            let (cx, cz) = (x >> 4, z >> 4);
+            let old = light.get(channel, index, local);
+            if old != level {
+                let slot = ((cz + 1) * 3 + (cx + 1)) as u8;
+                self.prelight_undo
+                    .push((slot, channel as u8, index as u8, local as u16, old));
+            }
+            light.set(channel, index, local, level);
+            return;
+        }
         if !light.set(channel, index, local, level) || light.stored >> index & 1 == 0 {
             return;
         }
@@ -1389,7 +1844,7 @@ fn local_at([x, y, z]: [i32; 3]) -> usize {
     local_index((x & 15) as usize, y, (z & 15) as usize)
 }
 
-fn block_in<C: LitChunk>(chunk: &C, height: Height, [x, y, z]: [i32; 3]) -> BlockState {
+pub(crate) fn block_in<C: LitChunk>(chunk: &C, height: Height, [x, y, z]: [i32; 3]) -> BlockState {
     if (height.min_y..height.max_y()).contains(&y) {
         chunk.block((x & 15) as usize, y, (z & 15) as usize)
     } else {
@@ -1447,6 +1902,27 @@ fn neighbours(x: i32, z: i32) -> impl Iterator<Item = (i32, i32)> {
 /// Whether straight-down sky light stops between two vertically touching blocks.
 fn stops_sky(above: BlockState, below: BlockState) -> bool {
     below.data().light_block != 0 || occlusion::shared_face_is_closed(above, below, Direction::Down)
+}
+
+/// Light guaranteed to reach the last block from the open sky directly
+/// above this column, before any light spreads in from the sides.
+pub fn direct_sky(column: impl Iterator<Item = BlockState>) -> u8 {
+    let mut light = 15u8;
+    let mut above = BlockState::AIR;
+    for state in column {
+        if occlusion::shared_face_is_closed(above, state, Direction::Down) {
+            return 0;
+        }
+        let opacity = state.data().light_block;
+        if opacity != 0 || light < 15 {
+            light = light.saturating_sub(opacity.max(1));
+            if light == 0 {
+                break;
+            }
+        }
+        above = state;
+    }
+    light
 }
 
 /// The lowest y in a column that sky light reaches undimmed.

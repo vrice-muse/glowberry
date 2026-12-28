@@ -82,6 +82,13 @@ pub fn prime<W: Host>(level: &mut BlockWorld<'_, W>, pos: BlockPos, cause_id: Op
         angle,
         cause_id,
     });
+    // Nobody answers for what a neighbour's power or fire set off.
+    let event = glowberry_data::game_event::PRIME_FUSE;
+    if cause_id.is_some() {
+        level.emit_game_event(pos, event, level.block(pos));
+    } else {
+        level.emit_machine_event(pos, event);
+    }
     // The hiss comes from the entity, which starts at the block's floor.
     if let Some(sound) = SoundEventId::from_name("minecraft:entity.tnt.primed") {
         level.emit(Effect::Sound {
@@ -161,7 +168,7 @@ impl<W: Host> Behaviour<W> {
     };
 
     pub const BULB: Self = Behaviour {
-        comparator_output: |_, _, state| 15 * u8::from(state.get(LIT) == Some(true)),
+        comparator_output: |_, _, state, _| 15 * u8::from(state.get(LIT) == Some(true)),
         on_write: |level, pos, state, old| {
             if old.block() != state.block() {
                 power(level, pos, state);

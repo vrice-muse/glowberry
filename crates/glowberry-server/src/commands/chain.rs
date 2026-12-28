@@ -1,11 +1,10 @@
 use super::*;
 pub(super) mod nbt;
-pub(super) mod slots;
-mod tree;
-pub(super) use tree::register;
+pub(super) mod tree;
+pub(super) use tree::{register, storage};
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 use crate::world::chunk::{ChunkPos, HEIGHTMAPS};
 use arguments::Target;
 use glowberry_protocol::packets::block::BlockPos;
@@ -15,21 +14,107 @@ type ResultOf<T> = Result<T, CommandError>;
 
 /// Network ids survive player list changes and cannot alias recycled pool slots.
 /// Feedback follows the original connection even when 'as' changes the actor.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(in crate::game) struct Source {
     pub(super) actor: Option<i32>,
     pub(super) silent: bool,
+    /// A command block or cart, which `Game::voice` speaks for.
+    pub(super) post: bool,
     pub(super) reply: Option<ConnId>,
     pub(super) player: Option<usize>,
     pub(super) pos: [f64; 3],
     pub(super) rot: [f32; 2],
+    /// The player whose permission level the command needs. A sign or a
+    /// command block brings its own.
+    owner: Option<Uuid>,
     dim: Dimension,
     eyes: bool,
 }
 
 impl Source {
+    /// Who runs a command and where, in a form that outlasts this tick.
+    pub(super) fn new(game: &Game, sender: Sender) -> Self {
+        if let Sender::Branch(source) = sender {
+            return source;
+        }
+        let (pos, yaw, pitch) = sender.location(game);
+        Self {
+            pos,
+            rot: [yaw, pitch],
+            dim: game.dimension(),
+            eyes: false,
+            owner: match sender {
+                Sender::Player(i) => Some(game.players[i].uuid),
+                _ => None,
+            },
+            reply: sender.conn(game),
+            silent: false,
+            post: false,
+            player: None,
+            actor: sender.player().ok().map(|i| game.players[i].entity_id),
+        }
+    }
+
+    /// A command block, or the cart `actor`.
+    pub(super) fn at_post(game: &Game, pos: [f64; 3], rot: [f32; 2], actor: Option<i32>) -> Self {
+        Self {
+            pos,
+            rot,
+            actor,
+            post: true,
+            ..Self::new(game, Sender::Console)
+        }
+    }
+
+    /// A sign's command, run for whoever clicked it.
+    pub(super) fn at_sign(game: &Game, player: usize, pos: [f64; 3]) -> Self {
+        Self {
+            pos,
+            rot: [0.; 2],
+            player: Some(player),
+            ..Self::new(game, Sender::Player(player)).silenced().trusted()
+        }
+    }
+
+    /// The same, but keeping its feedback and errors to itself.
+    pub(super) fn silenced(self) -> Self {
+        Self {
+            silent: true,
+            ..self
+        }
+    }
+
+    /// The same, but going on whatever becomes of the player's permission.
+    pub(super) fn trusted(self) -> Self {
+        Self {
+            owner: None,
+            ..self
+        }
+    }
+
+    pub(super) fn is_trusted(self) -> bool {
+        self.owner.is_none()
+    }
+
+    pub(super) fn dimension(self) -> Dimension {
+        self.dim
+    }
+
+    /// Whether whoever ran a command that waits may still run it, online or
+    /// not.
+    pub(super) fn may_go_on(self, game: &Game) -> bool {
+        self.owner
+            .is_none_or(|uuid| game.commands.permission(&game.shared, uuid) >= later::LEVEL)
+    }
+
     pub(super) fn reply(self, game: &Game, text: Text) {
         if self.silent {
+            return;
+        }
+        if self.post {
+            if game.world.game_rules().send_command_feedback() {
+                self.complain(game, text);
+            }
             return;
         }
         if let Some(conn) = self.reply {
@@ -37,17 +122,33 @@ impl Source {
                 system(p, text);
             }
         } else {
-            log_message(&text);
+            remote::console_reply(game, &text);
         }
     }
 
-    fn enter(mut self, game: &mut Game) -> Sender {
+    /// A reply that a command failed, which a command block hears whatever
+    /// the rules say.
+    pub(super) fn complain(self, game: &Game, text: Text) {
+        if !self.post {
+            self.reply(game, text);
+        } else if !self.silent
+            && let Some(voice) = &game.voice
+        {
+            voice.hear(text);
+        }
+    }
+
+    pub(super) fn enter(mut self, game: &mut Game) -> Sender {
         game.enter(self.dim);
         self.player = game
             .players
             .iter()
             .position(|p| Some(p.entity_id) == self.actor);
         Sender::Branch(self)
+    }
+
+    pub(super) fn sees_from_eyes(self) -> bool {
+        self.eyes
     }
 
     pub(super) fn anchor(self, game: &Game) -> [f64; 3] {
@@ -62,25 +163,31 @@ impl Source {
     }
 
     fn face(&mut self, game: &Game, target: [f64; 3]) {
-        let from = self.anchor(game);
-        let [x, y, z] = std::array::from_fn(|i| target[i] - from[i]);
-        self.rot = [
-            wrap_degrees(z.atan2(x).to_degrees() as f32 - 90.),
-            wrap_degrees(-y.atan2(x.hypot(z)).to_degrees() as f32),
-        ];
+        self.rot = look(self.anchor(game), target);
     }
 }
 
-struct Body {
-    id: i32,
-    dim: Dimension,
-    pos: [f64; 3],
-    rot: [f32; 2],
-    height: f64,
+/// The yaw and pitch that look from one place at another.
+pub(super) fn look(from: [f64; 3], at: [f64; 3]) -> [f32; 2] {
+    let [x, y, z] = std::array::from_fn(|i| at[i] - from[i]);
+    [
+        wrap_degrees(z.atan2(x).to_degrees() as f32 - 90.),
+        wrap_degrees(-y.atan2(x.hypot(z)).to_degrees() as f32),
+    ]
+}
+
+/// A player or an entity as commands see it.
+pub(super) struct Body {
+    pub(super) id: i32,
+    pub(super) dim: Dimension,
+    pub(super) pos: [f64; 3],
+    pub(super) rot: [f32; 2],
+    /// How far the eyes are above the feet.
+    pub(super) height: f64,
 }
 
 impl Body {
-    fn find(game: &Game, id: i32) -> Option<Self> {
+    pub(super) fn find(game: &Game, id: i32) -> Option<Self> {
         game.entity_sets().find_map(|(dim, players, pool)| {
             if let Some(p) = players.iter().find(|p| p.entity_id == id) {
                 return Some(Self::player(dim, p));
@@ -99,28 +206,20 @@ impl Body {
     }
     fn entity(dim: Dimension, pool: &crate::entity::Entities, slot: crate::entity::Slot) -> Self {
         let (id, _, pos) = pool.identity(slot);
-        let (rot, height) = if slot.is_mob() {
-            let m = pool.mob(slot);
-            let height =
-                m.ty.breeding
-                    .as_ref()
-                    .filter(|_| m.age < 0)
-                    .map_or(m.ty.eye_height, |b| b.baby_eye_height);
-            ([m.yaw, m.pitch], height)
-        } else if slot.pool() == crate::entity::BOATS {
-            (pool.boat(slot).rotation, 0.)
+        let height = if slot.is_mob() {
+            pool.mob(slot).dimensions()[2]
         } else {
-            ([0.; 2], 0.)
+            pool.eye_height(slot)
         };
         Self {
             id,
             dim,
             pos,
-            rot,
+            rot: pool.rotation(slot),
             height,
         }
     }
-    fn target(game: &Game, target: Target) -> Option<Self> {
+    pub(super) fn target(game: &Game, target: Target) -> Option<Self> {
         game.entity_sets()
             .find_map(|(dim, players, pool)| match target {
                 Target::Player(conn) => players
@@ -133,19 +232,19 @@ impl Body {
 }
 
 impl Context<'_> {
-    fn word(&self, key: &str) -> &str {
+    pub(super) fn word(&self, key: &str) -> &str {
         match self.get(key) {
             Some(Argument::String(s)) => s,
             _ => unreachable!("missing {key}"),
         }
     }
-    fn path(&self) -> &Rc<nbt::Path> {
+    pub(super) fn path(&self) -> &Rc<path::Path> {
         let Some(Argument::NbtPath(path)) = self.get("path") else {
             unreachable!()
         };
         path
     }
-    fn selection(&self, key: &str, game: &Game, sender: Sender) -> Vec<Target> {
+    pub(super) fn selection(&self, key: &str, game: &Game, sender: Sender) -> Vec<Target> {
         let Some(Argument::Entity(selector, _)) = self.get(key) else {
             unreachable!()
         };
@@ -153,141 +252,21 @@ impl Context<'_> {
     }
 }
 
-#[derive(Clone)]
-struct Branch {
-    source: Source,
-    stores: Option<Rc<Store>>,
-}
-
-pub(super) fn run(
-    game: &mut Game,
-    sender: Sender,
-    input: &str,
-    context: &Context<'_>,
-    run: Execute,
-    mut observe: impl FnMut(Option<i32>),
-) {
-    let home = game.dimension();
-    let (pos, yaw, pitch) = sender.location(game, context);
-    let reply = sender.conn(game);
-    let source = Source {
-        pos: context.origin.unwrap_or(pos),
-        rot: [yaw, pitch],
-        dim: home,
-        eyes: false,
-        reply,
-        silent: matches!(sender, Sender::Cart(_)),
-        player: None,
-        actor: sender.player().ok().map(|i| game.players[i].entity_id),
-    };
-    let mut branches = vec![Branch {
-        source,
-        stores: None,
-    }];
-    let mut next = Vec::new();
-    let mut step = context;
-    let limit = game
-        .world
-        .game_rules()
-        .get_int("minecraft:max_command_forks", 65536) as usize;
-    // A summon changes the executor but does not itself fork the chain.
-    let mut forked = false;
-    while let Some(inner) = step.next.as_deref() {
-        forked |= (step.get("targets").is_some() && !step.has_literal("store"))
-            || step.has_literal("on")
-            || step.has_literal("if")
-            || step.has_literal("unless");
-        if step.has_literal("function") {
-            // A missing function ends the branch silently, even for unless.
-            if let Some(branch) = branches.first() {
-                let name = step.word("name");
-                let (prefix, id) = name.strip_prefix('#').map_or(("", name), |id| ("#", id));
-                let id = format!("{prefix}{}", arguments::normalise_id(id));
-                if game.world.packs().has_function(&id) {
-                    let sender = branch.source.enter(game);
-                    sender.reply(
-                        game,
-                        Text::plain(format!("Function execution is unsupported: {name}"))
-                            .color("red"),
-                    );
-                }
-            }
-            branches.clear();
-            break;
-        }
-        if !step.has_literal("run") {
-            let mut reported = false;
-            for branch in branches.drain(..) {
-                let sender = branch.source.enter(game);
-                if let Err(error) = branch.expand(game, sender, step, &mut next) {
-                    // Report an unsupported destination once, even in a fork.
-                    if error.key == nbt::UNSUPPORTED {
-                        if !reported {
-                            sender.reply(
-                                game,
-                                Text::plain(format!("{}: {}", error.key, step.path().raw))
-                                    .color("red"),
-                            );
-                            reported = true;
-                        }
-                    } else if !forked {
-                        error.send(game, sender, input);
-                    }
-                }
-                if next.len() > limit {
-                    CommandError::with_args("command.forkLimit", [(limit as i32).into()], None)
-                        .send(game, sender, input);
-                    next.clear();
-                    break;
-                }
-            }
-            std::mem::swap(&mut branches, &mut next);
-        }
-        step = inner;
-    }
-    let max = game
-        .world
-        .game_rules()
-        .get_int("minecraft:max_command_sequence_length", 65536) as usize;
-    for branch in branches.into_iter().take(max) {
-        let sender = branch.source.enter(game);
-        step.result.set(None);
-        let outcome = match run {
-            Execute::Condition => condition(game, sender, step, true),
-            Execute::Native(f) | Execute::World(f) => {
-                f(game, sender, step).map(|()| step.result.get().unwrap_or(1))
-            }
-            #[cfg(feature = "plugins")]
-            Execute::Plugin { slot, handler } => sender.player().map(|i| {
-                game.plugin_command(i, slot, handler);
-                1
-            }),
-            Execute::Guest => Err(CommandError::new(
-                "Fabric commands cannot run through execute",
-            )),
-        };
-        observe(outcome.as_ref().ok().copied());
-        if let Some(store) = branch.stores {
-            store.write(game, outcome.as_ref().ok().copied());
-        }
-        if let Err(error) = outcome
-            && !forked
-        {
-            error.send(game, sender, input);
-        }
-    }
-    if reply.is_none_or(|conn| game.locate(conn).is_none()) {
-        game.enter(home);
-    }
+#[derive(Clone, PartialEq)]
+pub(super) struct Branch {
+    pub(super) source: Source,
+    pub(super) stores: Option<Rc<Store>>,
 }
 
 impl Branch {
-    fn expand(
+    /// Takes one step of an `execute`, which can leave any number of branches.
+    pub(super) fn expand(
         mut self,
         game: &mut Game,
         sender: Sender,
         ctx: &Context<'_>,
-        out: &mut Vec<Self>,
+        out: &mut run::Branches,
+        held: &run::Held,
     ) -> ResultOf<()> {
         let s = &mut self.source;
         if ctx.has_literal("if") || ctx.has_literal("unless") {
@@ -295,7 +274,7 @@ impl Branch {
                 return Ok(());
             }
         } else if ctx.has_literal("store") {
-            self.stores = Some(Rc::new(Store::bind(game, sender, ctx, self.stores)?));
+            self.stores = Some(Rc::new(Store::bind(game, sender, ctx, self.stores, held)?));
         } else if ctx.has_literal("on") {
             if let Some(id) = s.actor {
                 for actor in relations(game, id, ctx.literals[0]) {
@@ -332,11 +311,11 @@ impl Branch {
                 out.push(fork);
             }
             return Ok(());
-        } else if let Some(Argument::Dimension(dim)) = ctx.get("dimension") {
+        } else if let Some(dim) = ctx.dimension("dimension")? {
             let scale = s.dim.coordinate_scale() / dim.coordinate_scale();
             s.pos[0] *= scale;
             s.pos[2] *= scale;
-            s.dim = *dim;
+            s.dim = dim;
         } else if let Some(Argument::Rotation(rot)) = ctx.get("rot") {
             s.rot = rot.rotation(s.rot);
         } else if let Some(Argument::Position(pos)) = ctx.get("pos") {
@@ -412,6 +391,17 @@ fn relations(game: &Game, id: i32, relation: &str) -> Vec<i32> {
                     .is_some_and(|p| mob.is_some_and(|m| crate::game::riding::controls(p, m)))
             }),
             "leasher" => links.lead(id).map(|i| links.leads[i].holder),
+            "attacker" | "target"
+                if let Some(slot) = slot.filter(|s| s.pool() == crate::entity::PROPS) =>
+            {
+                let clicks = pool.prop(slot).clicks();
+                let click = if relation == "attacker" {
+                    clicks.hit
+                } else {
+                    clicks.used
+                };
+                click.and_then(|(player, _)| by_uuid(player))
+            }
             "attacker" => players
                 .iter()
                 .find(|p| p.entity_id == id && p.combat.credit > 0)
@@ -474,7 +464,12 @@ fn holders(game: &Game, sender: Sender, ctx: &Context<'_>, key: &str) -> ResultO
     Ok(names)
 }
 
-fn condition(game: &mut Game, sender: Sender, ctx: &Context<'_>, terminal: bool) -> ResultOf<i32> {
+pub(super) fn condition(
+    game: &mut Game,
+    sender: Sender,
+    ctx: &Context<'_>,
+    terminal: bool,
+) -> ResultOf<i32> {
     let unless = ctx.has_literal("unless");
     let mut counted = false;
     let pos = |key| world::resolve_block_pos(game, sender, ctx, key).unwrap();
@@ -482,8 +477,8 @@ fn condition(game: &mut Game, sender: Sender, ctx: &Context<'_>, terminal: bool)
     let value = if let Some(Argument::Entity(selector, _)) = ctx.get("entities") {
         counted = true;
         selector.count_entities(game, sender.origin(game)) as i32
-    } else if let Some(Argument::Dimension(d)) = ctx.get("dimension") {
-        i32::from(game.dimension() == *d)
+    } else if let Some(dimension) = ctx.dimension("dimension")? {
+        i32::from(game.dimension() == dimension)
     } else if ctx.has_literal("items") || ctx.has_literal("slots") {
         counted = true;
         slots::count(game, sender, ctx)?
@@ -502,11 +497,15 @@ fn condition(game: &mut Game, sender: Sender, ctx: &Context<'_>, terminal: bool)
         matched_empty = result == Some(0);
         result.unwrap_or(0)
     } else if ctx.has_literal("loaded") {
-        i32::from(game.world.loaded(ChunkPos::of_block(pos("pos"))).is_some())
+        i32::from(
+            game.world
+                .ticking_chunk(ChunkPos::of_block(pos("pos")))
+                .is_some(),
+        )
     } else if let Some(Argument::BlockPredicate(predicate)) = ctx.get("block") {
         let p = pos("pos");
         world::check_pos_loaded(game, p)?;
-        i32::from(predicate.matches(game.world.block(p)))
+        i32::from(predicate.matches(&game.world, p))
     } else if ctx.has_literal("biome") {
         let p = pos("pos");
         world::check_pos_loaded(game, p)?;
@@ -522,19 +521,21 @@ fn condition(game: &mut Game, sender: Sender, ctx: &Context<'_>, terminal: bool)
                 .is_some_and(|i| i as u16 == biome)
         })
     } else if ctx.has_literal("stopwatch") {
-        let id = arguments::normalise_id(ctx.word("id"));
-        return Err(CommandError::with_args(
-            "commands.stopwatch.does_not_exist",
-            [id.into_owned().into()],
-            None,
-        ));
+        i32::from(stopwatch::within(game, ctx)?)
     } else if ctx.has_literal("predicate") {
-        match ctx.get("predicate") {
-            Some(Argument::NbtCompound(n)) => i32::from(predicate(game, n)?),
-            // Built-in match_tool and match_block predicates have no tool
-            // or block state in a command context.
-            _ => 0,
-        }
+        let Some(Argument::Predicate(test)) = ctx.get("predicate") else {
+            unreachable!()
+        };
+        let origin = sender.origin(game);
+        let (this, origin) = (origin.actor(), origin.position());
+        i32::from(definitions::ask(
+            game,
+            this,
+            origin,
+            None,
+            |_| {},
+            |roll| test.passes(roll),
+        )?)
     } else if ctx.has_literal("score") {
         game.flush_scores();
         let board = game.world.board();
@@ -595,15 +596,19 @@ fn condition(game: &mut Game, sender: Sender, ctx: &Context<'_>, terminal: bool)
     }
 }
 
-struct Store {
+#[derive(PartialEq)]
+pub(super) struct Store {
     previous: Option<Rc<Self>>,
     success: bool,
     target: Destination,
+    /// What it takes out of its run's room, given back as it goes.
+    _charge: run::Charge,
 }
 
+#[derive(PartialEq)]
 enum Destination {
     Score(Vec<String>, String),
-    Data(nbt::Address, Rc<nbt::Path>, String, f64),
+    Data(nbt::Address, Rc<path::Path>, String, f64),
     Bar(String, &'static str),
 }
 
@@ -613,6 +618,7 @@ impl Store {
         sender: Sender,
         ctx: &Context<'_>,
         previous: Option<Rc<Self>>,
+        held: &run::Held,
     ) -> ResultOf<Self> {
         let target = if ctx.has_literal("score") {
             let key = ctx.word("objective");
@@ -640,7 +646,6 @@ impl Store {
                 unreachable!()
             };
             let address = nbt::Address::bind(game, sender, ctx, "target")?;
-            address.validate_store(game, ctx.path())?;
             Destination::Data(
                 address,
                 Rc::clone(ctx.path()),
@@ -648,13 +653,21 @@ impl Store {
                 *scale,
             )
         };
+        let names = match &target {
+            Destination::Score(names, _) => {
+                names.iter().map(String::capacity).sum::<usize>()
+                    + names.capacity() * size_of::<String>()
+            }
+            Destination::Data(..) | Destination::Bar(..) => 0,
+        };
         Ok(Self {
             target,
             success: ctx.has_literal("success"),
             previous,
+            _charge: held.charge(size_of::<Self>() + names),
         })
     }
-    fn write(&self, game: &mut Game, result: Option<i32>) {
+    pub(super) fn write(&self, game: &mut Game, result: Option<i32>) {
         if let Some(previous) = &self.previous {
             previous.write(game, result);
         }
@@ -665,7 +678,7 @@ impl Store {
         };
         match &self.target {
             Destination::Data(address, path, ty, scale) => {
-                address.write(game, path, ty, *scale * f64::from(value))
+                address.store(game, path, ty, *scale * f64::from(value))
             }
             Destination::Score(names, key) => {
                 if let Some(id) = game.world.board().objective(key) {
@@ -746,24 +759,4 @@ fn compare_blocks(
         }
     }
     Ok(Some(count))
-}
-
-fn predicate(game: &mut Game, n: &glowberry_nbt::Compound) -> ResultOf<bool> {
-    let invalid = || CommandError::new("argument.resource_or_id.failed_to_parse");
-    let ty = n.str("type").ok_or_else(invalid)?;
-    Ok(match ty.strip_prefix("minecraft:").unwrap_or(ty) {
-        "random_chance" => game.world.rng.next_f32() < n.float("chance").ok_or_else(invalid)?,
-        "inverted" => !predicate(game, n.compound("term").ok_or_else(invalid)?)?,
-        "all_of" | "any_of" => {
-            let all = ty.ends_with("all_of");
-            for term in n.list("terms").ok_or_else(invalid)? {
-                if predicate(game, term.as_compound().ok_or_else(invalid)?)? != all {
-                    return Ok(!all);
-                }
-            }
-            all
-        }
-        "match_block" | "match_tool" => false,
-        _ => return Err(invalid()),
-    })
 }

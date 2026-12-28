@@ -21,7 +21,7 @@ The tool builds Glowberry in release mode and runs its offline pregenerator
 through the normal generation pipeline. Vanilla runs from the datagen server
 jar or `GLOWBERRY_SERVER_JAR`, on loopback using a free port from 25771 to 25779.
 Running the tool accepts Mojang's EULA for these temporary servers. Vanilla
-uses a peaceful normal world with ticks frozen while generating, and no
+uses a peaceful world with ticks frozen while generating, and no
 structures unless `--structures` is given, which also puts it on easy, as a
 new Glowberry world is. Vanilla still runs generation
 post-processing, so naturally generated bubble columns appear in the saved
@@ -45,6 +45,18 @@ for higher counts of differing block states, with brightness increasing each
 time the count doubles. Each slice compares a single block per pixel. Grey in
 a diff map marks a missing or unfinished chunk. The tool caps the combined
 image buffers at 256 MiB.
+
+## World types
+
+`--level-type` compares any of the [world types](running.md#world-types) and
+`--generator-settings` takes the JSON of a superflat world. Both servers read
+them from `server.properties`.
+
+```sh
+cargo xtask worlddiff --level-type amplified --radius 6 --exact-order
+cargo xtask worlddiff --level-type flat --radius 6 --structures --exact-order \
+  --generator-settings '{"layers":[{"block":"minecraft:stone","height":60}],"features":true,"lakes":true}'
+```
 
 ## World spawn
 
@@ -73,7 +85,7 @@ players, so the dragon fight never puts down an exit fountain.
 The [End bot](../tools/azbot/README.md) checks the live exit and a crystal
 on both trips. The [explosion probe](../tools/explosion-probe/README.md#end-crystals-and-the-exit)
 records the saved fight state, crystal packets and blast.
-Leave structures off for terrain parity. Glowberry does not start End cities.
+For a city and its ship, run `cargo xtask worlddiff --dimension the_end --structures --seed 42 --center 3,-115 --radius 3`.
 
 On 2026-12-14 the four recorded-order commands above matched all
 65,536,000 block states and block biomes across 1,000 chunks. The four
@@ -167,14 +179,56 @@ light channels agree. The saved tick queues still differ in some chunks.
 
 The seed 7 mansion at `(197, 126)` matches all 103,308 blocks inside its
 pieces, its start, 30 reference chunks, nine block entities and 17 mobs.
-The mansion at `(-214, -155)` matches its start, block entities and mobs,
-and 100,436 of 100,449 blocks. The remaining positions are leaves, leaf
-litter and four wall states beside the trees.
 
-The seed 42 ancient city at `(51, -47)` matches its start and 240 reference
-chunks. Inside its pieces, 383,004 of 395,664 block states match. Sculk
-spreading across the city accounts for most of the block and block entity
-differences.
+Two earlier 26.4 samples used `--structures --exact-order --twice`. Each server
+repeated its own block states exactly across both squares. Both starts
+and all their references match between servers.
+
+- Seed 7, mansion at `(-214, -155)`, radius 6. Inside its pieces, 197 of
+  100,449 blocks differ, including the south sides of cobblestone walls
+  at x -3425, z -2513. All 33 block entities and 32 mobs match. The
+  surrounding forest differs in logs, leaves and leaf litter.
+- Seed 42, ancient city at `(51, -47)`, radius 10. Inside its pieces,
+  2,947 of 395,664 blocks and 95 of 466 block entities differ. Most
+  block differences across the square involve sculk or sculk veins.
+
+With the same centres and radii, the 26.4 exact order comparison now gives
+the following counts across the whole squares. A structure's box can
+overlap another, so the piece counts above do not add up to these totals.
+
+| Seed and centre | Compared blocks | Different before | Different now |
+| --- | ---: | ---: | ---: |
+| 7, mansion (-214, -155) | 16,613,376 | 31,492 | 0 |
+| 42, ancient city (51, -47) | 43,352,064 | 16,157 | 0 |
+
+At the mansion, pale moss draws from the level for its tall sides. Taking
+those draws from decoration changed the rest of the forest and which ores
+followed it. Wall joins also depend on which side changed last, and a
+template can take the support from leaf litter. At the city, rounding the
+clipped mineshaft's centre towards zero moved a biome check from x 903 to
+902. Placing the missing tunnel changed where sculk spread. Two remaining
+vein faces came from spreading onto sculk.
+
+Both squares match light, structure starts and references. The raw block
+entity tags match too. Empty chests keep an empty `Items` list once they
+have no loot table, and comparators keep an empty `components` compound.
+The formerly missing fields affected 29 chests and two comparators.
+The 32 mansion mobs agree in position, equipment, handedness and follow
+range. Two independent vanilla saves agreed on both tick queues and all
+block entity tags in each square.
+
+Tree edges queue gravity checks and checks of paths covered by the tree
+at delay zero. Marked sand and gravel wait two ticks, including gravel
+above a magma vent at (823, 36, -901). The two passes account for the
+missing block ticks in six mansion chunks and 42 ancient city chunks.
+
+On seed 42 at (31, -79), radius 4, the cold ocean ruin already matched
+all 6,154 blocks in its pieces, 68 block entities and 21 drowned and
+riders. Five outlying ruins left 15 of the 24 layers at y 90 in the
+start record. Their origins and bounding boxes now start at y 47.
+The 81 chunks match on blocks, light and block entities. Three block
+tick lists and three fluid tick lists still differ around water and
+bubble columns. These are tracked in #488.
 
 The abandoned bamboo jungle camp at `(-56, -125)` on seed 7 and the forest
 camp at `(-103, 16)` on seed 42 match all 1,012 and 812 blocks inside their
@@ -248,6 +302,64 @@ The comparison includes both light channels in chunks saved with lighting on.
 It expands implicit light values and compares positions within the build
 height. The block entity and tick rows count chunks whose saved lists differ.
 Block entities are compared by position. Pending ticks retain list order.
+
+### Scheduled ticks
+
+The `generated-ticks` replay compares the block and fluid queues in all
+81 chunks at radius 4 on seed `-7201781277196754223`, without structures.
+Two vanilla runs agreed on every entry and its position in the list.
+
+The water at (9, 45, -62) has two marks. Keeping just the first made a
+bubble column without a block tick. Keeping both scheduled a check five
+ticks later. Removing both marks at (20, 83, -32) left water. Each new
+bubble wakes water beside it before the blocks below and above. Water spreading over gravel at
+(50, 86, -57) and (51, 86, -57) schedules two-tick gravity checks.
+
+To record and replay the sample, run `tools/replays.sh record <folder> generated-ticks`
+and `tools/replays.sh run <folder> generated-ticks`.
+
+### Growth across chunk edges
+
+The `edge-growth` replay records marked glow lichen and sculk veins at chunk
+edges on seeds 7 and 31337. It feeds each block and its six neighbours to
+the shape pass with only the centre chunk in the world. At (-33, 35, -12)
+on seed 7, waterlogged lichen faces east onto stone in the next chunk.
+The server checks this case again after saving the stone chunk and
+reopening just the lichen chunk. A departing chunk also answers marked
+faces in its neighbours before it can unload. All 658 marked positions
+in the two recordings match.
+
+A second read of a saved neighbour can answer both an unresolved
+face and an animal placement check in shade within six steps of the edge.
+Grass and flowers leave the sky open. Only sections needed for support
+or near the surface have their block palettes resolved. The temporary
+light pass takes the brighter channel at each border cell within reach.
+
+On seed 42 with structures, loading the 17 rows from z -8 to 8 around
+the origin and saving after row 0 used to cause 38 extra border reads
+(37 for light and one for growth). All the chunks were still loaded.
+Settling light and checking growth directly against loaded
+cardinal neighbours left ten reads, all for light from diagonals
+in row 0 reaching shaded corners in row 1 through a neighbour still
+in generation. If a cardinal neighbour unloads before the game takes
+the reply, it leaves a support mask and the light on its faces for
+that reply. Its blocks and entities stop ticking on the usual turn.
+
+A load request carries the current light of unsaved diagonals that can
+reach the centre through an unfinished side. This replaces older cached
+faces. A full save invalidates the cache so the worker uses the queued
+copy, then the disk copy. Edits after the request do not revise a
+population check already in flight. Permanent lighting uses live blocks.
+
+Native workers light the centre first. They light a neighbour only if
+its light could reach a dark spawn check, including the inset for wide
+animals at both surface heights. The order of chunk loans and promotion
+stays the same. This skips work on open ground but did not reduce
+settled RSS in the one-bot check (see [memory measurements](memory.md#population-light)).
+
+With seed 42 and structures off, loading (3, -1),
+saving and reopening just (4, -1) used to leave six of 256 surface checks
+too dark. All 256 now agree with the light after loading the neighbours.
 
 ### Random sweeps
 
@@ -480,9 +592,14 @@ lighting queue to drain gave 0 light differences.
 The fresh sweep found a cave vine whose tip lava removes during
 post-processing at `(3021,-24,-570)`. Vanilla turns the body above it into
 a new tip. The original save has age 22 and a replay with the same
-decoration order has age 19. Glowberry still leaves the body there.
-Matching the exact tip state will also need the post-processing random
-draw, which the decoration replay currently cannot reproduce.
+decoration order has age 19. In 26.4 the same plot had air above the
+lava on both servers. All 7,962,624 blocks, both light channels and
+both tick queues match in that square. The `cave-vines` replay puts marked lava beside
+two tips, one below a stem with berries. Both become level 2 lava and
+both stems become tips, keeping their berries. Five vanilla runs gave ages
+0, 1, 10, 10 and 16 at the bare tip and 9, 2, 20, 4 and 4 at the other.
+Glowberry chooses an age from 0
+to 24 using the world seed and position so it stays stable across workers.
 
 The fresh cave-vine sample also had 189 block light differences. A
 second comparison after draining vanilla's lighting queue matched

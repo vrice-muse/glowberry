@@ -8,7 +8,7 @@ pub use glowberry_anvil::Difficulty;
 pub const MAX_HEALTH: f32 = 20.0;
 pub const MAX_FOOD: i32 = 20;
 /// Falls up to this far are harmless.
-const SAFE_FALL_DISTANCE: f64 = 3.0;
+pub const SAFE_FALL_DISTANCE: f64 = 3.0;
 /// Exhaustion over this costs saturation, then food.
 const EXHAUSTION_PER_POINT: f32 = 4.0;
 const SATURATED_HEAL_TICKS: i32 = 10;
@@ -175,6 +175,7 @@ impl Vitals {
         &mut self,
         kind: DamageKind,
         amount: f32,
+        max_health: f32,
         mitigate: impl FnOnce(f32) -> f32,
     ) -> Option<f32> {
         if self.is_dead() || amount < 0.0 || (amount == 0.0 && kind != DamageKind::Thrown) {
@@ -194,7 +195,7 @@ impl Vitals {
             self.invulnerable_ticks = 20;
             amount
         };
-        self.health = (self.health - mitigate(dealt)).max(0.0);
+        self.health = after_hit(self.health, mitigate(dealt), max_health);
         self.last_damage = Some(kind);
         Some(dealt)
     }
@@ -205,6 +206,15 @@ impl Vitals {
             self.invulnerable_ticks -= 1;
         }
     }
+}
+
+/// The health a hit leaves. Only one that costs some brings it down to a
+/// maximum that has just been lowered. Otherwise that waits for the next turn.
+pub fn after_hit(health: f32, lost: f32, most: f32) -> f32 {
+    if lost == 0.0 {
+        return health;
+    }
+    (health - lost).max(0.0).min(most)
 }
 
 /// Armour points are less effective against harder blows.
@@ -229,29 +239,29 @@ pub struct Landing {
 }
 
 impl Landing {
-    pub fn damage(self, jump_boost: u16, crouching: bool) -> (DamageKind, f32) {
-        let bonus = f64::from(jump_boost);
+    /// `[safe, hurt]` is how far the body falls unharmed and what each block
+    /// after that costs.
+    pub fn damage(self, [safe, hurt]: [f64; 2], crouching: bool) -> (DamageKind, f32) {
+        let cost =
+            |distance: f64, softened: f32| fall_damage(distance - safe, f64::from(softened) * hurt);
         if self.rule == LandingRule::Stalagmite {
-            return (
-                DamageKind::Stalagmite,
-                fall_damage(self.distance + 2.5 - bonus, 2.0),
-            );
+            return (DamageKind::Stalagmite, cost(self.distance + 2.5, 2.0));
         }
         // A bed halves the distance before the safe allowance. Hay and
         // honey reduce the damage after that allowance.
         let (distance, multiplier) = match self.rule {
-            LandingRule::Cushioned => (self.distance, 0.2),
+            LandingRule::Cushioned | LandingRule::Sticky => (self.distance, 0.2),
+            LandingRule::Powder => (self.distance, 0.0),
             LandingRule::Slime if !crouching => (self.distance, 0.0),
             LandingRule::Bed => (self.distance * 0.5, 1.0),
             _ => (self.distance, 1.0),
         };
-        (DamageKind::Fall, fall_damage(distance - bonus, multiplier))
+        (DamageKind::Fall, cost(distance, multiplier))
     }
 }
 
-fn fall_damage(distance: f64, multiplier: f32) -> f32 {
-    let power = distance + 1.0e-6 - SAFE_FALL_DISTANCE;
-    (power * f64::from(multiplier)).floor().max(0.0) as f32
+fn fall_damage(harmful: f64, multiplier: f64) -> f32 {
+    ((harmful + 1.0e-6) * multiplier).floor().max(0.0) as f32
 }
 
 #[cfg(test)]
@@ -260,6 +270,7 @@ mod tests {
 
     #[test]
     fn fall_damage_matches_vanilla() {
+        let fall_damage = |distance, multiplier| fall_damage(distance - 3.0, multiplier);
         // A jump is about 1.25 blocks; 4 blocks costs 1 health, 23 kills.
         assert_eq!(fall_damage(1.25, 1.0), 0.0);
         assert_eq!(fall_damage(3.0, 1.0), 0.0);
@@ -359,7 +370,7 @@ mod tests {
                     .unwrap();
                 vitals.tick();
                 if let Some(damage) = vitals.tick_food(Difficulty::Peaceful, enabled, MAX_HEALTH) {
-                    vitals.hurt(DamageKind::Starve, damage, |hit| hit);
+                    vitals.hurt(DamageKind::Starve, damage, MAX_HEALTH, |hit| hit);
                 }
                 let mut actual = format!(
                     "{tick} {enabled} {} {:?} {:?}",
@@ -443,27 +454,27 @@ mod tests {
     fn protection_after_a_hit_absorbs_smaller_ones() {
         let mut vitals = Vitals::default();
         assert_eq!(
-            vitals.hurt(DamageKind::OutOfWorld, 4.0, |damage| damage),
+            vitals.hurt(DamageKind::OutOfWorld, 4.0, MAX_HEALTH, |damage| damage),
             Some(4.0)
         );
         // The void hits every tick but only lands every ten.
         for _ in 0..9 {
             vitals.tick();
             assert_eq!(
-                vitals.hurt(DamageKind::OutOfWorld, 4.0, |damage| damage),
+                vitals.hurt(DamageKind::OutOfWorld, 4.0, MAX_HEALTH, |damage| damage),
                 None
             );
         }
         vitals.tick();
         assert_eq!(
-            vitals.hurt(DamageKind::OutOfWorld, 4.0, |damage| damage),
+            vitals.hurt(DamageKind::OutOfWorld, 4.0, MAX_HEALTH, |damage| damage),
             Some(4.0)
         );
         assert_eq!(vitals.health, 12.0);
         // A bigger hit during protection deals the difference.
         vitals.tick();
         assert_eq!(
-            vitals.hurt(DamageKind::Fall, 6.0, |damage| damage),
+            vitals.hurt(DamageKind::Fall, 6.0, MAX_HEALTH, |damage| damage),
             Some(2.0)
         );
         assert_eq!(vitals.health, 10.0);

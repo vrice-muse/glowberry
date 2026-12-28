@@ -91,6 +91,7 @@ pub(super) fn begin(
     random: &mut CarverRandom,
     corner: [i32; 3],
     setups: PortalSetups,
+    column_bottom: i32,
 ) -> Begun {
     let setup = choose(random, setups);
     let name = if random.next_f32() < GIANT {
@@ -153,7 +154,7 @@ pub(super) fn begin(
         corners
             .iter()
             .filter(|column| {
-                let block = usize::try_from(y - floor)
+                let block = usize::try_from(y - column_bottom)
                     .ok()
                     .and_then(|index| column.get(index))
                     .copied()
@@ -466,7 +467,10 @@ pub fn place(
     look: &PortalLook,
 ) {
     let [middle_x, middle_z] = middle(bounds);
-    if !clip.contains([middle_x, clip.min[1], middle_z]) {
+    // Shallow ground can leave a buried one mostly below the world, where
+    // vanilla leaves it out.
+    let middle_y = (bounds.min[1] + bounds.max[1] + 1).div_euclid(2);
+    if !clip.contains([middle_x, clip.min[1], middle_z]) || middle_y < world.bounds().min_y {
         return;
     }
     let template = placed.template.get();
@@ -478,6 +482,9 @@ pub fn place(
         pivot: [size[0] / 2, size[2] / 2],
         clip: bounds,
         known_shape: false,
+        whole: false,
+        keep_jigsaws: false,
+        palette: None,
         keep_water: true,
     };
     let sunk = ground == PortalGround::OceanFloor;

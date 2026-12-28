@@ -5,9 +5,10 @@
 //! Chests must match in loot table and seed. Other block entities are
 //! checked for where they are and what they are: vanilla rewrites their
 //! data as it loads it, Glowberry keeps the template's. Entities are checked
-//! for kind, position and rotation; their identities are random. A ruin's
+//! for kind, place, block and rotation. Identities and shulker yaw are random.
+//! Cities also check the banners, potions, elytra and sentry data. A ruin's
 //! drowned is also checked for what the level's random gave it: its hand,
-//! its age, what it holds and what it rides. Ticks are checked for where
+//! its age, follow range, what it holds and what it rides. Ticks are checked for where
 //! they are and what they are for. A swamp hut's
 //! fences are checked for where they are: vanilla joins them to their
 //! neighbours once the chunk is finished, after the probe has stopped, so
@@ -154,6 +155,13 @@ impl Layered {
 }
 
 impl FeatureWorld for Layered {
+    fn with_level_random<T>(
+        &mut self,
+        draw: impl FnOnce(&mut dyn glowberry_terrain::random::Rng) -> T,
+    ) -> T {
+        draw(&mut self.random)
+    }
+
     fn block(&self, x: i32, y: i32, z: i32) -> BlockState {
         self.changed
             .get(&[x, y, z])
@@ -360,13 +368,36 @@ fn describe(state: BlockState) -> String {
     out
 }
 
-/// What of an entity must match: its kind, where it is and how it faces,
-/// and for a ruin's drowned and what it rides, what [`mob_summary`] lists.
+/// What of an entity must match: its kind, where it is, how it faces and the
+/// block it belongs to if it has one. For a ruin's drowned and what it rides,
+/// what [`mob_summary`] lists as well.
 fn entity_summary(nbt: &Compound, kind: Kind) -> String {
     let id = nbt.str("id").unwrap_or("?");
     let mob = match id {
         "minecraft:drowned" | "minecraft:zombie_nautilus" | "minecraft:chicken" => {
             mob_summary(nbt, true)
+        }
+        "minecraft:shulker" => {
+            // Each sentry has its own unseeded yaw.
+            return format!(
+                "{id} {:?} {:?} {:?} {:?} {:?} {}",
+                nbt.list("Pos"),
+                nbt.float("Health"),
+                nbt.byte("AttachFace"),
+                nbt.byte("Color"),
+                nbt.byte("Peek"),
+                mob_summary(nbt, true)
+            );
+        }
+        "minecraft:item_frame" if matches!(kind, Kind::EndCity) => {
+            format!(
+                "{:?} {:?} {:?} {:?}",
+                nbt.byte("Facing"),
+                nbt.compound("Item")
+                    .map(|item| (item.str("id"), item.int("count"))),
+                nbt.byte("ItemRotation"),
+                nbt.float("ItemDropChance")
+            )
         }
         "minecraft:chest_minecart" => {
             format!("{:?} {:?}", nbt.str("LootTable"), nbt.long("LootTableSeed"))
@@ -380,9 +411,10 @@ fn entity_summary(nbt: &Compound, kind: Kind) -> String {
         _ => String::new(),
     };
     format!(
-        "{id} {:?} {:?} {mob}",
+        "{id} {:?} {:?} {:?} {mob}",
         nbt.list("Pos"),
-        nbt.list("Rotation")
+        nbt.list("Rotation"),
+        nbt.get("block_pos")
     )
 }
 
@@ -391,6 +423,20 @@ fn entity_summary(nbt: &Compound, kind: Kind) -> String {
 /// that spawns it decides.
 fn mob_summary(nbt: &Compound, persistence: bool) -> String {
     let flag = |key: &str| nbt.bool(key).unwrap_or(false);
+    let follow = nbt
+        .compound_list("attributes")
+        .into_iter()
+        .flatten()
+        .find(|entry| entry.str("id") == Some("minecraft:follow_range"))
+        .and_then(|entry| {
+            let modifier = entry.compound_list("modifiers")?.next()?;
+            Some((
+                entry.double("base")?,
+                modifier.str("id")?,
+                modifier.str("operation")?,
+                modifier.double("amount")?,
+            ))
+        });
     let held = |slot: &str| {
         let item = nbt.compound("equipment")?.compound(slot)?;
         item.str("id")
@@ -416,7 +462,7 @@ fn mob_summary(nbt: &Compound, persistence: bool) -> String {
         })
         .collect();
     format!(
-        "{} left={} baby={} jockey={} kept={} {:?} {:?} {:?} {:?} {cooldown:?} {riders:?}",
+        "{} left={} baby={} jockey={} kept={} {:?} {:?} {:?} {:?} {cooldown:?} {follow:?} {riders:?}",
         nbt.str("id").unwrap_or("?"),
         flag("LeftHanded"),
         flag("IsBaby"),
@@ -430,7 +476,7 @@ fn mob_summary(nbt: &Compound, persistence: bool) -> String {
 }
 
 /// What of a block entity must match.
-fn block_entity_summary(nbt: &Compound) -> (String, Compound) {
+fn block_entity_summary(nbt: &Compound, kind: Kind) -> (String, Compound) {
     let id = nbt.str("id").unwrap_or("?");
     let loot = format!(
         "{id} {:?} {:?}",
@@ -438,6 +484,8 @@ fn block_entity_summary(nbt: &Compound) -> (String, Compound) {
         nbt.long("LootTableSeed")
     );
     let keys: &[&str] = match id {
+        "minecraft:banner" if matches!(kind, Kind::EndCity) => &["patterns"],
+        "minecraft:brewing_stand" if matches!(kind, Kind::EndCity) => &["Items"],
         "minecraft:trial_spawner" => &["normal_config", "ominous_config"],
         "minecraft:vault" => &["config"],
         "minecraft:decorated_pot" => &["sherds"],
@@ -466,11 +514,7 @@ fn block_entity_summary(nbt: &Compound) -> (String, Compound) {
 fn replay(name: &str, text: &str) -> Vec<String> {
     let mut lines = text.lines();
     // run <structure> <seed> <cx> <cz> | <terrain> | <biome>
-    let header = lines
-        .next()
-        .unwrap()
-        .strip_prefix("run ")
-        .expect("a run line");
+    let header = lines.next().unwrap();
     let mut parts = header.split(" | ");
     let fields: Vec<&str> = parts.next().unwrap().split(' ').collect();
     let (terrain, biome) = (parts.next().unwrap(), parts.next().unwrap());
@@ -491,6 +535,12 @@ fn replay(name: &str, text: &str) -> Vec<String> {
     // A dump of the Nether says so on its second line.
     if lines.next_if_eq(&"dimension the_nether").is_some() {
         world.heights = NETHER;
+    }
+    if lines.next_if_eq(&"dimension the_end").is_some() {
+        world.heights = Heights {
+            sea_level: 0,
+            ..NETHER
+        };
     }
     world.peaceful = parts.next() == Some("peaceful");
     world.brightness = parts.next().map_or(0, |value| value.parse().unwrap());
@@ -521,6 +571,7 @@ fn replay(name: &str, text: &str) -> Vec<String> {
                         | Kind::Mineshaft { .. }
                         | Kind::Monument
                         | Kind::Mansion
+                        | Kind::EndCity
                         | Kind::NetherFossil { .. }
                 ) {
                     let mut random = CarverRandom::default();
@@ -549,11 +600,14 @@ fn replay(name: &str, text: &str) -> Vec<String> {
                 let decoration = random.decoration_seed(seed, chunk.0 * 16, chunk.1 * 16);
                 random.feature_seed(decoration, index, step);
                 world.random = level_randoms.of_chunk(chunk);
-                start.as_mut().expect("a start before its chunks").place(
-                    &mut world,
-                    &mut random,
-                    &Bounds::of_chunk(chunk),
-                );
+                let start = start.as_mut().expect("a start before its chunks");
+                // These pieces remember placement decisions across chunk saves.
+                if matches!(kind, Kind::DesertPyramid | Kind::OceanRuin { .. }) {
+                    let saved = start.nbt();
+                    *start = Start::from_nbt(definition.id(), &saved).expect("saved start");
+                    assert_eq!(start.nbt(), saved);
+                }
+                start.place(&mut world, &mut random, &Bounds::of_chunk(chunk));
             }
             "nbt" if fields[1] == "after" => last_tag = Some(unhex(fields[2])),
             // A rider is saved by what it rides, and alone comes out empty.
@@ -570,7 +624,7 @@ fn replay(name: &str, text: &str) -> Vec<String> {
                 blocks.insert(pos(1), fields[4].to_owned());
             }
             "block" if fields[1] == "entity" => {
-                block_entities.insert(pos(2), block_entity_summary(&unhex(fields[5])));
+                block_entities.insert(pos(2), block_entity_summary(&unhex(fields[5]), kind));
             }
             _ => {}
         }
@@ -600,7 +654,7 @@ fn replay(name: &str, text: &str) -> Vec<String> {
     let ours: BTreeMap<_, _> = world
         .block_entities
         .iter()
-        .map(|(&pos, nbt)| (pos, block_entity_summary(nbt)))
+        .map(|(&pos, nbt)| (pos, block_entity_summary(nbt, kind)))
         .collect();
     if ours != block_entities {
         wrong.push(format!(
@@ -643,6 +697,23 @@ fn replay(name: &str, text: &str) -> Vec<String> {
 }
 
 #[test]
+fn mansion_wall_replaces_the_litter_support_across_a_template_edge() {
+    use glowberry_features::block::Direction;
+    let mut world = Layered::new("air", "minecraft:dark_forest", 7);
+    let pos = [-3392, 108, -2513];
+    for (floor, expected) in [
+        (block::STONE, block::LEAF_LITTER),
+        (block::COBBLESTONE_WALL, block::AIR),
+    ] {
+        world.set_block(pos[0], pos[1] - 1, pos[2], floor);
+        assert_eq!(
+            world.reshape(pos, block::LEAF_LITTER, Direction::Down, floor),
+            expected
+        );
+    }
+}
+
+#[test]
 fn places_match_vanilla() {
     let Some(dir) = std::env::var_os("GLOWBERRY_STRUCTURE_PROBE") else {
         eprintln!("GLOWBERRY_STRUCTURE_PROBE unset: structure placement not checked");
@@ -661,12 +732,59 @@ fn places_match_vanilla() {
         if only.as_deref().is_some_and(|only| !name.contains(only)) {
             continue;
         }
-        wrong.extend(replay(&name, &std::fs::read_to_string(&path).unwrap()));
-        replayed += 1;
+        let text = std::fs::read_to_string(&path).unwrap();
+        let runs = text.strip_prefix("run ").expect("a run line");
+        for run in runs.split("\nrun ") {
+            wrong.extend(replay(&name, run));
+            replayed += 1;
+        }
     }
     eprintln!("{replayed} placements replayed");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert!(replayed > 0, "no placement dumps");
+}
+
+/// Whatever a camp lays down or hangs up says which block that is on, not
+/// where the template's author had it.
+#[test]
+fn camp_entities_know_their_own_blocks() {
+    let (terrain, biome) = ("bedrock,stone*126,dirt*2,grass_block", "minecraft:forest");
+    let (index, definition) = structures()
+        .enumerate()
+        .find(|(_, entry)| entry.id() == "minecraft:abandoned_camp_forest")
+        .unwrap();
+    let mut found = 0;
+    for seed in 1..=8 {
+        let mut world = Layered::new(terrain, biome, seed);
+        let mut random = CarverRandom::default();
+        random.chunk_seed(seed, 3, 5);
+        let kind = definition.kind();
+        let begun = pieces::begin(&kind, &world, &mut random, (3, 5), seed, |_| true).unwrap();
+        let mut start = Start {
+            structure: index as u16,
+            chunk: (3, 5),
+            pieces: begun.pieces,
+        };
+        for chunk in (0..8).flat_map(|x| (2..10).map(move |z| (x, z))) {
+            let mut random = FeatureRandom::default();
+            random.decoration_seed(seed, chunk.0 * 16, chunk.1 * 16);
+            start.place(&mut world, &mut random, &Bounds::of_chunk(chunk));
+        }
+        for entity in &world.entities {
+            let (Some(Tag::IntArray(block)), Some(at)) =
+                (entity.get("block_pos"), entity.list("Pos"))
+            else {
+                continue;
+            };
+            let at = at.iter().map(|tag| match tag {
+                Tag::Double(axis) => axis.floor() as i32,
+                _ => panic!("{entity:?}"),
+            });
+            assert!(at.eq(block.iter().copied()), "{entity:?}");
+            found += 1;
+        }
+    }
+    assert!(found > 0, "no camp here has a cushion");
 }
 
 #[test]
@@ -724,4 +842,69 @@ fn spawned_mobs_match_vanilla() {
     }
     eprintln!("{spawned} mobs spawned");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Seed 42 has a ship three chunks west of the start. Check the search,
+/// command layout and a single chunk placed from the saved pieces.
+#[test]
+fn end_city_ship() {
+    use glowberry_data::villagers::MapTarget;
+    use glowberry_structures::{Structures, command::Plan};
+
+    const CITY: &str = "minecraft:end_city";
+    let terrain = glowberry_terrain::End::new(42);
+    let cities = Structures::end(42);
+    let target = MapTarget {
+        structures: &[CITY],
+        radius: 1,
+        decoration: "",
+        zoom: 0,
+        skip_known: false,
+    };
+    assert_eq!(
+        cities.exploration_candidate(&terrain, (3, -115), target, &mut 0),
+        Some((3, -115))
+    );
+    let starts = cities.touching(&terrain, (0, -115));
+    let [start] = starts.as_slice() else {
+        panic!("expected the ship")
+    };
+    assert_eq!(start.chunk, (3, -115));
+    assert_eq!(start.pieces.len(), 88);
+    let plan = Plan::structure(CITY, start.chunk).unwrap();
+    assert_eq!(plan.lay_out(&terrain, 42).unwrap(), start.pieces);
+
+    let mut saved = Start::from_nbt(CITY, &start.nbt()).unwrap();
+    let mut world = Layered::new("end_stone*65", "minecraft:end_highlands", 42);
+    world.heights = Heights {
+        sea_level: 0,
+        ..NETHER
+    };
+    saved.place(
+        &mut world,
+        &mut FeatureRandom::default(),
+        &Bounds::of_chunk((0, -115)),
+    );
+    let frame = world
+        .entities
+        .iter()
+        .find(|e| e.str("id") == Some("minecraft:item_frame"))
+        .unwrap();
+    assert_eq!(
+        frame.int_array("block_pos"),
+        Some([10, 129, -1832].as_slice())
+    );
+    assert_eq!(
+        frame.compound("Item").unwrap().str("id"),
+        Some("minecraft:elytra")
+    );
+    assert!(
+        world
+            .entities
+            .iter()
+            .any(|e| e.str("id") == Some("minecraft:shulker"))
+    );
+    let mut damaged = start.pieces[0].nbt();
+    damaged.insert("TPX", i32::MAX);
+    assert!(glowberry_structures::Piece::from_nbt(&damaged).is_none());
 }

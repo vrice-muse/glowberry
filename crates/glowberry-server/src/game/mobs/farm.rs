@@ -1,11 +1,11 @@
 //! Hand interactions and the sheep's grazing goal.
 use super::*;
 use crate::{
-    block::{BlockWorld, HeldItemChange, flags},
+    block::{HeldItemChange, flags},
     entity::mob::{block_at, vanilla::farm::Action},
 };
-use glowberry_data::block;
-use glowberry_protocol::packets::block::{EntitySound, LevelEvent};
+use glowberry_data::{SoundEventId, block};
+use glowberry_protocol::packets::block::{EntitySound, LevelEvent, Sound};
 
 impl Game {
     pub(super) fn farm_action(&mut self, index: usize, slot: Slot, hand: Hand, action: Action) {
@@ -16,9 +16,9 @@ impl Game {
             player.inventory.consume(hand == Hand::Off, 1);
         }
         match action {
-            Action::Milk => {
+            Action::Milk(sound) => {
                 let pos = player.position;
-                let sound = SoundEventId::from_name("minecraft:entity.cow.milk").unwrap();
+                let sound = SoundEventId::from_name(sound).unwrap();
                 self.broadcast_entity_sound(pos, 16., Some(index), |seed| {
                     encode(&Sound {
                         sound,
@@ -64,10 +64,11 @@ impl Game {
                 }
             }
             Action::Full => self.farm_particles(slot, "minecraft:smoke", 2),
+            Action::Vain => {}
         }
     }
 
-    pub(super) fn attached_sound(
+    pub(in crate::game) fn attached_sound(
         &mut self,
         slot: Slot,
         name: &str,
@@ -180,13 +181,16 @@ impl Game {
                 } else {
                     (self.world.block(pos), flags::DEFAULT)
                 };
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                let mut level = blocks!(self);
                 level.level_event(None, LevelEvent::DESTROY_BLOCK, pos, i32::from(state.id()));
                 level.set_block(pos, replacement, updates);
                 let effects = level.effects;
                 self.apply_effects(effects);
             }
-            vanilla::farm::regrow(self.entities.mob_mut(slot));
+            let mob = self.entities.mob_mut(slot);
+            vanilla::farm::regrow(mob);
+            let pos = mob.pos;
+            self.mob_event(slot, glowberry_data::game_event::EAT, pos);
         }
         true
     }

@@ -12,7 +12,8 @@ use glowberry_protocol::{
 };
 use uuid::Uuid;
 
-use super::{Game, Player, items::position_sync, ray::Ray};
+use super::{Game, Player, effects::Living, items::position_sync, ray::Ray};
+use crate::game::tables::{Cast, Stage, Who};
 use crate::{
     block::Precipitation,
     enchantments,
@@ -23,8 +24,14 @@ use crate::{
         projectile::{angles, length_squared},
     },
     loot,
-    world::chunk::ChunkPos,
+    world::{chunk::ChunkPos, vibrations::centre},
 };
+
+/// Where a hook is heard to land, and the block it struck if it was one.
+enum Landing {
+    Body([f64; 3]),
+    Block(BlockPos, f64),
+}
 
 const ROD: &str = "minecraft:fishing_rod";
 
@@ -62,6 +69,13 @@ impl Game {
         if let Some(id) = player.bobber.take()
             && let Some(slot) = self.entities.by_id(id.get())
         {
+            self.world.caused_event(
+                &self.rules,
+                glowberry_data::game_event::ITEM_INTERACT_FINISH,
+                pos,
+                player.sneaking,
+                player.cause(),
+            );
             let cost = self.reel(index, slot, hand_slot);
             self.entities.bobber_mut(slot).removed = true;
             self.damage_held_item(index, packet.hand == Hand::Off, cost);
@@ -97,6 +111,13 @@ impl Game {
         player.bobber = std::num::NonZeroI32::new(hook.id);
         self.next_entity_id += 1;
         self.entities.add_bobber(hook);
+        self.world.caused_event(
+            &self.rules,
+            glowberry_data::game_event::ITEM_INTERACT_START,
+            pos,
+            player.sneaking,
+            player.cause(),
+        );
         self.entity_sound("minecraft:entity.fishing_bobber.throw", pos, 0.5, pitch);
     }
 
@@ -129,10 +150,17 @@ impl Game {
             let stacks = loot::catch(
                 &mut self.world,
                 player.inventory.slot(hand_slot),
-                hook.luck + player.effects.luck(),
+                hook.luck + player.luck(),
                 hook.open,
                 biome,
-            );
+                Stage::when(|| {
+                    let cast = Cast::around(&self.players, &self.entities);
+                    Stage::new(cast.by(Who::Slot(&self.entities, slot)))
+                        .at(pos)
+                        .with(player.inventory.slot(hand_slot))
+                }),
+            )
+            .unwrap_or_else(loot::Stock::take);
             let distance = length_squared([x - pos[0], y - pos[1], z - pos[2]]).sqrt();
             pull[1] += 0.08 * distance.sqrt();
             for stack in stacks {
@@ -178,6 +206,10 @@ impl Game {
         else {
             return 0;
         };
+        if slot.pool() == crate::entity::STANDS {
+            self.entities.stand_mut(slot).push(pull);
+            return 5;
+        }
         let (velocity, cost) = if slot.is_mob() {
             let mob = self.entities.mob_mut(slot);
             mob.sync.mark_urgent();
@@ -186,8 +218,13 @@ impl Game {
             let item = self.entities.item_mut(slot);
             item.sync.urgent = true;
             (&mut item.vel, 3)
+        } else if slot.pool() == crate::entity::FRAMES {
+            (&mut self.entities.frame_mut(slot).velocity, 5)
+        } else if slot.pool() == crate::entity::PAINTINGS {
+            (&mut self.entities.painting_mut(slot).velocity, 5)
         } else {
-            return 0;
+            // The rod wears even if what it caught stays put.
+            return if slot.is_fixture() { 5 } else { 0 };
         };
         for (speed, delta) in velocity.iter_mut().zip(pull) {
             *speed += delta;
@@ -221,26 +258,61 @@ impl Game {
             self.cut_line(owner);
             return;
         }
+        if hook.ticks == 0 {
+            self.shot_event(player.uuid.as_u128(), before);
+        }
+        let hook = self.entities.bobber(slot);
         if let Some(target) = hook.target() {
-            let body = self
+            let attach = |bounds: Aabb| {
+                std::array::from_fn(|i| {
+                    bounds.min[i] + (bounds.max[i] - bounds.min[i]) * if i == 1 { 0.8 } else { 0.5 }
+                })
+            };
+            let point = self
                 .entities
                 .by_id(target)
-                .and_then(|at| self.entities.bounds(at))
+                .and_then(|at| {
+                    let mut point = attach(self.entities.bounds(at)?);
+                    // Hanging entities use their nominal half-block height above the anchor.
+                    if matches!(at.pool(), crate::entity::FRAMES | crate::entity::PAINTINGS) {
+                        point[1] = self.entities.identity(at).2[1] + 0.4;
+                    }
+                    Some(point)
+                })
                 .or_else(|| {
                     self.players
                         .iter()
                         .find(|p| p.entity_id == target && hookable(p))
-                        .map(Player::hitbox)
+                        .map(|player| attach(player.hitbox()))
                 });
-            self.entities.bobber_mut(slot).follow(body);
+            self.entities.bobber_mut(slot).follow(point);
         } else {
             let at = block_at(before);
             let above = BlockPos::new(at.x, at.y + 1, at.z);
-            let target = if hook.flying() {
-                self.hook_target(hook)
-            } else {
-                None
-            };
+            // Water catches the hook before anything it might touch.
+            let (mut target, mut landing) =
+                if hook.flying() && !self.world.block(at).data().fluid.is_water() {
+                    self.hook_target(hook)
+                } else {
+                    (None, None)
+                };
+            let deflector = target
+                .and_then(|id| self.entities.by_id(id))
+                .filter(|slot| slot.is_mob())
+                .map(Living::Mob)
+                .filter(|&mob| self.deflects(mob));
+            if deflector.is_some() {
+                (target, landing) = (None, None);
+                self.entities.bobber_mut(slot).bounce();
+            }
+            if let Some(Landing::Block(_, fraction)) = &landing {
+                // Even a hook already touching the face travels a thousandth
+                // of its path for the squared distance used as its speed.
+                let fraction = fraction.max(0.001);
+                let velocity = &mut self.entities.bobber_mut(slot).velocity;
+                let scale = length_squared(*velocity).sqrt() * fraction * fraction;
+                *velocity = velocity.map(|v| v * scale);
+            }
             let rain = self.world.rains_at(above)
                 && self.world.precipitation_at_surface(at) == Some(Precipitation::Rain);
             let sky = self.world.sees_sky(above);
@@ -251,8 +323,25 @@ impl Game {
             {
                 self.fishing_ripple(id, before, ripple);
             }
+            if let Some(landing) = landing {
+                let (at, struck) = match landing {
+                    Landing::Body(point) => (point, None),
+                    Landing::Block(pos, _) => (centre(pos), Some(self.world.block(pos))),
+                };
+                let event = glowberry_data::game_event::PROJECTILE_LAND;
+                self.world.game_event(&self.rules, event, at, false, struck);
+            }
+            if let Some(mob) = deflector {
+                self.deflect_sound(mob);
+                let motion = encode(&play::SetEntityMotion {
+                    entity_id: id,
+                    velocity: self.entities.bobber(slot).velocity,
+                });
+                self.broadcast_entity(id, motion);
+            }
         }
         self.entities.refile(slot, before);
+        self.body_came_down(slot, before, self.entities.bobber(slot).grounded());
         let hook = self.entities.bobber(slot);
         if old != (hook.target(), hook.biting()) {
             self.broadcast_entity(id, metadata(hook));
@@ -260,15 +349,21 @@ impl Game {
     }
 
     /// Clip against blocks first, then pick the closest body along the remaining segment.
-    fn hook_target(&self, hook: &Bobber) -> Option<i32> {
+    /// The second value is where anyone listening hears it land, and on which block.
+    fn hook_target(&self, hook: &Bobber) -> (Option<i32>, Option<Landing>) {
         let end = std::array::from_fn(|i| hook.pos[i] + hook.velocity[i]);
         let ray = Ray::between(hook.pos, end);
-        let mut stop = ray.collision(&self.world).map_or(1.0, |(_, t)| t);
-        let mut result = None;
+        // One that has come to rest touches what it lies on without landing again.
+        let wall = (hook.velocity != [0.0; 3])
+            .then(|| ray.collision_face(&self.world))
+            .flatten();
+        let mut stop = wall.map_or(1.0, |(_, _, t)| t);
+        let landing = wall.map(|(at, _, fraction)| Landing::Block(at, fraction));
+        let mut result = (None, landing);
         // The third flight tick is the first with extra reach. Only completed ticks count here.
         let margin = f64::from((f32::from(hook.ticks.saturating_sub(1)) / 20.0).min(0.3));
         let mut consider = |id: i32, bounds: Aabb| {
-            if id == hook.owner {
+            if id == hook.owner && !hook.returning {
                 return;
             }
             let area = Aabb {
@@ -279,7 +374,7 @@ impl Game {
                 && t <= stop
             {
                 stop = t;
-                result = Some(id);
+                result = (Some(id), Some(Landing::Body(ray.point(t))));
             }
         };
         for player in self.players.iter().filter(|p| hookable(p)) {
@@ -290,7 +385,10 @@ impl Game {
             max: std::array::from_fn(|i| hook.pos[i].max(end[i]) + 1.0),
         };
         self.entities.visit_sections(&area, |slot| {
-            if (slot.is_mob() || slot.pool() == ITEMS)
+            if (slot.is_mob()
+                || slot.pool() == ITEMS
+                || slot.is_fixture()
+                || slot.pool() == crate::entity::STANDS && !self.entities.intangible(slot))
                 && let Some(bounds) = self.entities.bounds(slot)
             {
                 consider(self.entities.identity(slot).0, bounds);
@@ -375,12 +473,6 @@ impl Game {
 
 fn hookable(player: &Player) -> bool {
     !player.vitals.is_dead() && player.game_mode != GameMode::Spectator
-}
-
-pub(super) fn visible(hook: &Bobber, player: &Player, range: f64) -> bool {
-    let [x, _, z] = hook.pos;
-    let [px, _, pz] = player.position;
-    !hook.removed && (x - px).abs() <= range.min(64.0) && (z - pz).abs() <= range.min(64.0)
 }
 
 fn metadata(hook: &Bobber) -> Bytes {

@@ -1,4 +1,5 @@
 use crate::net::{OutboundReceiver, play_channel};
+use crate::world::wait::Wait;
 use glowberry_data::{
     ItemId, block,
     packets::play::clientbound,
@@ -18,7 +19,7 @@ use crate::{
     game::{
         Game,
         effects::Living,
-        entity_chunks::tests::{TestWorld, join_probe, load, open_game},
+        entity_chunks::tests::{TestWorld, join_probe, load, open_game, open_game_on_threads},
     },
     rng::Rng,
     world::chunk::ChunkPos,
@@ -31,8 +32,12 @@ const SPARE: BlockPos = BlockPos::new(9, -60, 9);
 const JOB_SITE: BlockPos = BlockPos::new(7, -60, 6);
 
 fn village() -> (TestWorld, Game) {
+    village_in(open_game)
+}
+
+fn village_in(open: fn(&std::path::Path) -> Game) -> (TestWorld, Game) {
     let dir = TestWorld(std::env::temp_dir().join(format!("glowberry-village-{}", Uuid::new_v4())));
-    let mut game = open_game(&dir.0);
+    let mut game = open(&dir.0);
     load(&mut game, CHUNK);
     game.world.set_day_time(1000);
     game.rng = Rng::seeded(42);
@@ -76,6 +81,36 @@ fn bed(game: &mut Game, head: BlockPos, occupied: bool) {
         BlockPos::new(head.x, head.y, head.z - 1),
         state.with(PART, Part::Foot).unwrap(),
     );
+}
+
+#[test]
+fn a_displaced_sleeper_walks_home_asleep_only_if_the_bed_was_occupied() {
+    for occupied in [true, false] {
+        let (_dir, mut game) = village();
+        game.world.set_day_time(18000);
+        bed(&mut game, SPARE, occupied);
+        let nbt = Compound::new().with("sleeping_pos", vec![SPARE.x, SPARE.y, SPARE.z]);
+        let slot = game
+            .summon("minecraft:villager", [9.5, -59.4375, 9.5], nbt)
+            .unwrap();
+        game.entities
+            .mob_mut(slot)
+            .villager_mut()
+            .unwrap()
+            .memories
+            .home = Some(place(SPARE));
+        game.tick_entities();
+        move_to(&mut game, slot, [13.5, -60., 9.5]);
+        for _ in 0..10 {
+            game.tick_entities();
+        }
+        let mob = game.entities.mob(slot);
+        assert_eq!(mob.villager().unwrap().sleeping, occupied.then_some(SPARE));
+        assert_eq!(game.world.block(SPARE).get(OCCUPIED), Some(occupied));
+        if occupied {
+            assert!((11.5..13.5).contains(&mob.pos[0]), "{:?}", mob.pos);
+        }
+    }
 }
 
 fn move_to(game: &mut Game, slot: Slot, pos: [f64; 3]) {
@@ -194,6 +229,28 @@ fn restock_updates_the_open_trade_screen_after_refills_and_missed_work() {
             }
         }
         assert_eq!(updates, [menu_id]);
+    }
+}
+
+#[test]
+fn summoned_villagers_need_explicit_pickup_for_bread() {
+    for (tag, expected) in [
+        (None, false),
+        (Some(Compound::new()), false),
+        (Some(Compound::new().with("CanPickUpLoot", true)), true),
+    ] {
+        let (_dir, mut game) = village();
+        let _rx = observe(&mut game);
+        let slot = game
+            .summon_command("minecraft:villager", FIRST, tag)
+            .unwrap();
+        game.spawn_item(FIRST, [0.; 3], bread(2), 0, None);
+        entity_tick(&mut game);
+        let mob = game.entities.mob(slot);
+        assert_eq!(
+            mob.villager().unwrap().inventory.food_points() > 0,
+            expected
+        );
     }
 }
 
@@ -321,6 +378,35 @@ fn entity_tick(game: &mut Game) {
     game.ticks += 1;
     game.tick_entities();
     game.sync_entities();
+}
+
+#[test]
+fn a_lone_villager_refreshes_golem_memory_until_the_golem_leaves() {
+    let (_dir, mut game) = village();
+    let _rx = observe(&mut game);
+    let villager = summon(&mut game, FIRST, 0);
+    let golem = game
+        .summon(
+            "minecraft:iron_golem",
+            [12., -60., 6.5],
+            Compound::new().with("NoAI", 1i8),
+        )
+        .unwrap();
+    game.world.set_block(JOB_SITE, block::STONE);
+    for _ in 0..400 {
+        entity_tick(&mut game);
+    }
+    let remaining = game.entities.mob(villager).golem_memory();
+    assert!((401..=600).contains(&remaining));
+    for _ in 0..200 {
+        entity_tick(&mut game);
+    }
+    assert_eq!(game.entities.mob(villager).golem_memory(), remaining);
+    game.entities.discard(golem);
+    for _ in 0..remaining {
+        entity_tick(&mut game);
+    }
+    assert_eq!(game.entities.mob(villager).golem_memory(), 0);
 }
 
 fn parents(game: &mut Game) -> [Slot; 2] {
@@ -489,15 +575,11 @@ fn maps_match_vanilla_sequences() {
 }
 
 fn finish_draws(game: &mut Game) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let mut wait = Wait::new("a map search");
     while !game.trade_draws.is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "waiting for map search"
-        );
+        wait.on_world(&game.world);
         game.world.tick();
         game.finish_map_trades();
-        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
@@ -551,6 +633,7 @@ fn compare_offers(variable: &str, seed: i64, cartographer: Option<&str>, expecte
                     trader,
                     JOB_SITE,
                     level,
+                    None,
                 );
                 finish_draws(&mut game);
                 let name = format!("{job}-{level}-{draw}");
@@ -630,7 +713,8 @@ fn restock_generates_missing_offers_before_applying_demand() {
                 &mut game.trade_draws,
                 trader,
                 JOB_SITE,
-                v.level
+                v.level,
+                None
             )),
             missed > 0
         );
@@ -733,7 +817,7 @@ fn a_cartographer_opens_one_complete_menu_when_the_search_finishes() {
 
 #[test]
 fn a_loading_destination_does_not_block_another_trade_sequence() {
-    let (_dir, mut game) = village();
+    let (_dir, mut game) = village_in(open_game_on_threads);
     let destination = ChunkPos { x: 9, z: 11 };
     assert!(game.world.chunk(destination).is_none());
     let first = summon(&mut game, FIRST, 0);
@@ -752,10 +836,12 @@ fn a_loading_destination_does_not_block_another_trade_sequence() {
             trader,
             JOB_SITE,
             level,
+            None,
         );
     }
-    // Hold back chunk installation. The mansion search can still finish.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    // Hold back chunk installation. The mansion search can still finish on
+    // the worldgen threads.
+    let wait = Wait::new("the mansion search");
     while game
         .entities
         .mob(second)
@@ -768,9 +854,8 @@ fn a_loading_destination_does_not_block_another_trade_sequence() {
             .iter()
             .any(|draw| draw.load_view().is_some())
     {
-        assert!(std::time::Instant::now() < deadline);
+        wait.on_thread();
         game.finish_map_trades();
-        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(
         game.entities
@@ -798,6 +883,150 @@ fn a_loading_destination_does_not_block_another_trade_sequence() {
             .len(),
         2
     );
+}
+
+const MAP_TRADES: &str = "minecraft:trade_set/cartographer/level_2";
+
+/// A cartographer whose offers wait for a map search.
+fn searching(game: &mut Game) -> Slot {
+    let queued = game.trade_draws.len();
+    let slot = summon(game, FIRST, 0);
+    let mob = game.entities.mob_mut(slot);
+    let trader = mob.id;
+    let v = mob.villager_mut().unwrap();
+    v.set_profession("minecraft:cartographer");
+    v.finalized = false;
+    v.settle_kind("minecraft:desert");
+    v.level = 2;
+    v.add_level_offers(
+        &mut game.world,
+        &mut game.trade_draws,
+        trader,
+        JOB_SITE,
+        2,
+        None,
+    );
+    assert_eq!(game.trade_draws.len(), queued + 1);
+    slot
+}
+
+/// Every sequence there is and where it stands.
+fn standing(game: &Game) -> Vec<(String, [i64; 2])> {
+    let mut all: Vec<_> = game
+        .world
+        .sequences()
+        .map(|id| (id.to_owned(), game.world.sequence(id).state()))
+        .collect();
+    all.sort();
+    all
+}
+
+#[test]
+fn closing_the_nether_releases_a_queued_trade_without_spending_its_roll() {
+    use crate::world::Dimension;
+
+    let (_dir, mut game) = village();
+    let before = game.world.sequence(MAP_TRADES).state();
+    let first = searching(&mut game);
+    // Only the overworld searches, but the Nether shares its sequence.
+    game.enter(Dimension::Nether);
+    game.world.add_test_chunk(CHUNK, 0);
+    game.world
+        .set_block(BlockPos::new(6, 63, 6), block::BEDROCK);
+    let waiting = searching(&mut game);
+    move_to(&mut game, waiting, [6.5, 64., 6.5]);
+    game.unload_chunks();
+    game.world.tick();
+    game.enter(Dimension::Overworld);
+    let last = searching(&mut game);
+    game.close_dimensions_empty_for(0);
+    assert!(!game.is_open(Dimension::Nether));
+    assert_eq!(game.world.sequence(MAP_TRADES).state(), before);
+    finish_draws(&mut game);
+    for slot in [first, last] {
+        let v = game.entities.mob(slot).villager().unwrap();
+        assert_eq!(v.offers.as_ref().unwrap().len(), 2);
+    }
+
+    // The same two trades without the interruption must leave the same roll.
+    let (_dir, mut uninterrupted) = village();
+    searching(&mut uninterrupted);
+    searching(&mut uninterrupted);
+    finish_draws(&mut uninterrupted);
+    let after = uninterrupted.world.sequence(MAP_TRADES).state();
+    assert_eq!(game.world.sequence(MAP_TRADES).state(), after);
+
+    let _packets = join_probe(&mut game, SECOND);
+    game.change_dimension(0, Dimension::Nether, [8., 64., 6.5], None, false);
+    load(&mut game, CHUNK);
+    let slot = game.entities.mob_slots().next().unwrap();
+    assert!(game.entities.mob(slot).villager().unwrap().offers.is_none());
+    assert!(game.use_villager(0, slot, true));
+    assert!(game.players[0].open_container.is_some());
+    let resumed = game.world.sequence(MAP_TRADES).state();
+    assert_ne!(resumed, after);
+    game.close_open_container(0, false);
+    assert!(game.use_villager(0, slot, true));
+    assert_eq!(game.world.sequence(MAP_TRADES).state(), resumed);
+}
+
+#[test]
+fn a_finished_search_undoes_no_draw_or_reset() {
+    let (_dir, mut game) = village();
+    for (command, stands) in [
+        (
+            "random reset minecraft:trade_set/cartographer/level_2 12345",
+            true,
+        ),
+        // Back to where it already was.
+        (
+            "random reset minecraft:trade_set/cartographer/level_2",
+            true,
+        ),
+        (
+            "random value 1..100 minecraft:trade_set/cartographer/level_2",
+            true,
+        ),
+        ("random reset *", true),
+        ("random value 1..100 other:one", false),
+    ] {
+        crate::game::commands::console(&mut game, "random reset * 0");
+        let slot = searching(&mut game);
+        crate::game::commands::console(&mut game, command);
+        let before = standing(&game);
+        finish_draws(&mut game);
+        let villager = game.entities.mob(slot).villager().unwrap();
+        assert_eq!(villager.offers.as_ref().unwrap().len(), 2, "{command}");
+        let mut after = standing(&game);
+        assert_eq!(after == before, stands, "{command}");
+        after.retain(|(id, _)| id != MAP_TRADES);
+        assert!(after.iter().all(|other| before.contains(other)));
+        game.entities.remove_where(|_, current| current == slot);
+    }
+}
+
+#[test]
+fn a_reset_during_a_search_is_saved_and_the_trade_starts_over_from_it() {
+    let (dir, mut game) = village();
+    let slot = searching(&mut game);
+    let command = format!("random reset {MAP_TRADES} 12345");
+    crate::game::commands::console(&mut game, &command);
+    let reset = game.world.sequence(MAP_TRADES).state();
+    assert!(game.entities.mob(slot).villager().unwrap().offers.is_none());
+    game.save_and_flush();
+    game.shutdown_entities();
+    game.world.shutdown();
+
+    let mut game = open_game(&dir.0);
+    load(&mut game, CHUNK);
+    assert_eq!(game.world.sequence(MAP_TRADES).state(), reset);
+    let _packets = join_probe(&mut game, SECOND);
+    let slot = game.entities.mob_slots().next().unwrap();
+    assert!(game.use_villager(0, slot, true));
+    finish_draws(&mut game);
+    let villager = game.entities.mob(slot).villager().unwrap();
+    assert_eq!(villager.offers.as_ref().unwrap().len(), 2);
+    assert_ne!(game.world.sequence(MAP_TRADES).state(), reset);
 }
 
 #[test]

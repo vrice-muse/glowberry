@@ -5,7 +5,7 @@ use glowberry_data::{Aabb, ItemId};
 use super::*;
 use crate::entity::{
     intersects,
-    mob::{BABY_AGE, BREEDING_COOLDOWN},
+    mob::{BREEDING_COOLDOWN, Eggs},
 };
 use vanilla::companions::{Companion, sitting};
 
@@ -15,7 +15,12 @@ const COURTSHIP_UPDATES: u8 = 30;
 
 fn compatible(entities: &Entities, a: Slot, b: Slot, courting: bool) -> bool {
     if a.pool() == b.pool() {
-        return true;
+        // Wild wolves accept meat and show hearts, but only tame pairs mate.
+        return !courting
+            || entities.mob(a).ty.hooks.companion() != Some(Companion::Wolf)
+            || [a, b]
+                .into_iter()
+                .all(|s| vanilla::companions::owner(entities.mob(s)).is_some());
     }
     if !courting || !b.is_mob() {
         return false;
@@ -33,35 +38,60 @@ fn compatible(entities: &Entities, a: Slot, b: Slot, courting: bool) -> bool {
 }
 
 impl Game {
-    pub(super) fn feed_mob(&mut self, player: usize, slot: Slot, off_hand: bool, item: ItemId) {
+    /// Whether it took the food.
+    pub(super) fn feed_mob(
+        &mut self,
+        player: usize,
+        slot: Slot,
+        off_hand: bool,
+        item: ItemId,
+    ) -> bool {
         let mob = self.entities.mob_mut(slot);
-        if matches!(
-            mob.ty.hooks.companion(),
-            Some(Companion::Cat | Companion::Wolf)
-        ) && vanilla::companions::owner(mob).is_none()
+        if mob.ty.hooks.companion() == Some(Companion::Cat)
+            && vanilla::companions::owner(mob).is_none()
+            || mob.ty.riding.swims() && mob.age >= 0 && !vanilla::mounts::tame(mob)
         {
-            return;
+            return false;
         }
-        let Some(breeding) = &mob.ty.breeding else {
-            return;
-        };
-        if !mob.ty.is_food(item) || nether::hoglin_pacified(mob) {
-            return;
+        let breeding = mob.ty.breeding.as_ref();
+        if breeding.is_none() && mob.ty.hooks.swimmer.is_some() {
+            return self.feed_larva(player, slot, off_hand, item);
         }
-        let in_love = mob.age == 0 && mob.goals.in_love() <= 0;
+        if !mob.ty.is_food(item)
+            || nether::hoglin_pacified(mob)
+            || mob
+                .ty
+                .hooks
+                .refuses_food
+                .is_some_and(|refuses| refuses(mob))
+        {
+            return false;
+        }
+        let in_love = breeding.is_some() && mob.age == 0 && mob.goals.in_love() <= 0;
+        if in_love
+            && mob.ty.hooks.clutch.is_some_and(|clutch| match clutch.eggs {
+                Eggs::Carried { laden, .. } => laden(mob),
+                Eggs::Dropped { .. } => false,
+            })
+        {
+            return false;
+        }
         if in_love {
             mob.goals.set_in_love(LOVE_TICKS);
             saved::record_love_cause(mob, self.players[player].uuid);
         } else if mob.can_grow() {
             mob.feed_baby();
         } else {
-            return;
+            return false;
         }
-        let (id, pos) = (mob.id, mob.pos);
+        let (id, pos, hooks) = (mob.id, mob.pos, &mob.ty.hooks);
         let sound = breeding
-            .eating_sound
+            .and_then(|breeding| breeding.eating_sound)
             .filter(|_| !mob.flags.silent())
-            .map(|play| play(mob));
+            .map(|play| {
+                let own = || Noise::from(play(mob));
+                mob.pack_voice("eat_sound").unwrap_or_else(own)
+            });
         self.players[player].statistics.used(item);
         let food = ItemStack::new(item, 1, None);
         self.trigger(
@@ -73,25 +103,39 @@ impl Game {
                 ..Default::default()
             },
         );
-        let player = &mut self.players[player];
-        if player.game_mode != GameMode::Creative {
-            if item.name() == "minecraft:tropical_fish_bucket" {
-                let hand = if off_hand { Hand::Off } else { Hand::Main };
-                let slot = super::super::bows::hand_slot(player, hand);
-                player
-                    .inventory
-                    .set_slot(slot, loot::farm_stack("water_bucket", 1));
-            } else {
-                player.inventory.consume(off_hand, 1);
-            }
-        }
+        self.spend_food(player, off_hand, item);
         if in_love {
             self.mob_hearts(id);
         }
         if let Some(sound) = sound {
-            let pitch =
-                (self.rng.next_f32() - self.rng.next_f32()) * 0.2 + if in_love { 1.0 } else { 1.5 };
-            self.entity_sound(sound, pos, 1.0, pitch);
+            let voice = if in_love { 1.0 } else { 1.5 };
+            let pitch = |rng: &mut crate::rng::Rng| (rng.next_f32() - rng.next_f32()) * 0.2 + voice;
+            if hooks.double_bite {
+                for _ in 0..2 {
+                    let pitch = pitch(&mut self.rng);
+                    self.attached_sound(slot, sound.name, 6, pitch, None);
+                }
+            } else {
+                let pitch = pitch(&mut self.rng);
+                self.entity_sound(sound, pos, hooks.eating_volume, pitch);
+            }
+        }
+        true
+    }
+
+    /// A bucketed fish leaves its water behind.
+    pub(super) fn spend_food(&mut self, player: usize, off_hand: bool, item: ItemId) {
+        let player = &mut self.players[player];
+        if player.game_mode == GameMode::Creative {
+            return;
+        }
+        if tags::item::NAUTILUS_BUCKET_FOOD.contains(item.0) {
+            let hand = if off_hand { Hand::Off } else { Hand::Main };
+            let slot = super::super::bows::hand_slot(player, hand);
+            let water = loot::farm_stack("water_bucket", 1);
+            player.inventory.set_slot(slot, water);
+        } else {
+            player.inventory.consume(off_hand, 1);
         }
     }
 
@@ -106,6 +150,10 @@ impl Game {
     }
 
     pub(super) fn send_growth_particle(&mut self, slot: Slot) {
+        self.growth_particle(slot, "minecraft:happy_villager");
+    }
+
+    pub(super) fn growth_particle(&mut self, slot: Slot, particle: &str) {
         let mob = self.entities.mob(slot);
         let [width, height, _] = mob.dimensions();
         let [x, y, z] = mob.pos;
@@ -122,7 +170,7 @@ impl Game {
         {
             let body = packet.get_or_insert_with(|| {
                 let id = StaticRegistry::get("minecraft:particle_type")
-                    .and_then(|registry| registry.id_of("minecraft:happy_villager"))
+                    .and_then(|registry| registry.id_of(particle))
                     .expect("vanilla growth particle");
                 encode(&play::LevelParticles {
                     particle_id: id as i32,
@@ -172,12 +220,17 @@ impl Game {
                 .then(|| self.nearest_animal(slot, courting))
                 .flatten()
         });
+        let asks = other.is_some() && courting && current.is_none();
+        let ready = self.entities.mob(slot).ty.hooks.ready_to_breed;
+        let unready = asks && ready.is_some_and(|ready| !ready(self, slot));
+        let other = other.filter(|_| !unready);
         let Some(other) = other else {
             let mob = self.entities.mob_mut(slot);
             mob.goal_target = 0;
             mob.goals.set_courtship_ticks(0);
             return None;
         };
+        let mob = self.entities.mob(slot);
         let animal = self.entities.mob(other);
         let target = Target {
             feet: animal.pos,
@@ -197,7 +250,12 @@ impl Game {
         if courting && update {
             mob.goals
                 .set_courtship_ticks(mob.goals.courtship_ticks() + 1);
-            if mob.goals.courtship_ticks() >= COURTSHIP_UPDATES && distance < 9.0 {
+            // Only one of a pair that carries its eggs asks. Either can drop one.
+            let ready = mob.ty.hooks.clutch.is_none_or(|clutch| {
+                (mob.id < other_id || matches!(clutch.eggs, Eggs::Dropped { .. }))
+                    && (clutch.ready)(mob.goals.courtship_ticks(), &mut self.rng)
+            });
+            if mob.goals.courtship_ticks() >= COURTSHIP_UPDATES && distance < 9.0 && ready {
                 self.breed_animals(slot, other);
             }
         }
@@ -246,7 +304,7 @@ impl Game {
     fn breed_animals(&mut self, first: Slot, second: Slot) {
         let parent = self.entities.mob(first);
         let mate = self.entities.mob(second);
-        let (pos, id) = (parent.pos, parent.id);
+        let (pos, id, clutch) = (parent.pos, parent.id, parent.ty.hooks.clutch);
         let registry = self.world.mob_registry();
         let child_type = if parent
             .ty
@@ -284,7 +342,7 @@ impl Game {
                 "minecraft:bred_animals",
                 crate::game::advancements::Event {
                     parents: Some([first, second]),
-                    entity: Some(child.type_id.name()),
+                    entity: clutch.is_none().then(|| child.type_id.name()),
                     ..Default::default()
                 },
             );
@@ -296,6 +354,9 @@ impl Game {
         }
 
         self.mob_hearts(id);
+        if clutch.is_none() {
+            self.add_bred_mob(child);
+        }
         // Breeding spawns one ordinary, unowned orb, even for values like 5 XP.
         if self
             .world
@@ -305,11 +366,33 @@ impl Game {
             let points = 1 + self.rng.below(7) as i32;
             self.add_experience_orb(pos, points);
         }
-        self.add_bred_mob(child);
+        let Some(clutch) = clutch else {
+            return;
+        };
+        match clutch.eggs {
+            Eggs::Carried { conceive, .. } => {
+                let carrier = if self.rng.below(2) == 0 {
+                    first
+                } else {
+                    second
+                };
+                conceive(self.entities.mob_mut(carrier));
+            }
+            Eggs::Dropped { item, sound } => {
+                if let Some(item) = ItemId::from_name(item) {
+                    self.mob_drop(pos, ItemStack::new(item, 1, None));
+                }
+                let pitch = (self.rng.next_f32() - self.rng.next_f32()) * 0.2 + 0.5;
+                self.entity_sound(sound, pos, 1., pitch);
+            }
+        }
     }
 
     pub(in crate::game) fn add_bred_mob(&mut self, mut child: Mob) {
-        child.set_age(BABY_AGE);
+        if let Some(born) = child.ty.hooks.born {
+            born(&mut child);
+        }
+        child.set_age(child.ty.hooks.baby_age);
         child.id = self.next_entity_id;
         self.next_entity_id += 1;
         self.entities.add_mob(child, self.world.mob_registry());

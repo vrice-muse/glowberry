@@ -12,9 +12,11 @@ use glowberry_protocol::{
 use uuid::Uuid;
 
 use super::{
-    Game, Player,
+    Game,
     explosion::{Explosion, Interaction, Source},
-    items::position_sync,
+    items::MIN_MOVE_SQ,
+    mobs::distance_squared,
+    riding::PositionUpdate,
 };
 use crate::{
     entity::{
@@ -73,6 +75,7 @@ impl Game {
         }
         let spent = self.entities.tnt_mut(slot).advance(&self.world);
         self.entities.refile(slot, before);
+        self.body_came_down(slot, before, self.entities.tnt(slot).on_ground);
         if !spent {
             return;
         }
@@ -91,32 +94,43 @@ impl Game {
                 silent: false,
             }),
         };
+        self.release_root(slot);
         self.explode(blast);
     }
 
-    pub(super) fn sync_tnt(&self, slot: Slot, has_viewers: bool) {
-        let entity = self.entities.tnt(slot);
-        // Clients run the same fall and count the fuse down themselves.
-        if has_viewers && !entity.removed && entity.fuse % 10 == 0 {
-            self.broadcast_entity(
-                entity.id,
-                position_sync(entity.id, entity.pos, entity.rotation, entity.on_ground),
-            );
-            self.broadcast_entity(
-                entity.id,
-                encode(&play::SetEntityMotion {
-                    entity_id: entity.id,
-                    velocity: entity.velocity,
-                }),
-            );
+    /// Viewers hear where it is every tick, and all of it once it lands.
+    /// Their clients only count the fuse down.
+    pub(super) fn sync_tnt(&mut self, slot: Slot, has_viewers: bool) {
+        let entity = self.entities.tnt_mut(slot);
+        if entity.removed {
+            return;
+        }
+        if !has_viewers {
+            // Whoever turns up next is told where it is by then.
+            entity.sync.base = entity.pos;
+            entity.sync.velocity = entity.velocity;
+            return;
+        }
+        let update = if entity.on_ground {
+            PositionUpdate::Absolute
+        } else if distance_squared(entity.pos, entity.sync.base) >= MIN_MOVE_SQ {
+            PositionUpdate::Relative
+        } else {
+            PositionUpdate::Skip
+        };
+        let id = entity.id;
+        let packets = entity.sync.movement(
+            id,
+            entity.pos,
+            entity.velocity,
+            entity.rotation,
+            entity.on_ground,
+            update,
+        );
+        for packet in packets {
+            self.broadcast_entity(id, packet);
         }
     }
-}
-
-pub(super) fn visible(entity: &PrimedTnt, player: &Player, range: f64) -> bool {
-    let [x, _, z] = entity.pos;
-    let [px, _, pz] = player.position;
-    !entity.removed && (x - px).abs() <= range.min(160.0) && (z - pz).abs() <= range.min(160.0)
 }
 
 pub(super) fn pairing(entity: &PrimedTnt) -> [Bytes; 2] {
@@ -124,7 +138,7 @@ pub(super) fn pairing(entity: &PrimedTnt) -> [Bytes; 2] {
         entity_id: entity.id,
         uuid: Uuid::from_u128(entity.uuid),
         kind: i32::from(EntityTypeId::from_name(tnt::NAME).unwrap().0),
-        position: entity.pos,
+        position: entity.sync.base,
         yaw: entity.rotation[0],
         pitch: entity.rotation[1],
         head_yaw: 0.0,

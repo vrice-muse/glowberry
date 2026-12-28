@@ -51,10 +51,8 @@ struct Reacting {
     fences: Blocks,
     walls: Blocks,
     leaves: Blocks,
-    logs: Blocks,
     doors: Blocks,
     vegetation_support: Blocks,
-    falling: [BlockId; 8],
     /// What turns the water above it into a column of bubbles.
     bubbling: [BlockId; 2],
 }
@@ -66,32 +64,15 @@ fn reacting() -> &'static Reacting {
         fences: Blocks::tag("minecraft:wooden_fences"),
         walls: Blocks::tag("minecraft:walls"),
         leaves: Blocks::tag("minecraft:leaves"),
-        logs: Blocks::tag("minecraft:logs"),
         doors: Blocks::tag("minecraft:doors"),
         vegetation_support: Blocks::tag("minecraft:supports_vegetation"),
-        falling: [
-            block::SAND,
-            block::RED_SAND,
-            block::GRAVEL,
-            block::SUSPICIOUS_SAND,
-            block::SUSPICIOUS_GRAVEL,
-            block::ANVIL,
-            block::CHIPPED_ANVIL,
-            block::DAMAGED_ANVIL,
-        ]
-        .map(BlockState::block),
         bubbling: [block::MAGMA_BLOCK, block::SOUL_SAND].map(BlockState::block),
     })
 }
 
 /// Dry walls can refresh after the vegetation around them has been placed.
-pub(crate) fn dry_wall(state: BlockState) -> bool {
+pub fn dry_wall(state: BlockState) -> bool {
     state.data().fluid.is_empty() && reacting().walls.contains(state)
-}
-
-/// Leaves grown by a later decoration step can cover a template's wall.
-pub fn wall_under_foliage(state: BlockState, above: impl FnOnce() -> BlockState) -> bool {
-    dry_wall(state) && reacting().leaves.contains(above())
 }
 
 fn beside([x, y, z]: [i32; 3], side: Direction) -> [i32; 3] {
@@ -164,12 +145,26 @@ pub fn updated(
         if side == facing.opposite() && !supports_on(neighbour, facing) {
             return block::AIR;
         }
+    } else if sideways && glowberry_data::tags::block::BANNERS.contains(block.0) {
+        // A city banner on a chunk edge may arrive before its support.
+        if state.get_str("facing") == Some(side.opposite().name())
+            && !glowberry_features::block::is_solid(neighbour)
+        {
+            return block::AIR;
+        }
     } else if block == block::WHEAT.block() {
         if world.light_level(pos) < 8 || world.block(x, y - 1, z).block() != block::FARMLAND.block()
         {
             return block::AIR;
         }
-    } else if block == block::BROWN_MUSHROOM.block() || block == block::RED_MUSHROOM.block() {
+    } else if [
+        block::BROWN_MUSHROOM,
+        block::RED_MUSHROOM,
+        block::LEAF_LITTER,
+    ]
+    .iter()
+    .any(|plant| block == plant.block())
+    {
         if !glowberry_features::survives(state, world, pos) {
             return block::AIR;
         }
@@ -236,7 +231,7 @@ pub fn updated(
         {
             world.schedule_block_tick(x, y, z, block);
         }
-    } else if reacting.falling.contains(&block) {
+    } else if glowberry_features::block::falling(block) {
         world.schedule_block_tick(x, y, z, block);
     } else if reacting.stairs.contains(state) {
         if sideways {
@@ -267,10 +262,9 @@ pub fn updated(
         let value = if walled { "true" } else { "false" };
         return state.with_str("in_wall", value).expect("a gate in a wall");
     } else if reacting.leaves.contains(state) {
-        // Leaves check how far they are from a log once a neighbour
-        // changes, unless that neighbour is the log they hang on.
-        let hung = reacting.logs.contains(neighbour) && state.get_str("distance") == Some("1");
-        if !hung {
+        if let Some(distance) = state.get(glowberry_data::property::DISTANCE)
+            && !glowberry_features::block::supports_leaf_distance(neighbour, distance)
+        {
             world.schedule_block_tick(x, y, z, block);
         }
     } else if reacting.doors.contains(state) {

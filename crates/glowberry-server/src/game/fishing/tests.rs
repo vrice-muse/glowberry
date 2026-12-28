@@ -17,6 +17,7 @@ const START: [f64; 3] = [8.5, 100.0, 4.5];
 fn fixture() -> (TestWorld, Game) {
     let dir = TestWorld(std::env::temp_dir().join(format!("glowberry-fish-{}", Uuid::new_v4())));
     let mut game = open_game(&dir.0);
+    crate::game::commands::console(&mut game, "gamerule spawn_mobs false");
     load(&mut game, ChunkPos { x: 0, z: 0 });
     join_probe(&mut game, START);
     let player = &mut game.players[0];
@@ -171,6 +172,9 @@ fn fishing_loot_matches_vanilla() {
 
 fn pond(game: &mut Game, shape: &str) {
     game.world.set_weather(0, 1200, shape == "rain", false);
+    for _ in 0..100 {
+        game.world.step_time_and_weather();
+    }
     for x in 0..16 {
         for z in 0..16 {
             for y in 98..=101 {
@@ -186,6 +190,56 @@ fn pond(game: &mut Game, shape: &str) {
             }
         }
     }
+    assert_eq!(
+        game.world.rains_at(BlockPos::new(8, 100, 9)),
+        shape == "rain"
+    );
+}
+
+fn towards_wall(game: &mut Game, gap: f64) -> Slot {
+    game.world.set_block(BlockPos::new(8, 99, 7), block::STONE);
+    for y in 100..=102 {
+        game.world.set_block(BlockPos::new(8, y, 8), block::STONE);
+    }
+    let slot = cast(game);
+    let hook = game.entities.bobber_mut(slot);
+    hook.pos = [8.5, 102., 8. - gap];
+    hook.velocity = [0.2, -0.15, 1.];
+    slot
+}
+
+#[test]
+fn a_hook_starting_on_the_face_only_creeps_forward() {
+    let (_dir, mut game) = fixture();
+    let slot = towards_wall(&mut game, 0.);
+    game.entities.bobber_mut(slot).pos[1] = 102.5;
+    game.tick_bobber(slot);
+    let hook = game.entities.bobber(slot);
+    assert!((hook.pos[2] - 8.000001030776406).abs() < 1e-12);
+    assert!((hook.velocity[2] - 9.483142938922397e-7).abs() < 1e-12);
+
+    // At a block boundary the floor stops the tiny slide as well.
+    let hook = game.entities.bobber_mut(slot);
+    hook.pos = [8.5, 102., 8.];
+    hook.velocity = [0.2, -0.15, 1.];
+    game.tick_bobber(slot);
+    let hook = game.entities.bobber(slot);
+    assert_eq!(hook.pos, [8.5, 102., 8.]);
+    assert_eq!(hook.velocity, [0.; 3]);
+    assert!(hook.grounded());
+}
+
+#[test]
+fn a_glancing_hook_slows_before_it_touches_the_wall() {
+    let (_dir, mut game) = fixture();
+    let slot = towards_wall(&mut game, 0.25);
+    game.tick_bobber(slot);
+    let hook = game.entities.bobber(slot);
+    assert!((hook.velocity[2] - 0.059269643368253556).abs() < 1e-10);
+    for tick in 2..=16 {
+        game.tick_bobber(slot);
+        assert_eq!(game.entities.bobber(slot).grounded(), tick == 16);
+    }
 }
 
 #[test]
@@ -197,6 +251,21 @@ fn fishing_casts_match_vanilla() {
     for row in trace.lines() {
         let f: Vec<_> = row.split_whitespace().collect();
         match f[0] {
+            "impact" => {
+                if f[2] == "1" {
+                    line = Some(towards_wall(&mut game, f[1].parse().unwrap()));
+                }
+                let slot = line.unwrap();
+                game.tick_bobber(slot);
+                let hook = game.entities.bobber(slot);
+                compare(hook.pos, &f[3..], row);
+                compare(hook.velocity, &f[6..], row);
+                assert_eq!(hook.grounded(), f[9] == "true", "{row}");
+                if f[2] == "16" {
+                    click(&mut game);
+                    game.sweep_entities();
+                }
+            }
             "aim" => {
                 let mut mean = [0.; 3];
                 for _ in 0..512 {

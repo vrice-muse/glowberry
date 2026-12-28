@@ -10,18 +10,16 @@ use glowberry_protocol::packets::{
     play::{self, EntityPose, GameMode, MovePlayer},
 };
 
-use super::{
-    Game, Player,
-    survival::{Stance, tool_damage},
-};
+use super::{Game, Player, kick, survival::Stance};
 use crate::{
-    block, enchantments,
+    block,
     entity::{
         intersects,
         mob::block_at,
         physics::{self, Terrain},
-        projectile::{length_squared, touches_fluid},
+        projectile::{length_squared, touches_fluid, touches_water},
     },
+    host::Instant,
     inventory,
     vitals::DamageKind,
     world::{
@@ -29,6 +27,17 @@ use crate::{
         chunk::{Chunk, ChunkPos},
     },
 };
+
+const INVALID_MOVEMENT: &str = "multiplayer.disconnect.invalid_player_movement";
+
+/// Speed and collision checks use the nearest position a client can report.
+pub(super) fn bounded_position([x, y, z]: [f64; 3]) -> [f64; 3] {
+    [
+        x.clamp(-3.0e7, 3.0e7),
+        y.clamp(-2.0e7, 2.0e7),
+        z.clamp(-3.0e7, 3.0e7),
+    ]
+}
 
 /// Most moves, including the support and clearance checks, stay in one chunk.
 struct Nearby<'a> {
@@ -57,6 +66,16 @@ impl<'a> Nearby<'a> {
     }
 
     fn unsupported(&self, bounds: Aabb) -> bool {
+        let mut below = bounds;
+        below.min[1] -= 0.6125;
+        if self
+            .world
+            .solid_bodies
+            .iter()
+            .any(|body| intersects(&body.bounds, &below))
+        {
+            return false;
+        }
         let mut lo = bounds.min.map(|v| (v - 0.0625).floor() as i32);
         lo[1] = (bounds.min[1] - 0.6125).floor() as i32;
         let hi = bounds.max.map(|v| (v + 0.0625).floor() as i32);
@@ -102,6 +121,18 @@ impl<'a> Nearby<'a> {
 }
 
 impl Terrain for Nearby<'_> {
+    fn seals_below(&self, state: BlockState) -> bool {
+        self.world.seals_below(state)
+    }
+
+    fn chunk_if_loaded(&self, pos: ChunkPos) -> Option<&Chunk> {
+        self.world.chunk_if_loaded(pos)
+    }
+
+    fn is_loaded(&self, pos: ChunkPos) -> bool {
+        self.world.is_loaded(pos)
+    }
+
     fn block(&self, pos: BlockPos) -> BlockState {
         if ChunkPos::of_block(pos) == self.centre
             && let Some(chunk) = self.chunk
@@ -152,6 +183,10 @@ impl Terrain for Nearby<'_> {
     fn shulker_lids(&self) -> &[(BlockPos, u8)] {
         self.world.shulker_lids()
     }
+
+    fn solid_bodies(&self) -> &[crate::world::SolidBody] {
+        &self.world.solid_bodies
+    }
 }
 
 #[derive(Default)]
@@ -169,10 +204,42 @@ const SWIMMING: u8 = 1;
 const GLIDE_SENT: u8 = 2;
 const SUBMERGED: u8 = 4;
 const PISTON_PUSH: u8 = 8;
+const POSITION_RECEIVED: u8 = 16;
+const WET: u8 = 32;
 
 impl Motion {
     pub(super) fn swimming(&self) -> bool {
         self.flags & SWIMMING != 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn start_swimming(&mut self) {
+        self.flags |= SWIMMING;
+    }
+
+    /// Whether the last tick left the player in water, and with their eyes
+    /// under it. Vanilla charges a move for where the tick left the player.
+    pub(super) fn wet(&self) -> bool {
+        self.flags & WET != 0
+    }
+
+    pub(super) fn submerged(&self) -> bool {
+        self.flags & SUBMERGED != 0
+    }
+
+    /// Clears the per-client-tick position flag so the next position-bearing
+    /// `move_player` packet is accepted.
+    pub(super) fn end_client_tick(&mut self) {
+        self.flags &= !POSITION_RECEIVED;
+    }
+
+    /// Resets motion state across respawn or dimension change without kept
+    /// velocity, preserving `POSITION_RECEIVED` because vanilla keeps the
+    /// per-client-tick position limit across both.
+    pub(super) fn reset_for_respawn(&mut self) {
+        let received = self.flags & POSITION_RECEIVED;
+        *self = Self::default();
+        self.flags = received;
     }
 
     pub(super) fn reset_position(&mut self) {
@@ -194,6 +261,11 @@ impl Motion {
     pub(super) fn velocity(&self) -> [f64; 3] {
         self.velocity.map(f64::from)
     }
+
+    /// The client works out for itself how a spring lifts it.
+    pub(super) fn set_rise(&mut self, speed: f64) {
+        self.velocity[1] = speed as f32;
+    }
 }
 
 impl Player {
@@ -206,7 +278,7 @@ impl Player {
         let fits = |stance: Stance| {
             !physics::is_stuck(
                 terrain,
-                &block::bounding_box(self.position, stance.height()),
+                &super::body(self.position, stance.height(), self.scale()),
             )
         };
         if self.game_mode == GameMode::Spectator || self.controls.vehicle != 0 || fits(desired) {
@@ -223,14 +295,15 @@ impl Player {
     }
 
     pub(super) fn eye_height(&self) -> f32 {
-        match self.pose() {
-            EntityPose::Sleeping => 0.2,
+        let height = match self.pose() {
+            EntityPose::Sleeping => return 0.2,
             EntityPose::Swimming | EntityPose::FallFlying | EntityPose::SpinAttack => {
                 Stance::Crawling.eye_height()
             }
             EntityPose::Crouching => Stance::Crouching.eye_height(),
             _ => Stance::Standing.eye_height(),
-        }
+        };
+        height * self.scale()
     }
 
     /// Inventory slot and break event. Try the usual chest slot first.
@@ -251,17 +324,7 @@ impl Player {
         .into_iter()
         .filter_map(|(slot, expected, event)| {
             let wings = self.inventory.slot(slot);
-            if wings.is_empty() {
-                return None;
-            }
-            let glider = match enchantments::component(wings, "minecraft:glider") {
-                Some(patch) => patch.is_some(),
-                None => wings.item().name() == "minecraft:elytra",
-            };
-            (glider
-                && inventory::equipment_slot(wings) == Some(expected)
-                && tool_damage(wings).is_none_or(|(wear, max)| wear.saturating_add(1) < max))
-            .then_some((slot, event))
+            inventory::equipment::glides(wings, expected).then_some((slot, event))
         })
     }
 
@@ -275,18 +338,30 @@ impl Player {
             && self.gliders().next().is_some()
     }
 
+    pub(super) fn turn(&mut self, yaw: f32, pitch: f32) {
+        self.yaw = yaw;
+        self.pitch = pitch.clamp(-90., 90.);
+    }
+
     pub(super) fn set_motion(&mut self, velocity: [f64; 3]) {
         self.motion.velocity = velocity.map(|v| v as f32);
+        self.peer_impulse(false);
         self.send(&play::SetEntityMotion {
             entity_id: self.entity_id,
             velocity,
         });
     }
 
-    pub(super) fn add_motion(&mut self, impulse: [f64; 3]) {
+    /// Pushes the server's idea of the player without telling the client.
+    pub(super) fn nudge(&mut self, impulse: [f64; 3]) {
         for (v, dv) in self.motion.velocity.iter_mut().zip(impulse) {
             *v += dv as f32;
         }
+    }
+
+    pub(super) fn add_motion(&mut self, impulse: [f64; 3]) {
+        self.nudge(impulse);
+        self.peer_impulse(false);
         self.send(&play::AddEntityMotion {
             entity_id: self.entity_id,
             impulse,
@@ -411,17 +486,14 @@ impl Player {
             self.motion.floating = 0;
         }
         let feet = block_at(self.position);
-        let [x, y, z] = self.position;
-        let wet = physics::in_water(&terrain, [x, y + 0.1, z]);
+        let wet = touches_water(&terrain, self.hitbox());
         let cushioned = (dy < 0. || self.vitals.fall_distance > 0.)
             && (terrain.climbing(feet)
                 || terrain.block(feet) == blocks::POWDER_SNOW
                 || physics::touches_block(&terrain, self.hitbox(), blocks::COBWEB)
                 || (!self.on_ground && terrain.sliding(self.position)));
-        // Crossing the surface changes the distance category on the next tick.
-        let submerged = wet && self.motion.flags & SUBMERGED != 0;
         let climbing = dy > 0. && terrain.climbing(feet);
-        self.travel(delta, wet, submerged, climbing);
+        self.travel(delta, climbing);
         (wet, cushioned)
     }
 
@@ -458,6 +530,36 @@ fn horizontal([x, _, z]: [f64; 3]) -> f64 {
     (x * x + z * z).sqrt()
 }
 
+/// Whether every chunk overlapping `bounds` is currently loaded.
+fn chunks_loaded(world: &World, terrain: &Nearby<'_>, bounds: &Aabb) -> bool {
+    ((bounds.min[0].floor() as i32 >> 4)..=(bounds.max[0].floor() as i32 >> 4)).all(|cx| {
+        ((bounds.min[2].floor() as i32 >> 4)..=(bounds.max[2].floor() as i32 >> 4)).all(|cz| {
+            let pos = ChunkPos { x: cx, z: cz };
+            if pos == terrain.centre {
+                terrain.chunk.is_some()
+            } else {
+                world.loaded(pos).is_some()
+            }
+        })
+    })
+}
+
+/// Whether `bounds` intersects a block that replaces free-fall gravity.
+fn in_slow_block(terrain: &dyn Terrain, bounds: Aabb) -> bool {
+    let min = bounds.min.map(|a| (a + 1e-6).floor() as i32);
+    let max = bounds.max.map(|a| (a - 1e-6).floor() as i32);
+    (min[1]..=max[1]).any(|y| {
+        (min[2]..=max[2]).any(|z| {
+            (min[0]..=max[0]).any(|x| {
+                matches!(
+                    terrain.block(BlockPos::new(x, y, z)),
+                    blocks::COBWEB | blocks::POWDER_SNOW
+                )
+            })
+        })
+    })
+}
+
 /// Resolve lift and steering in the plane of the player's gaze. Descent feeds
 /// horizontal speed, and pulling up trades some of that speed for height.
 fn glide_velocity([x, mut y, z]: [f64; 3], yaw: f32, pitch: f32, gravity: f64) -> [f64; 3] {
@@ -478,9 +580,28 @@ fn glide_velocity([x, mut y, z]: [f64; 3], yaw: f32, pitch: f32, gravity: f64) -
 }
 
 impl Game {
+    /// Records a position-bearing `move_player` packet for the current client
+    /// tick, disconnecting the player if one was already received before
+    /// `client_tick_end`. Returns `false` if the player was disconnected.
+    pub(super) fn record_position_packet(&mut self, index: usize) -> bool {
+        let player = &mut self.players[index];
+        // Vanilla allows at most one position-bearing move_player packet per
+        // client tick, cleared only by client_tick_end.
+        if player.motion.flags & POSITION_RECEIVED != 0 {
+            let conn = player.conn;
+            self.leave(conn, Some(kick(INVALID_MOVEMENT)));
+            return false;
+        }
+        player.motion.flags |= POSITION_RECEIVED;
+        true
+    }
+
     pub(super) fn move_player(&mut self, index: usize, movement: MovePlayer) {
         let player = &mut self.players[index];
-        if player.awaiting_teleport.is_some() || player.sleep.bed.is_some() {
+        if player.camera.is_some()
+            || player.awaiting_teleport.is_some()
+            || player.sleep.bed.is_some()
+        {
             return;
         }
         if movement
@@ -488,23 +609,21 @@ impl Game {
             .is_some_and(|r| !r.iter().all(|v| v.is_finite()))
             || movement
                 .position
-                .is_some_and(|p| p.iter().any(|v| !v.is_finite() || v.abs() > 3.0e7))
+                .is_some_and(|p| p.iter().any(|v| !v.is_finite()))
         {
             let conn = player.conn;
-            self.leave(conn, Some("Invalid move player packet received"));
+            self.leave(conn, Some(kick(INVALID_MOVEMENT)));
             return;
         }
         if player.controls.vehicle != 0 {
             if let Some([yaw, pitch]) = movement.rotation {
-                player.yaw = yaw;
-                player.pitch = pitch.clamp(-90., 90.);
-                player.moved = true;
+                player.turn(yaw, pitch);
             }
             return;
         }
         let (from, was_on_ground) = (player.position, player.on_ground);
         player.motion.packets = player.motion.packets.saturating_add(1);
-        let mut position = movement.position.unwrap_or(from);
+        let mut position = movement.position.map_or(from, bounded_position);
         // Pistons move after the tick position is saved. The first report
         // can still be that exact position, now inside the moving block.
         // Keep the push and validate every other destination as usual.
@@ -529,17 +648,21 @@ impl Game {
                 return;
             }
             player.position = position;
+            player.last_active = Instant::now();
         }
         if let Some([yaw, pitch]) = movement.rotation {
-            player.yaw = yaw;
-            player.pitch = pitch.clamp(-90., 90.);
+            player.turn(yaw, pitch);
         }
         player.on_ground = movement.on_ground;
-        player.moved = true;
+        player.moved |= position != from;
         if !player.vitals.is_dead() && player.game_mode != GameMode::Spectator {
             let dy = position[1] - from[1];
             if was_on_ground && !player.on_ground && dy > 0. {
-                player.motion.velocity[1] = player.motion.velocity[1].max(dy.min(0.42) as f32);
+                // A lower rise is a jump stopped by a ceiling or honey.
+                let boost = f64::from(player.effects.level("minecraft:jump_boost"));
+                let jump = dy.min(0.42 + 0.1 * boost);
+                player.motion.velocity[1] = player.motion.velocity[1].max(jump as f32);
+                player.peer_impulse(true);
             }
             self.moved(index, from, was_on_ground);
         }
@@ -572,11 +695,18 @@ impl Game {
 
     pub(super) fn tick_movement(&mut self, index: usize) {
         let p = &mut self.players[index];
+        // Prediction can land a tick before the client reports touching down.
+        if p.motion.packets != 0
+            && let Some(stream) = &mut p.stream
+        {
+            stream.reported_ground = Some(p.on_ground);
+        }
         p.motion.packets = 0;
         let before = (p.pose(), p.shared_flags());
         let terrain = Nearby::new(&self.world, p);
         let mut impact = 0.;
         let mut wear = false;
+        let mut glide = false;
         if p.gliding() {
             // A climbable block accepts the request, then takes over travel on
             // this tick, unless it is tagged as one a glider passes through.
@@ -586,10 +716,13 @@ impl Game {
                     && !tags::block::CAN_GLIDE_THROUGH.contains(terrain.block(feet).block().0))
             {
                 p.motion.wing = 0;
-                p.motion.velocity = [0.; 3];
+                // Speed left from a shallow glide keeps the server's player off
+                // the ground, so vanilla ignores a jump straight after landing.
+                p.motion.velocity = [0., p.motion.velocity[1], 0.];
             }
         }
         if p.gliding() {
+            glide = p.motion.wing.is_multiple_of(10);
             wear = p.motion.wing == 20 && !p.may_fly();
             p.motion.wing = 1 + p.motion.wing % 20;
             let speed = p.motion.velocity();
@@ -641,22 +774,48 @@ impl Game {
                 }
             }
             let vy = &mut p.motion.velocity[1];
-            if p.flying || p.controls.vehicle != 0 {
+            let climbing = terrain.climbing(block_at(p.position));
+            if p.flying && p.game_mode != GameMode::Spectator && p.controls.vehicle == 0 {
+                // What is left when flight ends holds off the landing, as above.
+                *vy = if vy.abs() < 0.003 { 0. } else { *vy * 0.6 };
+                p.on_ground = false;
+            } else if p.controls.vehicle != 0
+                || p.game_mode == GameMode::Spectator
+                || !chunks_loaded(&self.world, &terrain, &bounds)
+            {
                 *vy = 0.;
-            } else if p.on_ground && *vy <= 0. {
-                *vy = -0.0784;
+                p.on_ground = false;
             } else if *vy < -0.08 && terrain.sliding(p.position) {
                 p.vitals.fall_distance = 0.;
+                p.on_ground = false;
                 *vy = (-0.05 - 0.08) * 0.98;
-            } else {
-                if terrain.climbing(block_at(p.position)) {
-                    *vy = vy.max(if p.sneaking { 0. } else { -0.15 });
+            } else if climbing
+                || touches_fluid(&terrain, bounds, false)
+                || in_slow_block(&terrain, bounds)
+                || p.effects.level("minecraft:levitation") > 0
+            {
+                // Fluids, cobwebs, powder snow, climbables and levitation do not
+                // follow plain gravity; keep the client's ground flag here so a
+                // downward gravity sweep cannot manufacture false ground ticks.
+                if climbing {
                     p.vitals.fall_distance = 0.;
                 }
+                *vy = if p.on_ground && *vy <= 0. {
+                    -0.0784
+                } else {
+                    0.
+                };
+            } else {
+                let gravity = if *vy <= 0. && p.effects.level("minecraft:slow_falling") > 0 {
+                    0.01
+                } else {
+                    0.08
+                };
                 if *vy < 0. {
                     let down = f64::from(*vy);
                     let travel = physics::sweep(&terrain, &bounds, [0., down, 0.]);
-                    if travel.landed(down) {
+                    let landed = travel.landed(down);
+                    if landed {
                         let [x, y, z] = p.position;
                         let floor = block_at([x, y + travel.delta[1] - 0.2, z]);
                         *vy = if p.sneaking {
@@ -665,27 +824,47 @@ impl Game {
                             self.world
                                 .block_rules
                                 .landing(terrain.block(floor))
-                                .rebound(down, travel.delta[1], 0.08)
+                                .rebound(down, travel.delta[1], gravity)
                                 as f32
                         };
                     }
+                    p.on_ground = landed;
+                } else if *vy > 0. {
+                    let up = f64::from(*vy);
+                    if physics::sweep(&terrain, &bounds, [0., up, 0.]).collided[1] {
+                        *vy = 0.;
+                    }
+                    p.on_ground = false;
                 }
-                *vy = (*vy - 0.08) * 0.98;
+                *vy = (*vy - gravity as f32) * 0.98;
             }
         }
-        let submerged = physics::in_water(&terrain, p.actor().eye_position());
+        let submerged = physics::eyes_in_water(&terrain, p.actor().eye_position());
+        let wet = touches_water(&terrain, p.hitbox());
         let swimming = p.sprinting
             && !p.gliding()
             && !p.flying
             && p.controls.vehicle == 0
-            && physics::in_water(&terrain, p.position)
-            && (p.motion.swimming() || submerged);
-        p.motion.flags = if swimming { SWIMMING } else { 0 };
+            && wet
+            && (p.motion.swimming() || submerged && physics::in_water(&terrain, p.position));
+        p.motion.flags = (p.motion.flags & POSITION_RECEIVED) | if swimming { SWIMMING } else { 0 };
         if submerged {
             p.motion.flags |= SUBMERGED;
         }
+        if wet {
+            p.motion.flags |= WET;
+        }
         // The eye check uses the previous tick's pose before a low roof forces a crawl.
         p.fit_stance(&terrain);
+        if glide {
+            self.world.game_event(
+                &self.rules,
+                glowberry_data::game_event::ELYTRA_GLIDE,
+                p.position,
+                false,
+                None,
+            );
+        }
         if before != (p.pose(), p.shared_flags()) {
             self.sync_player_use(index);
         }

@@ -47,6 +47,20 @@ second line, which the replay test reads. `PROBE_DEPTH` and `PROBE_SEA`
 give the flat generator another depth or sea level, to see whether a start
 follows them. Save Nether starts as `starts/nether_<seed>.txt`.
 
+With `PROBE_DIMENSION=the_end`, the probe uses the End islands and their
+biomes. Save the results as `starts/end_<seed>.txt`. The placement group
+`end_` covers towers, ships, loot and shulkers on Normal and Peaceful.
+Use `draws` for the order of branch choices, including rejected bridges.
+
+```sh
+mkdir -p "$ref/starts" "$ref/place"
+PROBE_DIMENSION=the_end tools/structure-probe/run.sh starts 42 -256 -256 255 255 all pieces | sed 's/^.*\[STDOUT\]: //' > "$ref/starts/end_42.txt"
+PROBE_DIMENSION=the_end tools/structure-probe/run.sh draws minecraft:end_city 1..100 0 0 'end_stone*65' > "$ref/draws.txt"
+PROBE_DIMENSION=the_end PROBE_BIOME=minecraft:end_highlands tools/structure-probe/run.sh place minecraft:end_city 1..512 3 5 'end_stone*65' none | sed 's/^.*\[STDOUT\]: //' > "$ref/place/end_city.txt"
+tools/structure-probe/places.sh "$ref" end_
+GLOWBERRY_STRUCTURE_PROBE="$ref" GLOWBERRY_STRUCTURE_ONLY=end nice -n 15 cargo test -p glowberry-structures --test starts --test place
+```
+
 `place` and `decorate` run on a fake level: the same column of blocks
 everywhere (`bedrock,stone*126,dirt*2,grass_block`, bottom up from y -64),
 one biome (`PROBE_BIOME`, plains by default), and a flat generator over that
@@ -107,6 +121,31 @@ floor, in the lava sea and on stepped ground, fortresses over a floor, a
 void, lava and a hill, and each kind of bastion, two of them on peaceful.
 `PROBE_CHUNK='0 0'` starts a dump's structure in another chunk than 3,5.
 
+The placement replay saves and reads back desert pyramid and ocean ruin
+starts between chunks. The spawn replay compares the base, operation,
+id and amount of the follow range bonus as well as equipment, handedness
+and mounts. Two cold ocean runs of 1,000 drowned matched on these fields.
+Knockback resistance and reinforcement chance differed on all 1,000 pairs.
+
+### Nether fossil biome ties
+
+For `draws`, setting `PROBE_PREVIOUS_CELL` looks up a quart cell first
+and enables the structure's real biome filter. On seed 42 the candidate
+at quart cell (978, 0, -4862) is equally close to soul sand valley and
+crimson forest. The preceding lookup chooses the winner.
+
+```sh
+for z in -4863 -4861; do
+    PROBE_DIMENSION=the_nether PROBE_PREVIOUS_CELL="977,0,$z" \
+        tools/structure-probe/run.sh draws minecraft:nether_fossil 42 244 -1216 normal
+done
+```
+
+The first call writes the piece `fossil_12` at (3912, 90, -19445).
+The second finds no start. Glowberry decides ties without worker history
+and keeps that choice across saves. The starts replay reads back the
+saved pieces for 1,953 matching fossils on seeds 1 and 42.
+
 ## What the fake level leaves out
 
 - Vanilla joins fences, panes and the like to their neighbours when a chunk
@@ -119,3 +158,18 @@ void, lava and a hill, and each kind of bastion, two of them on peaceful.
 
 `cargo xtask worlddiff --structures` covers those against a real vanilla
 world ([World generation comparisons](../../docs/worlddiff.md)).
+
+## Guardian bounds and elders
+
+The spawn probe presents the same start on both sides of each face.
+Use the seed 1 basin so the boundary rows and saved pieces describe
+the same monument. The replay reads the start, installs references in
+the sampled chunks, checks the monster, axolotl and underground water
+creature overrides and loads and resaves the elders.
+
+```sh
+tools/structure-probe/places.sh "$ref" monument_basin_1
+tools/spawn-probe/run.sh monument "$ref/bounds" > "$ref/bounds.txt"
+cat "$ref/place/monument_basin_1.txt" "$ref/bounds.txt" > "$ref/monument.txt"
+GLOWBERRY_MONUMENT_TRACE="$ref/monument.txt" cargo test -p glowberry-server --lib guardian_bounds
+```

@@ -48,35 +48,125 @@ On first start, Glowberry writes `server.properties` in its working directory wi
 | --- | --- | --- |
 | `server-ip`, `server-port` | Blank IP (all IPv4 interfaces), `25565` | `GLOWBERRY_BIND` takes an IP and port |
 | `motd`, `status-contact-details` | `A Minecraft Server`, no contact text | `GLOWBERRY_MOTD`, `GLOWBERRY_CONTACT` |
+| `enable-status`, `enable-legacy-status`, `hide-online-players` | `true`, `true`, `false`. See [server lists](#server-lists) | |
 | `view-distance`, `simulation-distance` | `10` each, both accept 2 to 32 chunks | `GLOWBERRY_VIEW_DISTANCE` |
+| `entity-broadcast-range-percentage` | `100`, clamped to 10 through 1000. How far away players see entities, as a percentage of the usual and never beyond the view distance. A vehicle is seen from as far as anyone riding it. Players always see each other | |
 | `allow-flight` | `false` | `GLOWBERRY_ALLOW_FLIGHT` |
+| `player-idle-timeout` | `0` minutes. See [idle players and empty servers](#idle-players-and-empty-servers) | |
+| `pause-when-empty-seconds` | `60` | |
+| `max-tick-time` | `60000` milliseconds. See [the watchdog](#the-watchdog) | |
+| `max-chained-neighbor-updates` | `1000000`. The rest of a longer chain of block updates is skipped and logged. A negative value has no limit | |
+| `allowed-connection-ids` | Blank. Comma-separated, case-sensitive IDs for status, login and transfer. A client supplies its own ID in the hostname, for example `play.example.org?_id=demo`. Anyone can copy an ID. Keep authentication enabled. | |
+| `key-rotation-period-seconds` | `60`. How long online logins share the server's public key. Zero or less generates a new key for every login. | |
+| `prevent-proxy-connections` | `false`. In online mode, tells Mojang's session server the address each player joins from | |
+| `log-ips` | `true`. `false` keeps player addresses out of the log | |
+| `rate-limit` | `0` packets a second for each player, for no limit beyond [Glowberry's own](network.md) | |
 | `online-mode`, `white-list` | `true` each | `GLOWBERRY_ONLINE_MODE`, `GLOWBERRY_WHITELIST` |
 | `level-name` | `world` | `GLOWBERRY_WORLD` |
 | `level-type`, `level-seed`, `generate-structures` | `minecraft:normal`, random seed, `true` | `GLOWBERRY_LEVEL_TYPE`, `GLOWBERRY_SEED`, `GLOWBERRY_GENERATE_STRUCTURES` |
+| `generator-settings` | `{}` | `GLOWBERRY_GENERATOR_SETTINGS` |
+| `initial-enabled-packs`, `initial-disabled-packs` | `vanilla`, blank. Only for a new world. See [data packs](#data-packs) | |
+| `region-file-compression`, `sync-chunk-writes` | `deflate`, `true`. See [worlds and saves](#worlds-and-saves) | |
 | `gamemode` | `survival` | `GLOWBERRY_GAMEMODE` |
+| `force-gamemode` | `false` | `GLOWBERRY_FORCE_GAMEMODE` |
+| `hardcore` | `false` | `GLOWBERRY_HARDCORE` |
 | `difficulty` | `easy` | |
-| `op-permission-level` | `4` (1 to 4) | `GLOWBERRY_OP_PERMISSION_LEVEL` |
+| `op-permission-level` | `4` (0 to 4) | `GLOWBERRY_OP_PERMISSION_LEVEL` |
+| `function-permission-level` | `2` (0 to 4) | `GLOWBERRY_FUNCTION_PERMISSION_LEVEL` |
 | `enforce-whitelist` | `false` | `GLOWBERRY_ENFORCE_WHITELIST` |
 | `broadcast-console-to-ops` | `true` | `GLOWBERRY_BROADCAST_CONSOLE_TO_OPS` |
 | `max-players` | `20` | |
 | `max-world-size` | `29999984` blocks from zero on each horizontal axis, clamped to 1 through 29999984. Each dimension has its own `/worldborder` inside this limit | |
 | `spawn-protection` | `16` blocks around Overworld spawn with operators present. `0` disables it | |
 | `network-compression-threshold` | `256` bytes. A negative value disables compression | |
+| `enable-rcon`, `rcon.port`, `rcon.password`, `broadcast-rcon-to-ops` | `false`, `25575`, blank, `true`. See [remote administration](#remote-administration) | |
+| `enable-query`, `query.port` | `false`, `25565` | |
+| `management-server-enabled`, `-host`, `-port`, `-secret`, `-allowed-origins` | `false`, `localhost`, `0` (any free port, logged at startup), made on first use, blank | |
+| `management-server-tls-enabled`, `-tls-keystore`, `-tls-keystore-password` | `true`, blank, blank | `MINECRAFT_MANAGEMENT_TLS_KEYSTORE_PASSWORD` for the password |
+| `resource-pack`, `-id`, `-sha1`, `-prompt`, `require-resource-pack` | Blank and `false`. See [joining](#what-players-see-when-they-join) | |
+| `bug-report-link` | Blank | |
+| `enable-code-of-conduct` | `false` | |
+| `accepts-transfers` | `false` | |
+| `status-heartbeat-interval` | `0` seconds between status notices to management clients. `0` turns them off | |
 | `connection-burst` | `8` connections per address before throttling. `0` disables the per-address throttle and pending connection cap | `GLOWBERRY_CONNECTION_BURST` |
 
 Setting `allow-flight=true` disables the floating kick. Only creative and spectator players have the flight ability.
 
 Glowberry corrects a single player move of more than 128 blocks along any axis, even with `player_movement_check` or `elytra_movement_check` off. This is deliberately stricter than vanilla. It bounds the collision scan without letting a long move skip a wall. Spectators and teleports are exempt.
 
-Online mode checks players with Mojang's session server. Set `online-mode=false` for offline UUIDs and no account checks. With the whitelist enabled, add allowed players to `whitelist.json` or set `white-list=false` to allow players without an entry. Operators can join either way. Changes from `/difficulty` and `/whitelist on` or `off` are saved to the file. If a write fails, the server logs a warning and uses the settings for the current session. Environment overrides apply on each start and are kept out of the file.
+Online mode checks players with Mojang's session server. Set `online-mode=false` for offline UUIDs and no account checks. With the whitelist enabled, add allowed players to `whitelist.json` or set `white-list=false` to allow players without an entry. Operators can join either way. Changes from `/whitelist on` or `off` are saved to the file. If a write fails, the server logs a warning and uses the settings for the current session. Environment overrides apply on each start and are kept out of the file.
 
-Choose `minecraft:normal` or `minecraft:flat` for new worlds. The seed can be a number or text, which is hashed. Existing worlds keep their generation settings. Players who have already joined keep their game mode; use `/gamemode` to change it.
+The seed can be a number or text, which is hashed. An existing world keeps the seed and generator it was made with, whatever the file says. Players normally keep their saved game mode. Use `/gamemode` to change an individual player or `/defaultgamemode` to change the default until the next start. With `force-gamemode=true`, the default also applies to returning players and changing it updates everyone online.
+
+A setting with a value the server can't use stops the start and says which one it was. Spaces around a value don't count. Vanilla mostly uses the default, or `false`, and carries on.
+
+### Server lists
+
+- `enable-status=false` closes the connection of anyone who asks for the server's status, so it looks offline in server lists. Players can still join. Query is separate and still answers.
+- `enable-legacy-status=false` ignores the pings of clients older than Minecraft 1.7.
+- `hide-online-players=true` leaves out the names. The number of players still shows. Query still lists the names.
+- `status-contact-details` adds a contact to the status.
+- A `server-icon.png` beside `server.properties`, or `icon.png` in the world folder, shows in the list. It has to be a PNG of 64 by 64 pixels and at most 18414 bytes. Otherwise the log says why it was left out. It is read at startup.
+
+A status names up to twelve players, picked at random. Someone who has turned off "Allow Server Listings" counts as "Anonymous Player".
+
+### Idle players and empty servers
+
+With `player-idle-timeout` above zero, a player who does nothing for that many minutes is disconnected, whatever their game mode or operator level. Moving (or steering a mount or boat), chatting, commands and using or clicking things all count. Looking around and being moved don't. `/setidletimeout <minutes>` changes it at once and in the file, at level 3.
+
+After `pause-when-empty-seconds` with nobody online, the server saves the world and stands still until somebody joins. Forced chunks, scheduled functions, mobs and clocks wait too. Server lists, the console, RCON and the management server still get answers, and a paused server uses next to no processor time. What a command changes meanwhile is saved within five minutes, or at once with `save-all`. `0` keeps the world running.
+
+### The watchdog
+
+A tick that takes longer than `max-tick-time` milliseconds ends the server with exit code 1, so that whatever runs it can start it again. It writes a report to `crash-reports/` first. The world is left as a kill would leave it, with everything up to the last save. Starting up, `save-all flush` and time the whole process spent stopped don't count. `0` or less turns the watchdog off.
+
+### World types
+
+`level-type` picks the generator of a new world. As in vanilla the `minecraft:` can be left out, and any other name gives a normal world.
+
+| `level-type` | World |
+| --- | --- |
+| `minecraft:normal` | The usual overworld |
+| `minecraft:amplified` | Mountains up to the height limit |
+| `minecraft:large_biomes` | Biomes four times as wide |
+| `minecraft:single_biome_surface` | Plains everywhere |
+| `minecraft:flat` | Superflat, see below |
+| `minecraft:flat_all_dimensions` | A flat desert, with a flat Nether and End |
+| `minecraft:debug_all_block_states` | Every block state on a grid, with time stopped |
+
+`generator-settings` holds the layers of a `minecraft:flat` world as JSON. Leave it empty for grass, two layers of dirt and bedrock with villages.
+
+```properties
+level-type=minecraft:flat
+generator-settings={"biome":"minecraft:desert","layers":[{"block":"minecraft:bedrock","height":1},{"block":"minecraft:sandstone","height":60},{"block":"minecraft:sand","height":3}],"features":true,"lakes":false,"structure_overrides":["minecraft:villages","minecraft:desert_pyramids"]}
+```
+
+- `layers` run from the bottom of the world up. Anything above the top of the world is cut off.
+- `features` adds the biome's trees, plants and ores, and `lakes` adds lava lakes.
+- `structure_overrides` names the only structure sets to use. Leave it out for every set the biome allows, or give `[]` for none.
+
+Vanilla's rules for mistakes apply. An unknown block or a height outside 0 to 4064 leaves out that layer, an unknown biome becomes plains, and settings without a list of `layers` give the default world. The server logs a warning for each. It won't start if the setting isn't a JSON object.
+
+Glowberry also limits a new superflat world to 1 MiB of settings, 4,064 layers and 256 structure sets. Beyond that it says which limit was passed and creates nothing. Vanilla has no limits here. Other world types and existing worlds ignore the setting.
+
+Start a new world with `--bonusChest` to place a chest of supplies near the spawn. It stays with the first spawn point, even if you move the spawn before anyone has been there.
+
+`hardcore=true` creates a hardcore world. Existing worlds keep the hardcore flag in `level.dat`. Hardcore worlds stay on Hard. After death, choosing to spectate switches the player to spectator mode and turns off `spectators_generate_chunks`.
 
 These settings use environment variables only:
 
-- `GLOWBERRY_EXPERIMENTAL_END=true`: enables travel to the [experimental End](features.md#the-end). The exit opens without a dragon fight. Existing void chunks stay void.
+- `GLOWBERRY_EXPERIMENTAL_END=true`: enables travel to the [experimental End](features.md#the-end). Existing void chunks stay void.
 - `GLOWBERRY_WORLDGEN_THREADS` sets the maximum number of terrain workers per dimension (1 to 64). The default is half the available logical cores, rounded down, with a minimum of two and a maximum of four. Workers start on demand, release scratch memory before waiting and exit after ten seconds idle.
 - `GLOWBERRY_TAB_STATS=true`: shows tick time, chunk generation and memory under the player list
+
+### Settings Glowberry leaves out
+
+These stay in the file and do nothing:
+
+- `enable-jmx-monitoring` reports to the Java runtime's own monitoring, which Glowberry doesn't have. The log has tick times once a minute, and so do management clients with `status-heartbeat-interval`.
+- `use-native-transport` picks between Java's network libraries. Glowberry always uses the system's own.
+
+`/publish` and `/unpublish` open a singleplayer world to the network. Vanilla's dedicated server doesn't have them either.
 
 For framing bounds, rate limits and queue caps, see [Connection limits](network.md).
 
@@ -88,11 +178,52 @@ Use `op alice` to grant the configured level and `deop alice` to revoke it. Exis
 
 Use `whitelist add alice`, `whitelist list` and `whitelist remove alice`, or edit `whitelist.json` and run `whitelist reload`. With `enforce-whitelist=true` and the whitelist on, enabling or reloading the list, removing a name or revoking operator access disconnects everyone missing from the list, including operators. An unlisted operator can still log back in. Bans in `banned-players.json` and `banned-ips.json` apply to operators too. Use `banlist`, `pardon alice` and `pardon-ip 192.0.2.1` to inspect or remove them.
 
+An entry the server can't use in any of these four files is ignored and logged with its position. It keeps its place in the file for you to correct. The server won't start if it can't read `banned-players.json` or `banned-ips.json` at all, since that would lift every ban. If `ops.json` or `whitelist.json` can't be read, that list starts empty, so an enabled whitelist lets only operators in. The first change keeps the old file beside the new one as `ops.json.unreadable-1` or `whitelist.json.unreadable-1`. A failed `whitelist reload` keeps the list already in use, even if the file has gone. Changes to read-only lists last only in memory.
+
 At level 2 or above, use `fetchprofile name alice`, `fetchprofile id <uuid>` or `fetchprofile entity @p`. Online lookups run in the background. Even in offline mode, vanilla asks Mojang first for name lookups such as `fetchprofile name`, `op`, `whitelist add` and `ban`. It uses the premium UUID when available. Glowberry always derives the offline UUID locally in offline mode, matching the UUID the player will log in with. A UUID alone needs a known profile in offline mode.
+
+## What players see when they join
+
+- **Resource pack.** Set `resource-pack` to an address players can download from. Glowberry never fetches it. Restart to change or remove the offer. As in vanilla, `/reload` leaves it alone for connected and new players alike. Set `resource-pack-sha1` to the file's SHA-1 so clients notice a new version, and `resource-pack-id` to a UUID of your own so a new address still replaces the old pack. `resource-pack-prompt` takes a JSON text component. With `require-resource-pack=true`, anyone who declines is disconnected. A player whose download fails still gets in, as in vanilla. The log says which settings it couldn't use.
+- **Bug reports.** `bug-report-link` adds an `http` or `https` link to the pause menu and the disconnect screen.
+- **Code of conduct.** Set `enable-code-of-conduct=true` and put one text file per language in `codeofconduct/` beside `server.properties`, such as `en_us.txt`. Players see the one for their language, or `en_us.txt`, and have to accept it to join. The server won't start if the folder is missing or a file isn't UTF-8 or is longer than 32,767 characters.
+- **Transfers.** `/transfer example.com 25565 @a` sends players to another server. That server has to let them in with `accepts-transfers=true`. They log in there as usual, so its bans and whitelist still apply.
+
+All of these are read at startup except `accepts-transfers`, which the management server can change.
+
+## Remote administration
+
+RCON, Query and the management server are off by default. A disabled service opens no port. RCON and Query listen on the address in `server-ip`. See [their limits](network.md#remote-administration).
+
+**RCON** runs console commands over TCP with full operator access. It has no encryption, so the password and every command cross the network in plain text. Keep `rcon.port` behind a firewall, or bind the server to a private address and connect through a VPN or an SSH tunnel. Use a long random password. With a blank password the port stays closed. Operators see what RCON changes unless `broadcast-rcon-to-ops=false`.
+
+**Query** answers server lists over UDP on `query.port`. Anyone who can reach the port can read the message of the day, the world name, the address in `server-ip` and the names of everyone online.
+
+**The management server** speaks JSON-RPC over WebSocket with vanilla's method names. A client sends the 40 character secret as `Authorization: Bearer <secret>`. Browsers offer the subprotocols `minecraft-v1` and the secret instead, and their page's origin has to be in `management-server-allowed-origins`. The secret gives full control of the server. Glowberry writes one to `server.properties` if it is blank, so keep that file private.
+
+TLS is on by default and needs a PKCS#12 keystore and the `openssl` command. The server will not start if it can't read the keystore. Turn TLS off only when the port stays on this machine or behind a proxy that adds it. To make a self-signed keystore for testing:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
+  -subj /CN=localhost -addext subjectAltName=DNS:localhost -keyout key.pem -out cert.pem
+openssl pkcs12 -export -inkey key.pem -in cert.pem -out management.p12
+```
+
+Settings changed through the API are saved to `server.properties`. Glowberry writes a temporary file beside the target and replaces it in one rename, following any symbolic link. `rpc.discover` lists the methods.
 
 ## Worlds and saves
 
-Glowberry stores worlds in vanilla's 26.4 Anvil layout. It opens worlds saved by vanilla 26.4 and vanilla opens Glowberry's. A folder without a `level.dat` becomes a new world, spawning where vanilla would for its seed. Normal and flat worlds are supported; Glowberry will not open a world of any other type.
+Glowberry stores worlds in vanilla's 26.4 Anvil layout. It opens worlds saved by vanilla 26.4 and vanilla opens Glowberry's. A folder without a `level.dat` becomes a new world, spawning where vanilla would for its seed. Every [world type](#world-types) can be moved either way. Glowberry won't open a world whose generator comes from a data pack, and says which one it is.
+
+`region-file-compression` picks how chunks are written: `deflate`, `lz4` for less work and bigger files, or `none`. Glowberry reads all of them, along with gzip, so it can change at any time. A chunk keeps its old form until it is next saved. Any other name is logged and `deflate` used.
+
+`sync-chunk-writes=true` waits for the disk at each step of a write. With `false` a save is easier on a slow disk. The writes keep their order, so a crash or a kill of the server still loses nothing that was written. A power cut or a crash of the whole machine can lose or damage chunks from the last minute or so, and can lose or double an entity that crossed between two of them. `save-all flush` and stopping the server still wait for the disk either way.
+
+As in vanilla, player files, entities and blocks are written separately. Killing the server after a rider dismounts and logs out can lose the mount. A bee entering a hive can be lost too. A parrot landing on a shoulder, a fish caught in a bucket or an item picked up can be saved twice. Use `stop` and let the server finish saving.
+
+If a player file fails to write, Glowberry keeps the latest copy in memory and tries again at the next save or flush, even after logout. A player who rejoins meanwhile gets that copy. If a dimension's IO thread panics, Glowberry logs the dimension, finishes pending saves on the other threads and exits with code 1.
+
+If Glowberry cannot read game rules, clocks, weather, portals, claims or lodestones, the first save that would replace the file keeps a copy beside it with a numbered suffix such as `.unreadable-1`. If the copy fails, the original stays in place.
 
 Worlds from older versions cannot be opened yet. Vanilla's own upgrade leaves every finished chunk waiting for its biomes to be worked out again, which Glowberry does not do yet. It shows those chunks empty and never saves over them.
 
@@ -135,6 +266,8 @@ A level 4 operator can run `/glowberry reload rtp` to install or replace it whil
 
 ## Data packs
 
-Glowberry finds directory and ZIP data packs in the world's `datapacks/` folder and in the server's `mods/` folder. It reports their contents at startup while support for loading those resources is in development. `/datapack list` shows the enabled and available packs found at startup.
+Glowberry finds directory and ZIP data packs in the world's `datapacks/` folder and in the server's `mods/` folder. It loads their tags, recipes, advancements, functions, loot tables, predicates and item modifiers and reports what it can't use yet. After changing a pack, run `/reload`. The world keeps running while the packs load, and if one is broken the server keeps what it had and says why. `/datapack enable`, `disable`, `list` and `create` work as in vanilla. A pack in `mods/` is always on.
 
-A pack that changes world generation or adds a dimension stops the world from opening, and so does a world vanilla made with an experiment turned on. Glowberry would generate vanilla terrain into that world and the seams would stay. Take the pack out of its folder to start without it. Loading tags, recipes and loot tables from packs is [planned in stages](extensibility.md#data-packs).
+A pack that changes world generation or adds a dimension stops the world from opening, or fails the `/reload`. Changes to vanilla's own block and fluid tags do the same for now, and so does a world vanilla made with an experiment turned on. Glowberry would generate vanilla terrain into that world and the seams would stay. Take the pack out of its folder to start without it. Loading registry entries from packs is [planned in stages](extensibility.md#data-packs).
+
+A new world starts with every pack in its `datapacks/` folder on. `initial-disabled-packs` names those to leave off, such as `file/extras.zip`, and `initial-enabled-packs` those to put first, in order. Naming `minecart_improvements` there turns that experiment on. Glowberry doesn't have the other experiments and won't start a world with one. Existing worlds ignore both.

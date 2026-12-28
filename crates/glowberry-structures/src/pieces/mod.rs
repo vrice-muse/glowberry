@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub mod built;
+pub(crate) mod end_city;
 pub mod fortress;
 pub mod igloo;
 pub mod jigsaw;
@@ -40,7 +41,7 @@ pub struct Begun {
 }
 
 /// The height templates are laid out at before placement finds the ground.
-const LAYOUT_Y: i32 = 90;
+pub const LAYOUT_Y: i32 = 90;
 
 /// Places the part of a piece inside `clip`, the chunk being decorated,
 /// updating what the piece remembers. `base` is the bottom of the
@@ -100,13 +101,16 @@ pub fn place(
             let turned = (&*placed, *mirror);
             ruined_portal::place(world, random, clip, &piece.bounds, turned, *ground, look);
         }
-        PieceKind::Jigsaw(layout) => jigsaw::place(layout, world, random, clip, base),
+        PieceKind::Jigsaw(layout) => jigsaw::place(layout, world, random, clip, base, false),
         PieceKind::Stronghold(layout) => {
             stronghold::place(layout, world, random, clip, piece.bounds)
         }
         PieceKind::Fortress(layout) => fortress::place(layout, world, random, clip, piece.bounds),
         PieceKind::Mineshaft(layout) => mineshaft::place(layout, world, random, clip, piece.bounds),
         PieceKind::Monument(facing) => monument::place(world, random, clip, piece.bounds, *facing),
+        PieceKind::EndCity {
+            placed, overwrite, ..
+        } => end_city::place(world, random, clip, placed, *overwrite),
         PieceKind::Mansion { placed, mirror } => {
             mansion::place(world, random, clip, placed, *mirror)
         }
@@ -270,7 +274,13 @@ pub(crate) fn begin_for_biomes(
             if !column_possible(corner[0], corner[2]) {
                 return None;
             }
-            ruined_portal::begin(terrain, random, corner, setups)
+            // Only /place reads flat layers from below the generation range.
+            let bottom = if biomes.is_none() {
+                terrain.column_bottom()
+            } else {
+                terrain.min_y()
+            };
+            ruined_portal::begin(terrain, random, corner, setups, bottom)
         }
         Kind::Jigsaw(settings) => {
             return jigsaw::begin(terrain, random, corner, seed, settings, biomes, allows);
@@ -284,11 +294,19 @@ pub(crate) fn begin_for_biomes(
             }
             monument::begin(terrain, random, corner)?
         }
-        Kind::Mansion => {
+        Kind::Mansion | Kind::EndCity => {
             if !column_possible(corner[0] + 7, corner[2] + 7) {
                 return None;
             }
-            return mansion::begin(terrain, random, corner, allows);
+            let (reference, rotation) = ground(terrain, random, corner)?;
+            if !allows(reference) {
+                return None;
+            }
+            let pieces = match kind {
+                Kind::EndCity => end_city::build(reference, rotation, random)?,
+                _ => mansion::build(reference, rotation, random),
+            };
+            return Some(Begun { reference, pieces });
         }
         Kind::NetherFossil { lowest, below_top } => {
             nether_fossil::begin(terrain, random, corner, lowest, below_top)?
@@ -347,4 +365,24 @@ fn placed(name: &str, rotation: Rotation, origin: [i32; 3], pivot: [i32; 2]) -> 
         },
         template.get().bounds(origin, rotation, pivot),
     )
+}
+
+/// Mansions and End cities rest on the lowest of four rotated corners.
+fn ground(
+    terrain: &impl Terrain,
+    random: &mut CarverRandom,
+    [x, _, z]: [i32; 3],
+) -> Option<([i32; 3], Rotation)> {
+    let rotation = Rotation::ALL[random.below(4) as usize];
+    let [dx, dz] = rotation.turn([5, 5], [0; 2]);
+    let (x, z) = (x + 7, z + 7);
+    let y = [[0, 0], [0, dz], [dx, 0], [dx, dz]]
+        .into_iter()
+        .map(|[dx, dz]| terrain.height(Heightmap::WorldSurfaceWg, x + dx, z + dz) - 1)
+        .min()?;
+    if y < 60 {
+        return None;
+    }
+    let reference = [x, y, z];
+    Some((reference, rotation))
 }

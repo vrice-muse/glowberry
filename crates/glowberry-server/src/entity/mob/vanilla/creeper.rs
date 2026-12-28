@@ -16,7 +16,7 @@ pub(super) static CREEPER: MobType = MobType {
     height: 1.7_f32 as f64,
     eye_height: (1.7_f32 * 0.85) as f64,
     speed: 0.25,
-    navigation: &navigation::FARM_GROUND,
+    navigation: &navigation::WILD_GROUND,
     follow_range: 16.0,
     panic_speed: 0.0,
     tempt_speed: 0.0,
@@ -27,12 +27,12 @@ pub(super) static CREEPER: MobType = MobType {
             search_interval: 5,
             unseen_updates: 30,
             disguise: Some("minecraft:creeper_head"),
+            min_range: 0.,
         },
         despawn: Despawn::MONSTER,
         melee: None,
         ranged: None,
         burns_in_daylight: false,
-        water_breathing: false,
         baby: None,
         armour: 0.0,
         experience: 5,
@@ -40,7 +40,6 @@ pub(super) static CREEPER: MobType = MobType {
     food: None,
     tempt_item: None,
     tracking_range: 128.0,
-    fall_damage: true,
     descent_scale: None,
     appearance: None,
     voice: None,
@@ -52,13 +51,13 @@ pub(super) static CREEPER: MobType = MobType {
         ambient: "",
         hurt: "minecraft:entity.creeper.hurt",
         death: "minecraft:entity.creeper.death",
-        step: "minecraft:entity.creeper.step",
+        ..MobSounds::BLOCK
     },
     hooks: MobHooks {
-        avoids: Some((
-            6.,
-            &[companions::Companion::Cat, companions::Companion::Ocelot],
-        )),
+        avoids: Some((6., |mob| {
+            use companions::Companion::{Cat, Ocelot};
+            matches!(mob.ty.hooks.companion(), Some(Cat | Ocelot))
+        })),
         metadata: Some(metadata),
         read_field: Some(read),
         write_fields: Some(write),

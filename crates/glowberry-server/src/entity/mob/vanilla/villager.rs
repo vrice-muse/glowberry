@@ -25,7 +25,6 @@ pub(super) const VILLAGER: MobType = MobType {
     food: None,
     tempt_item: None,
     tracking_range: 160.0,
-    fall_damage: true,
     descent_scale: None,
     appearance: None,
     voice: None,
@@ -34,12 +33,15 @@ pub(super) const VILLAGER: MobType = MobType {
         ambient: "minecraft:entity.villager.ambient",
         hurt: "minecraft:entity.villager.hurt",
         death: "minecraft:entity.villager.death",
-        // Villagers step with the block's own sound, which mobs don't play yet.
-        step: "",
+        ..MobSounds::BLOCK
     },
     hooks: MobHooks {
+        alert: true,
+        route_range: 48.,
+        experience: Some(|_, _| 0),
         data: Some(|| Box::new(Villager::new())),
-        picks_up_loot: true,
+        pickup_on_spawn: true,
+        equipment_pickup: EquipmentPickup::None,
         baby_dimensions: Some([0.49_f32 as f64, 0.98_f32 as f64, 0.63_f32 as f64]),
         stroll_speed: Some(0.5),
         initial_metadata: Some(|mob, values| {
@@ -84,6 +86,7 @@ pub(super) const VILLAGER: MobType = MobType {
             }
             _ => mob.ty.sounds.get(sound),
         }),
+        is_sleeping: Some(|mob| mob.villager().is_some_and(|v| v.sleeping.is_some())),
         ..MobHooks::DEFAULT
     },
 };

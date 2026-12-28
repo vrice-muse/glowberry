@@ -87,7 +87,7 @@ impl Bounds {
         }
     }
 
-    fn nbt(&self) -> Tag {
+    pub fn nbt(&self) -> Tag {
         Tag::int_array(vec![
             self.min[0],
             self.min[1],
@@ -199,6 +199,11 @@ pub enum PieceKind {
         placed: Placed,
         mirror: Mirror,
     },
+    EndCity {
+        placed: Placed,
+        overwrite: bool,
+        group: i32,
+    },
     NetherFossil(Placed),
 }
 
@@ -279,6 +284,22 @@ impl Piece {
             PieceKind::Fortress(piece) => piece.nbt(tag),
             PieceKind::Mineshaft(piece) => piece.nbt(tag),
             PieceKind::Monument(face) => tag.with("id", "minecraft:omb").with("O", *face as i32),
+            PieceKind::EndCity {
+                placed,
+                overwrite,
+                group,
+            } => placed
+                .write(tag)
+                .with(
+                    "Template",
+                    placed
+                        .template
+                        .name()
+                        .trim_start_matches("minecraft:end_city/"),
+                )
+                .with("OW", *overwrite)
+                .with("GD", *group)
+                .with("id", "minecraft:ecp"),
             PieceKind::Mansion { placed, mirror } => placed
                 .write(tag)
                 .with(
@@ -429,6 +450,27 @@ impl Piece {
                 }
             }
             "minecraft:omb" => PieceKind::Monument(Facing::from_saved(tag.int("O")?)?),
+            "minecraft:ecp" => {
+                let name = tag.str("Template")?;
+                let origin = [tag.int("TPX")?, tag.int("TPY")?, tag.int("TPZ")?];
+                if name.len() > 64 || origin.iter().any(|coord| coord.unsigned_abs() > 34_000_000) {
+                    return None;
+                }
+                let template = template::find(&format!("minecraft:end_city/{name}"))?;
+                let rotation = Rotation::from_name(tag.str("Rot")?)?;
+                if template.get().bounds(origin, rotation, [0; 2]) != bounds {
+                    return None;
+                }
+                PieceKind::EndCity {
+                    placed: Placed {
+                        template,
+                        origin,
+                        rotation,
+                    },
+                    group: tag.int("GD")?,
+                    overwrite: tag.bool("OW")?,
+                }
+            }
             "minecraft:wmp" => PieceKind::Mansion {
                 placed: Placed {
                     template: template::find(&format!(
@@ -455,6 +497,65 @@ pub struct Start {
     pub structure: u16,
     pub chunk: (i32, i32),
     pub pieces: Vec<Piece>,
+}
+
+/// As [`Start::place`], for the pieces alone.
+pub fn place_pieces(
+    pieces: &mut [Piece],
+    world: &mut impl World,
+    random: &mut FeatureRandom,
+    clip: &Bounds,
+) {
+    let base = pieces[0].bounds.min[1];
+    for piece in &mut *pieces {
+        if piece.bounds.touches(clip) {
+            pieces::place(piece, world, random, clip, base);
+        }
+    }
+    if matches!(pieces[0].kind, PieceKind::Mansion { .. }) {
+        pieces::mansion_foundation(world, clip, bounds(pieces), pieces);
+    }
+}
+
+/// Places what [`Plan::Jigsaw`] laid out in one go. `keep` leaves the
+/// pieces' jigsaw blocks standing with their data.
+///
+/// [`Plan::Jigsaw`]: crate::command::Plan::Jigsaw
+pub fn place_jigsaws(
+    pieces: &[Piece],
+    world: &mut impl World,
+    random: &mut FeatureRandom,
+    clip: &Bounds,
+    keep: bool,
+) {
+    let base = pieces[0].bounds.min[1];
+    for piece in pieces {
+        let PieceKind::Jigsaw(layout) = &piece.kind else {
+            unreachable!("only jigsaw pieces are laid out from a pool");
+        };
+        pieces::jigsaw::place(layout, world, random, clip, base, keep);
+    }
+}
+
+/// The box around every piece. There is always one.
+pub fn bounds(pieces: &[Piece]) -> Bounds {
+    pieces
+        .iter()
+        .map(|piece| piece.bounds)
+        .reduce(Bounds::joined)
+        .expect("a start has pieces")
+}
+
+/// How far the features among these pieces can reach. Their own bounds are
+/// one block, and a tree at the edge writes past the box around every piece.
+///
+/// A ruined portal spreads netherrack past its box too, but in vanilla that
+/// stops at a chunk nobody has loaded.
+pub fn overhangs(pieces: &[Piece]) -> impl Iterator<Item = Bounds> {
+    pieces.iter().filter_map(|piece| match &piece.kind {
+        PieceKind::Jigsaw(layout) => layout.overhang(),
+        _ => None,
+    })
 }
 
 impl Start {
@@ -505,12 +606,7 @@ impl Start {
 
     /// The box around every piece. A start always has a piece.
     pub fn bounds(&self) -> Bounds {
-        let bounds = self
-            .pieces
-            .iter()
-            .map(|piece| piece.bounds)
-            .reduce(Bounds::joined)
-            .expect("a start has pieces");
+        let bounds = bounds(&self.pieces);
         if bake::structure(usize::from(self.structure))
             .kind()
             .adjusts_terrain()
@@ -557,18 +653,7 @@ impl Start {
     /// Places every piece that reaches into `clip`, the chunk being
     /// decorated, in order and from one random, as vanilla does.
     pub fn place(&mut self, world: &mut impl World, random: &mut FeatureRandom, clip: &Bounds) {
-        let base = self.pieces[0].bounds.min[1];
-        for piece in &mut self.pieces {
-            if piece.bounds.touches(clip) {
-                pieces::place(piece, world, random, clip, base);
-            }
-        }
-        if matches!(
-            bake::structure(usize::from(self.structure)).kind(),
-            Kind::Mansion
-        ) {
-            pieces::mansion_foundation(world, clip, self.bounds(), &self.pieces);
-        }
+        place_pieces(&mut self.pieces, world, random, clip);
     }
 
     /// The start as vanilla saves it under its structure's id.
@@ -593,8 +678,16 @@ impl Start {
             return None;
         }
         let structure = bake::find_structure(id)?;
-        let pieces: Option<Vec<Piece>> = tag
-            .list("Children")?
+        let children = tag.list("Children")?;
+        if matches!(bake::structure(structure).kind(), Kind::EndCity)
+            && (children.len() > pieces::end_city::LIMIT
+                || children.iter().any(|child| {
+                    child.as_compound().and_then(|piece| piece.str("id")) != Some("minecraft:ecp")
+                }))
+        {
+            return None;
+        }
+        let pieces: Option<Vec<Piece>> = children
             .iter()
             .map(|piece| Piece::from_nbt(piece.as_compound()?))
             .collect();

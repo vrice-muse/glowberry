@@ -1,3 +1,4 @@
+use crate::world::wait::Wait;
 use crate::{
     game::{
         Game, Joining, commands,
@@ -16,7 +17,6 @@ use glowberry_protocol::{
         play,
     },
 };
-use std::time::{Duration, Instant};
 
 fn counters(bytes: &[u8]) -> Vec<(i32, i32, i32)> {
     let mut input = Reader::new(bytes);
@@ -70,10 +70,9 @@ fn reconnect(game: &mut Game) -> OutboundReceiver {
     };
     game.leave(player.conn, None);
     game.begin_join(join);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut wait = Wait::new("the player");
     while game.players.is_empty() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
+        wait.on_world(&game.world);
         game.world.tick();
         game.finish_joins();
     }
@@ -501,6 +500,8 @@ fn movement(game: &mut Game, check: &mut impl FnMut(&Game, &str)) {
     }
     game.players[0].sprinting = false;
     game.players[0].position = [8.5, 105., 8.5];
+    // The recorder ticks here too, which takes the player out of the water.
+    game.tick_movement(0);
     game.players[0].inventory.set_slot(6, stack("elytra", 1));
     game.start_gliding(0);
     ticks(game, 5);

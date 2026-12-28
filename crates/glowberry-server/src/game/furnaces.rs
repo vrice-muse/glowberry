@@ -1,15 +1,15 @@
 use glowberry_data::property::LIT;
-use glowberry_protocol::packets::block::BlockPos;
+use glowberry_protocol::packets::{block::BlockPos, play::VibrationTarget};
 
 use super::{Game, Player};
 use crate::{
-    block::{BlockWorld, flags},
+    block::flags,
     block_entity::{
         BlockEntity, BlockEntityData, StorageItems, brewing,
         furnace::{Furnace, FurnaceKind},
     },
     container::OpenContainer,
-    world::InventoryTick,
+    world::{InventoryTick, chunk::ChunkPos},
 };
 
 impl Game {
@@ -46,8 +46,10 @@ impl Game {
     }
 
     pub(super) fn tick_block_entities(&mut self) {
+        self.tick_bells();
         self.tick_moving_blocks();
         self.tick_shulker_lids();
+        self.world.sweep_solid_bodies();
         let count = self.world.begin_inventory_ticks();
         for index in 0..count {
             if !self.world.inventory_active(index) {
@@ -62,8 +64,7 @@ impl Game {
                     if let Some(lit) = change.lit
                         && let Some(state) = self.world.block(pos).with(LIT, lit)
                     {
-                        let mut level =
-                            BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                        let mut level = blocks!(self);
                         level.set_block(pos, state, flags::DEFAULT);
                         let effects = std::mem::take(&mut level.effects);
                         self.apply_effects(effects);
@@ -72,11 +73,10 @@ impl Game {
                     self.notify_container_changes();
                 }
                 Some(tick @ (InventoryTick::SongEnded | InventoryTick::Playlist)) => {
-                    let mut level =
-                        BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                    let mut level = blocks!(self);
                     let ended = matches!(tick, InventoryTick::SongEnded);
                     if ended {
-                        level.level_event(None, 1011, pos, 0);
+                        crate::block::display::stop(&mut level, pos);
                     }
                     crate::block::display::advance(&mut level, pos);
                     if !level
@@ -96,6 +96,16 @@ impl Game {
                     if drops.iter().any(|stack| !stack.is_empty()) {
                         self.changes.record(pos, true);
                         for stack in drops {
+                            // Each dish done is heard for itself.
+                            if !stack.is_empty() {
+                                let mut level = blocks!(self);
+                                let state = level.block(pos);
+                                level.emit_game_event(
+                                    pos,
+                                    glowberry_data::game_event::BLOCK_CHANGE,
+                                    state,
+                                );
+                            }
                             self.spawn_block_drop(pos, stack);
                         }
                     }
@@ -104,7 +114,36 @@ impl Game {
                 Some(InventoryTick::Hopper(hopper)) => self.tick_hopper(pos, hopper),
                 Some(InventoryTick::Beacon(tick)) => self.tick_beacon(pos, tick),
                 Some(InventoryTick::Conduit(tick)) => self.tick_conduit(pos, tick),
+                Some(InventoryTick::Sensor) => {
+                    let view = super::Present {
+                        entities: &self.entities,
+                        players: &self.players,
+                    };
+                    let listened =
+                        self.world
+                            .tick_sensor(index, pos, &self.rules, &mut self.changes, view);
+                    if let Some((from, ticks)) = listened.shown {
+                        self.show_vibration(from, ticks, VibrationTarget::Block(pos));
+                    }
+                    self.apply_effects(listened.effects);
+                    if let Some(cause) = listened.shriek {
+                        self.hear_shrieker(pos, cause);
+                    }
+                }
+                Some(InventoryTick::Gateway) => self.announce_gateway(pos),
+                Some(InventoryTick::Sculk) => self.spread_sculk(index, pos),
                 Some(InventoryTick::Hive) => self.tick_hive(pos),
+                Some(InventoryTick::Beat) => {
+                    if self.world.post_event(
+                        &self.rules,
+                        glowberry_data::game_event::JUKEBOX_PLAY,
+                        crate::world::vibrations::centre(pos),
+                        false,
+                        None,
+                    ) {
+                        self.start_dancing(pos);
+                    }
+                }
                 Some(InventoryTick::Idle) => {}
                 Some(InventoryTick::CraftEnded) => {
                     self.world.sleep_inventory(index);
@@ -113,8 +152,7 @@ impl Game {
                         .block(pos)
                         .with(glowberry_data::property::CRAFTING, false)
                     {
-                        let mut level =
-                            BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                        let mut level = blocks!(self);
                         level.set_block(pos, state, flags::DEFAULT);
                         let effects = level.effects;
                         self.apply_effects(effects);
@@ -127,6 +165,7 @@ impl Game {
         if self.world.game_time() % 20 == 0 {
             self.look_at_the_sky();
         }
+        self.tick_springs();
         self.tick_hearts();
         self.tick_spawners();
         self.notify_container_changes();
@@ -160,7 +199,7 @@ impl Game {
             brewing::Tick::default()
         };
         if change.finished || bottles != state {
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             if change.finished {
                 level.level_event(None, 1035, pos, 0);
             }
@@ -180,12 +219,16 @@ impl Game {
     /// Daylight detectors read the sky once a second, all on the same tick.
     fn look_at_the_sky(&mut self) {
         let mut detectors = self.world.take_daylight_detectors();
+        let waiting: Vec<_> = detectors
+            .extract_if(.., |pos| self.world.forced.still(ChunkPos::of_block(*pos)))
+            .collect();
         if !detectors.is_empty() {
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             level.update_daylight(&mut detectors);
             let effects = std::mem::take(&mut level.effects);
             self.apply_effects(effects);
         }
+        detectors.extend(waiting);
         self.world.keep_daylight_detectors(detectors);
     }
 

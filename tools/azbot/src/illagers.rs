@@ -40,23 +40,21 @@ async fn check(bot: &Client) -> eyre::Result<()> {
     select(bot, "minecraft:diamond_sword").await?;
     let health = bot.health()?;
     bot.write_command_packet(
-        "summon pillager 8.5 -60 10.5 {PatrolLeader:1b,Patrolling:1b,Health:4.0f}",
+        "summon pillager 8.5 -60 10.5 {equipment:{mainhand:{id:crossbow}},PatrolLeader:1b,Patrolling:1b,Health:4.0f}",
     );
     let mut charged = false;
     for _ in 0..180 {
         if let Some(captain) = bot.nearest_entity_by::<(), With<Pillager>>(|_| true)? {
             charged |= captain.component::<PillagerIsChargingCrossbow>()?.0;
             if charged && bot.health()? < health {
-                captain.look_at()?;
-                captain.attack();
                 break;
             }
         }
         bot.wait_ticks(1).await;
     }
     eyre::ensure!(charged && bot.health()? < health, "no crossbow hit");
-    bot.wait_ticks(15).await;
-    for _ in 0..12 {
+    // A crossbow hit can push us out of sword reach. Close the gap before swinging.
+    for _ in 0..14 {
         if bot
             .menu()?
             .slots()
@@ -65,9 +63,21 @@ async fn check(bot: &Client) -> eyre::Result<()> {
         {
             break;
         }
-        if let Some(drop) = bot.nearest_entity_by::<&ItemItem, With<Item>>(|item: &ItemItem| {
-            item.0.kind() == ItemKind::OminousBottle
-        })? {
+        if let Some(captain) = bot.nearest_entity_by::<(), With<Pillager>>(|_| true)?
+            && captain.health()? > 0.
+        {
+            let at = captain.position()?;
+            if at.distance_to(bot.position()?) > 2.5 {
+                bot.write_command_packet(&format!("tp @s {} -60 {}", at.x, at.z));
+            } else if !bot.has_attack_cooldown() {
+                captain.look_at()?;
+                captain.attack();
+            }
+        } else if let Some(drop) =
+            bot.nearest_entity_by::<&ItemItem, With<Item>>(|item: &ItemItem| {
+                item.0.kind() == ItemKind::OminousBottle
+            })?
+        {
             let at = drop.position()?;
             bot.write_command_packet(&format!("tp @s {} -60 {}", at.x, at.z));
         }
@@ -85,7 +95,9 @@ async fn check(bot: &Client) -> eyre::Result<()> {
     bot.write_command_packet("effect give @s instant_health 1 3");
     wait_for(bot, "health did not recover", || Ok(bot.health()? >= 20.)).await?;
     let health = bot.health()?;
-    bot.write_command_packet("summon vindicator 8.5 -60 15.5 {Health:4.0f}");
+    bot.write_command_packet(
+        "summon vindicator 8.5 -60 15.5 {equipment:{mainhand:{id:iron_axe}},Health:4.0f}",
+    );
     wait_for(bot, "vindicator never reached the player", || {
         Ok(bot.health()? < health
             && bot
@@ -104,8 +116,17 @@ async fn check(bot: &Client) -> eyre::Result<()> {
     .await?;
     bot.write_command_packet("effect give @s resistance 30 4");
     bot.write_command_packet("tp @s 8.5 -60 4.5");
-    bot.wait_ticks(10).await;
-    bot.write_command_packet("summon evoker 8.5 -60 7.5");
+    wait_for(bot, "not in position for the evoker", || {
+        Ok(bot
+            .position()?
+            .distance_to(azalea::Vec3::new(8.5, -60., 4.5))
+            < 0.1)
+    })
+    .await?;
+    // Keep the caster in sight while it rolls for a target.
+    bot.write_command_packet(
+        r#"summon evoker 8.5 -60 7.5 {attributes:[{id:"minecraft:movement_speed",base:0.0d}]}"#,
+    );
     let mut vex = false;
     // Vex hits can knock the player away between casts.
     for tick in 0..240 {

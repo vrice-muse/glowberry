@@ -7,6 +7,8 @@ mod auth;
 mod block;
 mod block_entity;
 mod books;
+#[cfg(test)]
+mod checks;
 #[cfg(not(target_arch = "wasm32"))]
 mod compiled_mods;
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -20,8 +22,10 @@ mod effects;
 mod enchantments;
 mod entity;
 mod experience;
+#[cfg(not(target_arch = "wasm32"))]
+mod files;
 mod game;
-#[cfg(feature = "embedded")]
+#[cfg(any(test, feature = "embedded"))]
 pub use game::embedded;
 #[cfg(feature = "block-updates")]
 pub use glowberry_block_updates as block_updates;
@@ -34,17 +38,25 @@ mod loot;
 mod memory;
 #[cfg_attr(target_arch = "wasm32", path = "net/local.rs")]
 mod net;
+mod notices;
 // Only the list of enabled packs is needed without the disk loader.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod packs;
 mod player_data;
 mod potion;
 mod recipe_book;
+#[cfg(not(target_arch = "wasm32"))]
+mod remote;
 mod rng;
 mod vitals;
+#[cfg(not(target_arch = "wasm32"))]
+mod watchdog;
 mod world;
 
-use std::sync::{RwLock, atomic::AtomicUsize};
+use std::{
+    net::IpAddr,
+    sync::{RwLock, atomic::AtomicUsize},
+};
 #[cfg(not(target_arch = "wasm32"))]
 use std::{process::ExitCode, sync::Arc};
 
@@ -56,7 +68,6 @@ use tokio::sync::Notify;
 use tracing::{error, info, warn};
 #[cfg(not(target_arch = "wasm32"))]
 use tracing_subscriber::EnvFilter;
-#[cfg(not(target_arch = "wasm32"))]
 use uuid::Uuid;
 
 /// State the network tasks and the game thread both read.
@@ -64,6 +75,12 @@ pub(crate) struct Shared {
     pub config: Config,
     /// Players in the play phase, for the server list.
     pub online: AtomicUsize,
+    /// Those players, for the names a server list shows.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub listed: RwLock<Vec<net::Listed>>,
+    /// The icon a server list shows, as a `data:` address.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub icon: Option<Box<str>>,
     /// Identifies this server run to clients.
     #[cfg(not(target_arch = "wasm32"))]
     pub session_id: Uuid,
@@ -71,6 +88,22 @@ pub(crate) struct Shared {
     pub admin: RwLock<admin::AdminLists>,
     /// Notified by `/stop` to bring down the network listener and save.
     pub shutdown: Notify,
+}
+
+impl Shared {
+    /// Whether a player may join: bans, the whitelist, IP bans, then room for
+    /// one more beside `online`. The login asks before configuration and the
+    /// game asks again before the player joins. A refusal is a JSON text
+    /// component.
+    pub fn admit(&self, uuid: Uuid, ip: IpAddr, online: usize) -> Result<(), String> {
+        let mut admin = self.admin.write().expect("admin lock poisoned");
+        admin.check_login(uuid, ip)?;
+        if online >= self.config.max_players.get() && !admin.bypasses_player_limit(uuid) {
+            let reason = serde_json::json!({ "translate": "multiplayer.disconnect.server_full" });
+            return Err(reason.to_string());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -152,11 +185,10 @@ pub fn launch(mods: &[&glowberry_mod_api::Mod], linked: Option<LinkedBuild>) -> 
             return ExitCode::FAILURE;
         }
     };
+    config.bonus_chest = std::env::args_os().any(|arg| arg == "--bonusChest");
     if config.experimental_end {
         world::enable_experimental_end();
-        warn!(
-            "Experimental End enabled. The exit opens without a dragon fight. Saved void chunks stay void."
-        );
+        warn!("Experimental End enabled. Saved void chunks stay void.");
     }
     if pregen {
         if let Err(message) = content::open(eula, None, linked.as_ref(), None) {
@@ -171,7 +203,7 @@ pub fn launch(mods: &[&glowberry_mod_api::Mod], linked: Option<LinkedBuild>) -> 
             }
         };
     }
-    let registrations = match compiled_mods::Registrations::load(mods) {
+    let mut registrations = match compiled_mods::Registrations::load(mods) {
         Ok(registrations) => registrations,
         Err(message) => {
             error!("{message}");
@@ -189,16 +221,33 @@ pub fn launch(mods: &[&glowberry_mod_api::Mod], linked: Option<LinkedBuild>) -> 
             tracing::warn!("No player certificate keys available, secure chat is disabled");
         }
     }
-    let admin = admin::AdminLists::load(".", config.whitelist_enabled);
-    let shared = Arc::new(Shared {
-        config,
-        online: AtomicUsize::new(0),
-        session_id: Uuid::new_v4(),
-        admin: RwLock::new(admin),
-        shutdown: Notify::new(),
-    });
-
-    let launch_plan = match guest_launcher::resolve(&shared.config.world) {
+    let (events, receiver) = std::sync::mpsc::channel();
+    // Before the world opens, since a mistake in the settings ends here.
+    let (services, remote) = match remote::Services::new(&config, &events) {
+        Ok(services) => services.unzip(),
+        Err(message) => {
+            error!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut admin = match admin::AdminLists::load(".", config.whitelist_enabled) {
+        Ok(admin) => admin,
+        Err(message) => {
+            error!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Some(services) = &services {
+        admin.notices = services.notices.clone();
+    }
+    let offers = match net::Offers::load(&config, std::path::Path::new(net::CONDUCT_DIR)) {
+        Ok(offers) => offers,
+        Err(message) => {
+            error!("{message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let launch_plan = match guest_launcher::resolve(&config.world) {
         Ok(plan) => plan,
         Err(message) => {
             error!("{message}");
@@ -206,21 +255,32 @@ pub fn launch(mods: &[&glowberry_mod_api::Mod], linked: Option<LinkedBuild>) -> 
         }
     };
 
+    // Networking is light next to the game thread; a couple of workers is plenty.
+    let network = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("building the Tokio runtime")
+    };
+    // Only management accepts clients while the world loads. On any early
+    // return dropping the runtime closes its listener and client tasks.
+    let early_runtime = config.management.as_ref().map(|settings| {
+        let runtime = network();
+        let services = services.as_ref().expect("management enabled");
+        runtime.block_on(services.start_management(settings));
+        runtime
+    });
+
     // Refuse an unusable world before initialising a guest or accepting logins.
     // Linked mods can supply resources without a pack listing. Send the full
     // registry whenever one is linked so clients see any replacements.
-    let mut custom_transformers = linked.is_some();
-    let world = match world::World::open_with_content(
-        &shared.config,
+    let custom_transformers = linked.is_some();
+    let mut world = match world::World::open_with_content(
+        &config,
         entity::mob::MobRegistry::vanilla(),
         std::path::Path::new(packs::MODS_DIR),
-        |resources| {
-            use glowberry_bake::Source;
-            custom_transformers |= resources
-                .as_ref()
-                .is_some_and(|pack| pack.list("data/minecraft/block_transformer").is_ok());
-            content::open(eula, None, linked.as_ref(), resources)
-        },
+        |resources| content::open(eula, None, linked.as_ref(), resources),
     ) {
         Ok(world) => world,
         Err(message) => {
@@ -228,27 +288,52 @@ pub fn launch(mods: &[&glowberry_mod_api::Mod], linked: Option<LinkedBuild>) -> 
             return ExitCode::FAILURE;
         }
     };
+    registrations
+        .install_events(Arc::get_mut(&mut world.block_rules).expect("rules are not yet shared"));
+    // Only a new world needed them, and they can be long.
+    config.generator_settings = String::new();
+    config.initial_enabled_packs = Vec::new();
+    config.initial_disabled_packs = Vec::new();
+    let shared = Arc::new(Shared {
+        icon: net::icon(&config.world),
+        config,
+        online: AtomicUsize::new(0),
+        listed: RwLock::default(),
+        session_id: Uuid::new_v4(),
+        admin: RwLock::new(admin),
+        shutdown: Notify::new(),
+    });
+
     // Building the terrain generator and finding spawn leave megabytes of
     // freed heap that chunks, allocated on other threads, never reuse.
     memory::trim();
 
-    let (events, receiver) = std::sync::mpsc::channel();
+    let bell = Arc::new(events.clone());
     let improved_carts = world.cart_speed_limit().is_some();
     let game_shared = shared.clone();
+    let weak_bell = Arc::downgrade(&bell);
     let guest_payloads = matches!(launch_plan, guest_launcher::LaunchPlan::Tier1 { .. });
     // A guest owns thread-local state. Wait for that thread to finish
     // initialisation before accepting connections to a modded server.
     let (started, ready) = std::sync::mpsc::sync_channel(1);
-    let (failure, mut failed) = tokio::sync::watch::channel(false);
+    let failure = world.homes().failure.clone();
+    let mut failed = failure.subscribe();
+    if *failed.borrow() {
+        return ExitCode::FAILURE;
+    }
     let game_failure = failure.clone();
     let game = std::thread::Builder::new()
         .name("game".into())
         .spawn(move || {
             game::run(
                 game_shared,
-                receiver,
+                game::Inbox {
+                    events: receiver,
+                    remote,
+                    bell: weak_bell,
+                },
                 world,
-                registrations.0,
+                registrations.after_break,
                 launch_plan,
                 started,
                 game_failure,
@@ -263,16 +348,14 @@ pub fn launch(mods: &[&glowberry_mod_api::Mod], linked: Option<LinkedBuild>) -> 
         return ExitCode::FAILURE;
     }
 
-    // Networking is light next to the game thread; a couple of workers is plenty.
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("building the Tokio runtime");
+    let runtime = early_runtime.unwrap_or_else(network);
     let shutdown_shared = shared.clone();
     let result = runtime.block_on(async {
-        tokio::select! {
-            result = net::serve(shared, events, guest_payloads, improved_carts, custom_transformers, failure.subscribe()) => result,
+        if let Some(services) = &services {
+            services.start(&shared).await;
+        }
+        let result = tokio::select! {
+            result = net::serve(shared, events, offers, guest_payloads, improved_carts, custom_transformers, failure.subscribe()) => result,
             _ = failed.changed() => {
                 drop(failed);
                 // The listener is gone. Give the remaining connections one
@@ -288,12 +371,17 @@ pub fn launch(mods: &[&glowberry_mod_api::Mod], linked: Option<LinkedBuild>) -> 
                 info!("stopping the server");
                 Ok(())
             }
+        };
+        if let Some(services) = services {
+            services.stop().await;
         }
+        result
     });
     // Dropping the runtime drops every connection and with them the last
     // event senders, which tells the game thread to save and stop.
     drop(runtime);
-    if game.join().is_err() {
+    drop(bell);
+    if game.join().is_err() || *failure.borrow() {
         // The panic hook already reported the cause and location.
         return ExitCode::FAILURE;
     }
@@ -320,7 +408,7 @@ async fn shutdown_signal() {
 /// Resident set size, from `/proc/self/statm`. Linux only.
 #[cfg(target_os = "linux")]
 pub(crate) fn rss_bytes() -> Option<u64> {
-    #[cfg(feature = "embedded")]
+    #[cfg(any(test, feature = "embedded"))]
     if host::embedded() {
         return None;
     }

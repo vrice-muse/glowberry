@@ -1,6 +1,6 @@
 //! Vanilla stores all command values of a namespace in one level file.
 use super::{World, io::LevelFile};
-use glowberry_nbt::Compound;
+use glowberry_nbt::{Compound, Tag};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -9,6 +9,22 @@ struct Entry {
     data: Compound,
     dirty: bool,
     writable: bool,
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self {
+            data: Compound::new().with("contents", Compound::new()),
+            dirty: false,
+            writable: true,
+        }
+    }
+}
+
+impl Entry {
+    fn contents(&mut self) -> Option<&mut Compound> {
+        self.data.compound_mut("contents")
+    }
 }
 
 fn valid(namespace: &str) -> bool {
@@ -81,6 +97,10 @@ impl World {
     }
 
     pub(crate) fn command_storage(&self, id: &str) -> Option<&Compound> {
+        self.command_storage_tag(id)?.as_compound()
+    }
+
+    pub(crate) fn command_storage_tag(&self, id: &str) -> Option<&Tag> {
         let (namespace, key) = id.split_once(':')?;
         self.state()
             .storage
@@ -88,30 +108,65 @@ impl World {
             .get(namespace)?
             .data
             .compound("contents")?
-            .compound(key)
+            .get(key)
     }
 
-    pub(crate) fn store_command_data(&mut self, id: &str, value: Compound) {
-        let Some((namespace, key)) = id.split_once(':') else {
-            return;
+    /// Puts exactly this in a storage, even nothing, which no command can.
+    #[cfg(test)]
+    pub(crate) fn store_command_data(&mut self, id: &str, data: Compound) {
+        let (namespace, key) = id.split_once(':').unwrap();
+        let storages = &mut self.state_mut().storage.0;
+        let entry = storages.entry(namespace.to_owned()).or_default();
+        entry.contents().unwrap().insert(key, data);
+        entry.dirty = true;
+    }
+
+    /// Whether the next save writes a namespace's file.
+    #[cfg(test)]
+    pub(crate) fn command_storage_unsaved(&self, namespace: &str) -> bool {
+        let entry = self.state().storage.0.get(namespace);
+        entry.is_some_and(|entry| entry.dirty)
+    }
+
+    /// Changes a storage in place. One starts when something first goes in
+    /// it and is gone once nothing is left. `change` also says through its
+    /// second argument whether it changed anything, which has it saved.
+    pub(crate) fn edit_command_storage<E>(
+        &mut self,
+        id: &str,
+        change: impl FnOnce(&mut Tag, &mut bool) -> Result<usize, E>,
+    ) -> Result<usize, E> {
+        let mut fresh = Tag::compound(Compound::new());
+        let mut changed = false;
+        let Some((namespace, key)) = id.split_once(':').filter(|(name, _)| valid(name)) else {
+            return change(&mut fresh, &mut changed);
         };
-        if !valid(namespace) {
-            return;
+        let is_empty = |tag: &Tag| tag.as_compound().is_some_and(Compound::is_empty);
+        let storages = &mut self.state_mut().storage.0;
+        if let Some(entry) = storages.get_mut(namespace)
+            && let Some(contents) = entry.contents()
+            && let Some(old) = contents.get_mut(key)
+        {
+            let result = change(old, &mut changed);
+            if changed {
+                if is_empty(old) {
+                    contents.remove(key);
+                }
+                entry.dirty = true;
+            }
+            return result;
         }
-        let entry = self
-            .state_mut()
-            .storage
-            .0
-            .entry(namespace.to_owned())
-            .or_insert_with(|| Entry {
-                data: Compound::new().with("contents", Compound::new()),
-                dirty: false,
-                writable: true,
-            });
-        if let Some(contents) = entry.data.compound_mut("contents") {
-            contents.insert(key, value);
-            entry.dirty = true;
+        let result = change(&mut fresh, &mut changed);
+        // A path may have created parents without reaching a writable leaf.
+        // Only a successful write installs a new storage.
+        if matches!(result, Ok(1..)) && !is_empty(&fresh) {
+            let entry = storages.entry(namespace.to_owned()).or_default();
+            if let Some(contents) = entry.contents() {
+                contents.insert(key, fresh);
+                entry.dirty = true;
+            }
         }
+        result
     }
 
     pub(super) fn save_command_storage(&mut self) {

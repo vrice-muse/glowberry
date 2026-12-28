@@ -36,6 +36,7 @@ struct Layered {
     crystals: Vec<[f64; 3]>,
     /// Where a fluid tick was scheduled.
     fluid_ticks: BTreeSet<[i32; 3]>,
+    block_ticks: Vec<[i32; 3]>,
     post_processing: Vec<[i32; 3]>,
     biome: u16,
     brightness: u8,
@@ -79,6 +80,7 @@ impl Layered {
             entities: BTreeMap::new(),
             crystals: Vec::new(),
             fluid_ticks: BTreeSet::new(),
+            block_ticks: Vec::new(),
             post_processing: Vec::new(),
             biome: biomes.id_of(biome).unwrap() as u16,
             brightness: 0,
@@ -102,6 +104,14 @@ impl Layered {
 }
 
 impl FeatureWorld for Layered {
+    fn with_level_random<T>(
+        &mut self,
+        draw: impl FnOnce(&mut dyn glowberry_terrain::random::Rng) -> T,
+    ) -> T {
+        // FeatureProbe supplies a fresh source for each level request.
+        draw(&mut glowberry_terrain::random::Legacy::new(0))
+    }
+
     fn block(&self, x: i32, y: i32, z: i32) -> BlockState {
         self.changed
             .get(&[x, y, z])
@@ -130,7 +140,9 @@ impl FeatureWorld for Layered {
         self.crystals.push(pos);
     }
 
-    fn schedule_block_tick(&mut self, _: i32, _: i32, _: i32, _: BlockId) {}
+    fn schedule_block_tick(&mut self, x: i32, y: i32, z: i32, _: BlockId) {
+        self.block_ticks.push([x, y, z]);
+    }
 
     fn schedule_fluid_tick(&mut self, x: i32, y: i32, z: i32, _: FluidId) {
         self.fluid_ticks.insert([x, y, z]);
@@ -320,6 +332,32 @@ fn single_block_features_require_support() {
 }
 
 #[test]
+fn pale_carpet_climbs_individual_sides_without_spending_feature_draws() {
+    let mut level = Layered::new("bedrock,stone*63", "minecraft:pale_garden");
+    for (x, z) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+        for y in 0..=1 {
+            level.set_block(x, y, z, glowberry_data::block::STONE);
+        }
+    }
+    let carpet = Feature::SimpleBlock {
+        provider: StateProvider::Simple(glowberry_data::block::PALE_MOSS_CARPET),
+        schedule_tick: false,
+    };
+    let mut random = FeatureRandom::new(1);
+    assert!(carpet.place(&mut level, &mut random, [0, 0, 0], &|_, _| true));
+    for side in ["north", "east", "south", "west"] {
+        let (base, top) = if side == "south" {
+            ("low", "none")
+        } else {
+            ("tall", "low")
+        };
+        assert_eq!(level.block(0, 0, 0).get_str(side), Some(base));
+        assert_eq!(level.block(0, 1, 0).get_str(side), Some(top));
+    }
+    assert_eq!(random.next_i64(), -1_033_667_707_451_936_253);
+}
+
+#[test]
 fn small_mushrooms_survive_on_sturdy_ground_in_bright_light() {
     for block in ["brown_mushroom", "red_mushroom"] {
         let mushroom = Feature::SimpleBlock {
@@ -344,6 +382,23 @@ fn small_mushrooms_survive_on_sturdy_ground_in_bright_light() {
             );
         }
     }
+}
+
+#[test]
+fn overlapping_spruces_skip_the_leaf_supported_by_its_neighbour() {
+    let spruce = configured_feature("minecraft:spruce");
+    let mut level = Layered::new("bedrock,stone*124,dirt*3,grass_block", "minecraft:plains");
+    let mut random = FeatureRandom::new(1);
+    spruce.place(&mut level, &mut random, [0, 65, 0], &|_, _| false);
+    level.block_ticks.clear();
+    spruce.place(&mut level, &mut random, [3, 65, 1], &|_, _| false);
+
+    // The new leaf at z=0 is three steps from a log via the old leaf at -1.
+    // Only the old leaf asks for a check when the two meet.
+    assert_eq!(
+        &level.block_ticks[6..9],
+        &[[1, 67, -1], [1, 67, 2], [1, 69, 0]]
+    );
 }
 
 /// A supported fallen-log mushroom survives the neighbouring canopy's shape update.
@@ -395,6 +450,74 @@ fn placed_blocks(
         .collect();
     found.sort_by_key(|(pos, _)| *pos);
     found
+}
+
+#[test]
+fn pale_carpet_climbs_two_layers_of_leaves() {
+    use glowberry_data::block::PALE_MOSS_CARPET;
+
+    let mut level = Layered::new(
+        "bedrock,stone*63 / 1..1 0..0 : bedrock,stone*63,oak_leaves*2",
+        "minecraft:pale_garden",
+    );
+    let carpet = Feature::SimpleBlock {
+        provider: StateProvider::Simple(PALE_MOSS_CARPET),
+        schedule_tick: false,
+    };
+    assert!(carpet.place(
+        &mut level,
+        &mut FeatureRandom::new(1),
+        [0, 0, 0],
+        &|_, _| true
+    ));
+    assert_eq!(level.block(0, 0, 0).get_str("east"), Some("tall"));
+    assert_eq!(level.block(0, 1, 0).get_str("east"), Some("low"));
+}
+
+#[test]
+fn tree_growing_beside_pale_carpet_adds_a_low_side() {
+    let carpet = placed_blocks(
+        "bedrock,stone*124,dirt*3,grass_block / 1..1 0..0 : bedrock,stone*124,dirt*3,grass_block,pale_moss_carpet",
+        "minecraft:oak",
+        1,
+        [0, 65, 0],
+        "minecraft:pale_moss_carpet",
+    );
+    assert_eq!(
+        carpet,
+        [(
+            [1, 65, 0],
+            glowberry_data::block::PALE_MOSS_CARPET
+                .with_str("west", "low")
+                .unwrap()
+        )]
+    );
+}
+
+#[test]
+fn sculk_vein_spreads_around_a_corner_instead_of_onto_sculk() {
+    for support in ["sculk", "sculk_catalyst", "deepslate"] {
+        let plot =
+            format!("air / -1..-1 0..0 : air*64,deepslate / -1..-1 -1..-1 : air*64,{support}");
+        let faces = placed_blocks(
+            &plot,
+            "minecraft:sculk_vein",
+            5,
+            [0, 0, 0],
+            "minecraft:sculk_vein",
+        );
+        let (pos, face) = if support == "deepslate" {
+            ([0, 0, -1], "west")
+        } else {
+            ([-1, 1, 0], "down")
+        };
+        assert_eq!(faces.len(), 2);
+        assert!(
+            faces
+                .iter()
+                .any(|&(at, state)| at == pos && state.get_str(face) == Some("true"))
+        );
+    }
 }
 
 const FOREST_FLOOR: &str = "bedrock,stone*124,dirt*3,grass_block";
@@ -963,7 +1086,7 @@ fn geodes_give_up_with_two_points_in_air() {
 
 #[test]
 fn sculk_cursor_can_pass_a_sensor_from_the_side() {
-    use crate::underground::step_is_clear;
+    use crate::sculk::step_is_clear;
 
     // The deep dark probe's cursor could pass a sensor's side. The sensor's
     // base stopped it from squeezing past the adjacent deepslate.
@@ -981,7 +1104,7 @@ fn sculk_cursor_can_pass_a_sensor_from_the_side() {
 /// a full collision cube. Rejected starts consume no random draws.
 #[test]
 fn sculk_patch_start_predicate() {
-    use crate::underground::SculkPatch;
+    use crate::sculk::SculkPatch;
 
     let patch = SculkPatch::parse(&serde_json::json!({
         "charge_count": 1,
@@ -1029,7 +1152,7 @@ fn sculk_patch_start_predicate() {
 /// state so a face added back onto the discharging cell is dropped.
 #[test]
 fn sculk_vein_corner_wrap_and_stale_scrub() {
-    use crate::underground::SculkPatch;
+    use crate::sculk::SculkPatch;
 
     let patch = SculkPatch::parse(&serde_json::json!({
         "charge_count": 1,
@@ -1084,7 +1207,7 @@ fn sculk_vein_corner_wrap_and_stale_scrub() {
 /// `[1, 24]` and capped at half the current charge (minimum loss 1).
 #[test]
 fn sculk_growth_charge_decays_with_distance() {
-    use crate::underground::try_place_growth;
+    use crate::sculk::{GENERATED, feed_sculk};
 
     let mut level = Layered::new("deepslate*128", "minecraft:deep_dark");
     // Find a seed whose first two draws trigger both `below(5) == 0` and `below(10) == 0`.
@@ -1104,7 +1227,7 @@ fn sculk_growth_charge_decays_with_distance() {
         ([12, 16, 0], 132), // 3D distance = 20 -> floor(200 * 0.5 * (19/23)^2) = 68
     ] {
         let mut random = FeatureRandom::new(seed);
-        let remaining = try_place_growth(&mut level, &mut random, pos, [0, 0, 0], 200);
+        let remaining = feed_sculk(&mut level, &mut random, pos, [0, 0, 0], 200, &GENERATED);
         assert_eq!(remaining, expected, "pos {pos:?}");
     }
 }

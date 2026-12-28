@@ -5,6 +5,7 @@ use super::{Cart, Kind};
 use crate::{
     block::{DirectionExt, rails, relative},
     entity::{
+        current::Immersion,
         mob::block_at,
         physics::{self, Terrain},
     },
@@ -23,6 +24,13 @@ pub struct Passage {
     pub impact: bool,
     pub landed: f64,
     pub contacts: u8,
+    pub off_rail: bool,
+    /// How high it stood as it set off along a rail. On a slope that is the
+    /// top of it.
+    pub tread: Option<f64>,
+    pub splashed: bool,
+    /// The game event of the stride it ended.
+    pub stride: Option<u16>,
 }
 
 struct Track {
@@ -234,8 +242,72 @@ impl Cart {
         push: Option<[f64; 2]>,
         obstacles: &[Aabb],
     ) -> Passage {
+        let before = Immersion::of(world, self.bounds());
+        let water = before.water().is_some();
+        let lava = before.lava().is_some();
+        if lava {
+            self.fall *= 0.5;
+        }
+        let from = self.pos;
+        let mut path = self.travel(world, limit, occupied, push, obstacles, water);
+        let grip = f64::from(physics::grip(world, self.pos, || {
+            physics::footing(world, &self.bounds(), None, physics::REACH)
+        }));
+        self.velocity[0] *= grip;
+        self.velocity[2] *= grip;
+        // The blocks it ends up in act on it a second time.
+        let slid = self.touch(world);
+        let around = Immersion::of(world, self.bounds());
+        around.carry(&mut self.velocity);
+        let delta = std::array::from_fn(|axis| self.pos[axis] - from[axis]);
+        // Over the lip of a slope there is nothing under it for a tick.
+        let grounded = path.tread.map_or(self.on_ground, |y| {
+            let under = block_at([self.pos[0], y - 1., self.pos[2]]);
+            !world.block(under).data().is_air()
+        });
+        path.stride = self.stride.travel(delta, grounded, water);
+        path.splashed = self.soaked.enters(around.water().is_some());
+        if lava {
+            // A cart already in lava loses far more of its fall than a boat.
+            self.fall *= 0.25;
+        }
+        if around.lava().is_some() {
+            self.fall *= 0.5;
+        }
+        if slid {
+            self.fall = from[1] - self.pos[1];
+        }
+        // Unlike a mob, it can drop clean through water without a splash.
+        if self.fall > 0. && Immersion::touches_water(world, self.bounds()) {
+            self.fall = 0.;
+        }
+        path
+    }
+
+    /// A cart only feels the blocks it stops in, not those on the way. Returns
+    /// whether it slid down honey.
+    fn touch(&mut self, world: &dyn Terrain) -> bool {
+        let bounds = self.bounds();
+        physics::BlockContact::apply(
+            world,
+            bounds,
+            [[0.; 3]; 2],
+            self.on_ground,
+            &mut self.velocity,
+        )
+        .slid
+    }
+
+    fn travel(
+        &mut self,
+        world: &dyn Terrain,
+        limit: Option<f64>,
+        occupied: bool,
+        push: Option<[f64; 2]>,
+        obstacles: &[Aabb],
+        water: bool,
+    ) -> Passage {
         let improved = limit.is_some();
-        let water = physics::in_water(world, self.pos);
         let cap = limit.unwrap_or(0.4)
             * if self.kind == Kind::Furnace { 0.5 } else { 1. }
             * if water { 0.5 } else { 1. };
@@ -249,7 +321,10 @@ impl Cart {
         };
         self.on_ground = false;
         self.fall = 0.;
-        let mut path = Passage::default();
+        let mut path = Passage {
+            tread: Some(track.ends[0][1].max(track.ends[1][1]).floor()),
+            ..Passage::default()
+        };
         track.visit(&mut path);
         let loaded = occupied && !(improved && path.activator == Some(true));
         let course = Course {
@@ -284,9 +359,11 @@ impl Cart {
         if self.on_ground {
             self.velocity = self.velocity.map(|v| v * 0.5);
         }
+        let down = self.velocity[1];
         let moved = physics::collide(world, &self.bounds(), self.velocity);
         self.on_ground = moved.collided[1] && self.velocity[1] < 0.;
         let mut path = Passage {
+            off_rail: true,
             impact: moved.collided[0] || moved.collided[2],
             ..Passage::default()
         };
@@ -309,14 +386,37 @@ impl Cart {
         for i in 0..3 {
             if moved.collided[i] {
                 self.velocity[i] = 0.;
-            } else if !self.on_ground {
-                self.velocity[i] *= f64::from(0.95_f32);
             }
+        }
+        let bounds = self.bounds();
+        let drag = f64::from(0.95_f32);
+        if self.on_ground {
+            let falls = [if water { 0.005 } else { 0.04 }, drag];
+            physics::touch_down(world, &bounds, moved.delta, down, falls, &mut self.velocity);
+        }
+        if self.touch(world) {
+            self.fall = descent;
+        }
+        if !self.on_ground {
+            self.velocity = self.velocity.map(|v| v * drag);
         }
         if improved {
             self.step(start, cap);
+        } else {
+            self.turn(start);
         }
         path
+    }
+
+    /// Standard carts lie level and point the way they went, either end first.
+    fn turn(&mut self, start: [f64; 3]) {
+        self.rotation[1] = 0.;
+        let [x, z] = [0, 2].map(|i| self.pos[i] - start[i]);
+        if x * x + z * z > 0.001 {
+            let yaw = z.atan2(x).to_degrees() as f32;
+            self.flipped = (yaw - self.rotation[0] + 90.).rem_euclid(360.) < 180.;
+            self.rotation[0] = if self.flipped { yaw } else { yaw + 180. };
+        }
     }
 
     /// Standard motion has two different speeds. The displacement is capped
@@ -364,12 +464,7 @@ impl Cart {
             // Leaving the rail loses its height offset without a downhill boost.
             self.pos[1] = track.ends[exit][1].floor();
         }
-        let [x, z] = [0, 2].map(|i| self.pos[i] - start[i]);
-        if x * x + z * z > 0.001 {
-            let yaw = z.atan2(x).to_degrees() as f32;
-            self.flipped = (yaw - self.rotation[0] + 90.).rem_euclid(360.) < 180.;
-            self.rotation = [if self.flipped { yaw } else { yaw + 180. }, 0.];
-        }
+        self.turn(start);
         let rolling = if path.impact { 0. } else { speed };
         let mut out = self.engine(rolling, dir, incoming[1]) * course.drag + drop * 0.05;
         if power == Some(true) {

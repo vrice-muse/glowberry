@@ -1,12 +1,27 @@
 #!/usr/bin/env bash
-# Usage: run.sh seeds <seed>... | trace <seed> | respawn <directory> | pearls <directory> | rabbit-spawns | bat-spawns | water-spawns | bee-spawns | throw-spawns | surface-scan <directory> [seed|flooded] | placements <entity>... | variant-spawns | winter-data | jockeys | slimes | score <x,z>... <continents> <ridges>
+# Usage: run.sh seeds <seed>... | trace <seed> | respawn <directory> | pearls <directory> | rabbit-spawns | wildlife-spawns | bat-spawns | water-spawns | bee-spawns | throw-spawns | surface-scan <directory> [seed|flooded] | spawners <directory> | trials <directory> | vaults <directory> | ominous <directory> | breezes <directory> | wardens <directory> | catalysts <directory> | sculk-spread <directory> | placements <entity>... | variant-spawns | winter-data | jockeys | slimes | score <x,z>... <continents> <ridges>
 set -euo pipefail
 here="$(dirname "$0")"
+if [[ ${1:-} == monument ]]; then
+    export GLOWBERRY_PROBE_WORK="${2:?Pass a fresh output directory}" PROBE_BIOME=minecraft:deep_ocean
+    "$here/../structure-probe/run.sh" place minecraft:monument 1 3 5 'bedrock,stone*95,water*31' guardian-spawns |
+        sed -n 's/^.*boundary /boundary /p'
+    exit
+fi
 if [[ ${1:-} == portal-spawns || ${1:-} == egg-spawners ]]; then
     exec "$here/../mob-probe/run.sh" "${2:?Pass a fresh output directory}" "$1"
 fi
-if [ "${1:-}" = pearls ] || [ "${1:-}" = cart ] || [ "${1:-}" = categories ]; then
+if [ "${1:-}" = pearls ] || [ "${1:-}" = cart ] || [ "${1:-}" = categories ] || [ "${1:-}" = animal-light ]; then
     exec "$here/../run-java.sh" "$here/RespawnProbe.java" "${2:?Pass a fresh output directory}" "$1"
+fi
+if [ "${1:-}" = trials ] || [ "${1:-}" = vaults ] || [ "${1:-}" = ominous ] || [ "${1:-}" = breezes ] || [ "${1:-}" = catalysts ] || [ "${1:-}" = sculk-spread ]; then
+    exec "$here/../run-java.sh" "$here/TrialProbe.java" "${2:?Pass a fresh output directory}" "$(realpath "$here/$1.txt")"
+fi
+if [ "${1:-}" = spawners ]; then
+    exec "$here/../run-java.sh" "$here/SpawnerProbe.java" "${2:?Pass a fresh output directory}" "$(realpath "$here/spawners.txt")"
+fi
+if [ "${1:-}" = wardens ]; then
+    exec "$here/../run-java.sh" "$here/TrialProbe.java" "${2:?Pass a fresh output directory}" "$(realpath "$here/shriekers.txt")" "$(realpath "$here/wardens.txt")"
 fi
 if [ "${1:-}" = respawn ]; then
     work="${2:?Pass a fresh output directory}"
@@ -55,7 +70,7 @@ PYTHON
     fi
     exec "$here/../run-java.sh" "$here/SurfaceScan.java" "$work" "${@:3}"
 fi
-if [ "${1:-}" = rabbit-spawns ] || [ "${1:-}" = bat-spawns ] || [ "${1:-}" = trader-spawns ] || [ "${1:-}" = phantoms ] || [ "${1:-}" = patrols ] || [ "${1:-}" = mount-spawns ] || [ "${1:-}" = companion-spawns ] || [ "${1:-}" = farm-spawns ] || [ "${1:-}" = variant-spawns ] || [ "${1:-}" = water-spawns ] || [ "${1:-}" = jockeys ] || [ "${1:-}" = bee-spawns ] || [ "${1:-}" = throw-spawns ] || [ "${1:-}" = placements ] || [ "${1:-}" = winter-data ] || [ "${1:-}" = slimes ]; then
+if [ "${1:-}" = guardian-spawns ] || [ "${1:-}" = rabbit-spawns ] || [ "${1:-}" = wildlife-spawns ] || [ "${1:-}" = bat-spawns ] || [ "${1:-}" = trader-spawns ] || [ "${1:-}" = phantoms ] || [ "${1:-}" = patrols ] || [ "${1:-}" = mount-spawns ] || [ "${1:-}" = companion-spawns ] || [ "${1:-}" = farm-spawns ] || [ "${1:-}" = variant-spawns ] || [ "${1:-}" = water-spawns ] || [ "${1:-}" = jockeys ] || [ "${1:-}" = bee-spawns ] || [ "${1:-}" = throw-spawns ] || [ "${1:-}" = placements ] || [ "${1:-}" = winter-data ] || [ "${1:-}" = slimes ]; then
     work="$(mktemp -d)"
     trap 'rm -rf -- "$work"' EXIT
     "$here/../mob-probe/run.sh" "$work" "$@" >&2

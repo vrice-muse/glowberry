@@ -6,8 +6,9 @@
 //! A mod's blocks register into the same table the same way.
 
 mod behaviour;
+pub(crate) mod canvas;
 pub(crate) use engine::bubble;
-pub(crate) use engine::vanilla::gravity;
+pub(crate) use engine::vanilla::{command, gravity, spring};
 mod host;
 mod interact;
 #[cfg(test)]
@@ -15,13 +16,14 @@ mod tests;
 mod vanilla;
 use crate::world::World;
 pub use engine::{
-    Blocks, Changes, DirectionExt, EntityView, HORIZONTAL, HeldItemChange, NEIGHBOUR_ORDER,
+    Blocks, Changes, DirectionExt, EntityView, Felt, HORIZONTAL, HeldItemChange, NEIGHBOUR_ORDER,
     Support, flags, horizontal_facing, level, night_active, redstone, relative, shape, table_cos,
     table_sin,
 };
 use glowberry_block_updates::block as engine;
 use glowberry_data::property::Direction;
 use glowberry_protocol::packets::block::BlockPos;
+pub(crate) use vanilla::egg::{crush as crush_eggs, trample as trample_eggs};
 #[cfg(test)]
 pub(crate) use vanilla::grow_test_tree;
 pub(crate) use vanilla::wither;
@@ -33,8 +35,11 @@ pub type Effect = engine::Effect<Dispense>;
 pub type InsideAction = engine::InsideAction<World>;
 pub type InsideEffect = engine::InsideEffect<World>;
 pub type Interact = engine::Interact<World>;
-pub use behaviour::{LandingRule, Rules};
-pub use engine::{ItemAction, ItemPlacement, NeighbourChange, Precipitation};
+pub use behaviour::{LandingRule, MiningExperience, Rules};
+pub use engine::{
+    ItemAction, ItemPlacement, NeighbourChange, Precipitation, ProjectileHit, ProjectileKind,
+};
+pub(crate) use vanilla::placed;
 pub(crate) use vanilla::{
     bee_growth, brushable, composter, copper, display, hive, interactions, lectern,
 };
@@ -49,7 +54,9 @@ pub(crate) use vanilla::redstone::{
     is_daylight_detector, is_plate, is_target, is_tripwire, stepped_on, strike_rod,
 };
 pub use vanilla::{CauldronExchange, burning_at, portal};
-pub(crate) use vanilla::{rails, set_door_open, snow_rests_on, wind_burst};
+pub(crate) use vanilla::{
+    bush_berries, rails, set_door_open, snow_rests_on, strip_berries, wind_burst,
+};
 
 /// Where a direction sits in vanilla's order, which level events carry.
 pub(crate) fn direction_index(direction: Direction) -> i32 {

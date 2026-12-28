@@ -10,12 +10,13 @@ use glowberry_protocol::{
 use smallvec::SmallVec;
 use uuid::Uuid;
 
-use super::{Game, Player, items::position_sync, ray::Ray};
+use super::{Game, Player, fixtures::Force, items::position_sync, ray::Ray};
 use crate::{
     enchantments::{self as enchanting, Context as EnchantContext},
     entity::{
         ARROWS, Entities, ICE_BALLS, Slot, WIND_CHARGES,
         arrow::{self, Arrow, FLIGHT, Kind, Pickup},
+        current::Immersion,
         intersects,
         mob::block_at,
         physics,
@@ -40,15 +41,30 @@ pub(super) struct Shot {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct HitSource {
+pub(crate) struct HitSource<'a> {
+    /// Borrow the mob's attacking stack through mitigation, before retaliation can change it.
+    pub enchanted_weapon: Option<&'a ItemStack>,
     pub cause: Option<(i32, [f64; 3])>,
     pub direct: Option<i32>,
     pub direction: Option<[f64; 2]>,
     pub push: [f64; 3],
     pub melee_knockback: f64,
+    /// Which way that pushes, if not the way the attacker faces.
+    pub thrust: Option<[f64; 2]>,
+    /// Where it came from, if that isn't where whoever did it stands.
+    pub position: Option<[f64; 3]>,
+    /// The part of the body it struck, from one, or zero for the whole.
+    pub part: u8,
+    /// From a command, which can hit a mob without hurting it.
+    pub ordered: bool,
 }
 
-impl HitSource {
+impl HitSource<'_> {
+    /// What a victim is knocked away from, and a shield has to face.
+    pub fn origin(&self) -> Option<[f64; 3]> {
+        self.position.or(self.cause.map(|(_, at)| at))
+    }
+
     pub fn melee(attacker: Option<(i32, [f64; 3])>) -> Self {
         Self {
             cause: attacker,
@@ -61,11 +77,43 @@ impl HitSource {
 #[derive(Clone, Copy)]
 enum Target {
     Player(usize),
-    Mob(Slot),
+    /// With the part of its body that was hit.
+    Mob(Slot, u8),
     Crystal(Slot),
+    Stand(Slot),
+    /// A frame, a painting or a cushion.
+    Fixture(Slot),
+}
+
+/// The middle of the bottom of a box, where whatever has it stands.
+pub(super) fn foot(bounds: &Aabb) -> [f64; 3] {
+    let middle = |axis: usize| (bounds.min[axis] + bounds.max[axis]) / 2.;
+    [middle(0), bounds.min[1], middle(2)]
 }
 
 impl Game {
+    /// Most projectiles are heard from where their first tick took them.
+    /// Whoever fired one answers for it.
+    pub(super) fn shot_event(&mut self, owner: u128, at: [f64; 3]) {
+        if !self.world.listening() {
+            return;
+        }
+        let shooter = self.players.iter().find(|p| p.uuid.as_u128() == owner);
+        let sneaking = shooter.is_some_and(|p| p.sneaking);
+        let cause = self.shooter_cause(owner);
+        let event = glowberry_data::game_event::PROJECTILE_SHOOT;
+        self.world
+            .caused_event(&self.rules, event, at, sneaking, cause);
+    }
+
+    pub(super) fn shooter_cause(&self, owner: u128) -> crate::world::vibrations::Cause {
+        let shooter = self.players.iter().find(|p| p.uuid.as_u128() == owner);
+        shooter.map(Player::cause).unwrap_or_else(|| {
+            let mob = self.entities.find_mob_by_uuid(owner);
+            mob.map_or_else(Default::default, |slot| self.entity_cause(slot))
+        })
+    }
+
     pub(super) fn launch_projectile(&mut self, ty: &ProjectileType, shot: Shot) {
         match ty.pool {
             ARROWS => {
@@ -102,7 +150,7 @@ impl Game {
                     shot.position,
                     shot.direction,
                 );
-                ball.thrown = if ty.pool == crate::entity::ROCKETS {
+                let thrown = if ty.pool == crate::entity::ROCKETS {
                     Some(super::fireballs::rocket(
                         &shot.ammunition,
                         projectile::RocketFlight::Shot,
@@ -113,8 +161,8 @@ impl Game {
                 };
                 ball.player_pearl = ty.pool == crate::entity::PEARLS && shot.owner.0 != 0;
                 self.views_changed |= ball.player_pearl;
-                if ty.pool == WIND_CHARGES {
-                    ball.power = 0.0;
+                if let Some(kind) = thrown {
+                    ball.throw(kind);
                 }
                 ball.id = self.next_entity_id;
                 self.next_entity_id += 1;
@@ -226,19 +274,18 @@ impl Game {
                 ..Default::default()
             }
         });
-        let Some((sound, volume, pitch)) =
+        let Some((sound, playback)) =
             crate::enchantments::effects(&trident.stack, crate::enchantments::ANY).find_map(
                 |(level, effect)| {
                     if let glowberry_data::enchantments::Action::Lightning {
                         block: on_block,
                         sound,
-                        volume,
-                        pitch,
+                        playback,
                     } = effect.action
                         && block == on_block
                         && context.matches(effect.condition, level, &mut None)
                     {
-                        Some((sound, volume, pitch))
+                        Some((sound, playback))
                     } else {
                         None
                     }
@@ -253,20 +300,38 @@ impl Game {
             .find(|p| p.uuid.as_u128() == trident.owner)
             .map(|p| p.entity_id);
         self.strike(position, false, owner);
+        let [volume, pitch] = playback.map(|p| p.sample(|| self.rng.next_f32()));
         self.entity_sound(sound, position, volume, pitch);
     }
 
     pub(super) fn tick_arrow(&mut self, slot: Slot) {
-        let before = self.entities.arrow(slot).pos;
+        let arrow = self.entities.arrow(slot);
+        let (before, stuck) = (arrow.pos, arrow.in_ground);
         let wet = self.advance_arrow(slot);
         let crossing = self.tick_arrow_cauldron(slot, before);
         let Some(wet) = wet else {
             return;
         };
+        let arrow = self.entities.arrow(slot);
+        if !crossing && !arrow.has_been_shot {
+            self.shot_event(arrow.owner, arrow.pos);
+        }
         let arrow = self.entities.arrow_mut(slot);
+        let first = arrow.flight_ticks == 0;
         if !crossing {
             arrow.finish_flight(wet);
         }
+        if !stuck {
+            let around = Immersion::of(&self.world, arrow.hitbox());
+            if !arrow.in_ground {
+                around.carry(&mut arrow.velocity);
+            }
+            // Nothing splashes on its first turn.
+            if arrow.soaked.enters(around.water().is_some()) && !first {
+                self.body_splashes(slot);
+            }
+        }
+        let arrow = self.entities.arrow_mut(slot);
         if arrow.fire > 0 {
             arrow.fire -= 1;
             arrow.changed |= arrow.fire == 0;
@@ -339,7 +404,9 @@ impl Game {
                 }
                 // Support cannot change between block edits or chunk changes.
                 arrow.support_revision = revision;
+                self.press_in_flight(slot, before);
             }
+            let arrow = self.entities.arrow_mut(slot);
             arrow.ground_ticks = arrow.ground_ticks.saturating_add(1);
             if matches!(arrow.kind, Kind::Trident { loyalty: 1.., .. })
                 && arrow.pickup == Pickup::Allowed
@@ -376,25 +443,25 @@ impl Game {
                 FLIGHT.apply_drag(&mut arrow.velocity, true);
             }
         }
-        self.move_arrow(slot, end);
+        self.move_arrow(slot, before, end);
         Some(wet)
     }
 
-    fn move_arrow(&mut self, slot: Slot, end: [f64; 3]) {
-        while self.move_arrow_step(slot, end) {}
+    fn move_arrow(&mut self, slot: Slot, before: [f64; 3], end: [f64; 3]) {
+        while self.move_arrow_step(slot, before, end) {}
     }
 
     /// A piercing arrow can continue along this tick's remaining sweep.
-    fn move_arrow_step(&mut self, slot: Slot, end: [f64; 3]) -> bool {
+    fn move_arrow_step(&mut self, slot: Slot, before: [f64; 3], end: [f64; 3]) -> bool {
         let arrow = self.entities.arrow(slot);
         let origin = arrow.pos;
         let ray = Ray::between(origin, end);
-        let block = ray.collision(&self.world);
+        let block = ray.collision_face(&self.world);
         let border = ray.border_exit(
             self.world.border().bounds(),
-            block.map_or(1., |(_, time)| time),
+            block.map_or(1., |(.., time)| time),
         );
-        let stop = border.unwrap_or_else(|| block.map_or(end, |(_, time)| ray.point(time)));
+        let stop = border.unwrap_or_else(|| block.map_or(end, |(.., time)| ray.point(time)));
         let path = Ray::between(origin, stop);
         let bounds = arrow.hitbox();
         let area = Aabb {
@@ -432,14 +499,18 @@ impl Game {
             if hit.is_some_and(|(_, _, best)| distance >= best) {
                 return;
             }
-            let time = path.entry(&bounds).or_else(|| {
-                if margin == 0.0 {
+            let inflated = Aabb {
+                min: bounds.min.map(|v| v - margin),
+                max: bounds.max.map(|v| v + margin),
+            };
+            // An arrow has to touch the body or have a clear way to it.
+            // A trident counts as soon as it is close enough.
+            let trident = matches!(arrow.kind, Kind::Trident { .. });
+            let first = if trident { &inflated } else { &bounds };
+            let time = path.entry(first).or_else(|| {
+                if margin == 0.0 || trident {
                     return None;
                 }
-                let inflated = Aabb {
-                    min: bounds.min.map(|v| v - margin),
-                    max: bounds.max.map(|v| v + margin),
-                };
                 let contact = path.entry(&inflated)?;
                 let centre =
                     std::array::from_fn(|axis| (bounds.min[axis] + bounds.max[axis]) * 0.5);
@@ -474,14 +545,36 @@ impl Game {
         self.entities.visit_sections(&area, |slot| {
             if Entities::is_mob(slot) {
                 let mob = self.entities.mob(slot);
-                if mob.health > 0.0 && mob.death_ticks < 20 && !(skip_owner && mob.id == owner_id) {
-                    consider(Target::Mob(slot), mob.id, mob.pos, mob.bbox());
+                if mob.health > 0.0
+                    && mob.death_ticks < 20
+                    && mob.ty.hooks.parts.is_none()
+                    && !(skip_owner && mob.id == owner_id)
+                {
+                    consider(Target::Mob(slot, 0), mob.id, mob.pos, mob.bbox());
                 }
             } else if slot.pool() == crate::entity::CRYSTALS
                 && let Some(bounds) = self.entities.bounds(slot)
             {
                 let crystal = self.entities.crystal(slot);
                 consider(Target::Crystal(slot), crystal.id, crystal.pos, bounds);
+            } else if slot.pool() == crate::entity::STANDS
+                && !self.entities.intangible(slot)
+                && let Some(bounds) = self.entities.bounds(slot)
+            {
+                let stand = self.entities.stand(slot);
+                consider(Target::Stand(slot), stand.id, stand.pos, bounds);
+            } else if (slot.is_fixture() || self.entities.is_guided(slot))
+                && let Some(bounds) = self.entities.bounds(slot)
+            {
+                let (id, _, pos) = self.entities.identity(slot);
+                consider(Target::Fixture(slot), id, pos, bounds);
+            }
+        });
+        self.entities.visit_parts(&area, |slot, part, bounds| {
+            let id = self.entities.mob(slot).id;
+            if !(skip_owner && id == owner_id) {
+                let pos = foot(&bounds);
+                consider(Target::Mob(slot, part), id + i32::from(part), pos, bounds);
             }
         });
         let arrow = self.entities.arrow_mut(slot);
@@ -490,12 +583,42 @@ impl Game {
 
         if let Some((target, time, _)) = hit {
             arrow.pos = path.point(time);
+            self.press_in_flight(slot, before);
+            if matches!(target, Target::Fixture(_)) {
+                let at = self.entities.arrow(slot).pos;
+                let flies_on = self.arrow_hit_entity(slot, target, owner);
+                let event = glowberry_data::game_event::PROJECTILE_LAND;
+                self.world.game_event(&self.rules, event, at, false, None);
+                return flies_on;
+            }
+            self.world.game_event(
+                &self.rules,
+                glowberry_data::game_event::PROJECTILE_LAND,
+                self.entities.arrow(slot).pos,
+                false,
+                None,
+            );
+            if let Target::Mob(mob, _) = target
+                && self.deflects(super::effects::Living::Mob(mob))
+            {
+                let spin = 170. + self.rng.next_f32() * 20.;
+                let arrow = self.entities.arrow_mut(slot);
+                arrow.velocity = arrow.velocity.map(|axis| axis * -0.5);
+                arrow.rotation[0] += spin;
+                arrow.changed = true;
+                self.deflect_sound(super::effects::Living::Mob(mob));
+                return false;
+            }
             return self.arrow_hit_entity(slot, target, owner);
         } else if border.is_some() {
             arrow.pos = stop;
             arrow.velocity = arrow.velocity.map(|v| -0.1 * v);
             arrow.changed = true;
-        } else if let Some((pos, _)) = block {
+            self.press_in_flight(slot, before);
+        } else if let Some((pos, face, _)) = block {
+            arrow.pos = stop;
+            self.press_in_flight(slot, before);
+            let arrow = self.entities.arrow_mut(slot);
             let velocity_sign = |v: f64| if v == 0.0 { 0.0 } else { v.signum() };
             arrow.pos = std::array::from_fn(|axis| {
                 stop[axis] - velocity_sign(arrow.velocity[axis]) * f64::from(0.05_f32)
@@ -510,8 +633,17 @@ impl Game {
             arrow.pierced = None;
             arrow.changed = true;
             let burning = arrow.fire > 0;
-            let projectile = (arrow.kind.name(), arrow.owner);
             let trident = matches!(arrow.kind, Kind::Trident { .. });
+            let projectile = (
+                if trident {
+                    crate::block::ProjectileKind::Trident
+                } else {
+                    crate::block::ProjectileKind::Arrow
+                },
+                arrow.kind.name(),
+                arrow.owner,
+            );
+            let score = self.hit_target_block((pos, face), stop, 20, burning, projectile);
             self.arrow_hit_sound(slot);
             if trident {
                 // A hit exactly on a face still belongs to the rod's block.
@@ -524,11 +656,19 @@ impl Game {
                     None,
                 );
             }
-            if let Some(score) = self.hit_target_block(pos, stop, 20, burning, projectile) {
+            self.world.game_event(
+                &self.rules,
+                glowberry_data::game_event::PROJECTILE_LAND,
+                crate::world::vibrations::centre(pos),
+                false,
+                Some(self.world.block(pos)),
+            );
+            if let Some(score) = score {
                 self.target_criteria(slot, stop, score);
             }
         } else {
             arrow.pos = end;
+            self.press_in_flight(slot, before);
         }
         false
     }
@@ -542,9 +682,14 @@ impl Game {
         let (target_id, target_type) = match target {
             Target::Player(index) => (self.players[index].entity_id, "minecraft:player"),
             Target::Crystal(slot) => (self.entities.crystal(slot).id, crate::entity::crystal::NAME),
-            Target::Mob(slot) => {
+            Target::Stand(slot) => (self.entities.stand(slot).id, crate::entity::stand::NAME),
+            Target::Fixture(slot) => (
+                self.entities.identity(slot).0,
+                self.entities.saved_fields(slot).0,
+            ),
+            Target::Mob(slot, part) => {
                 let mob = self.entities.mob(slot);
-                (mob.id, mob.type_id.name())
+                (mob.id + i32::from(part), mob.type_id.name())
             }
         };
         let attacker = owner.and_then(|(id, _, _, player)| {
@@ -562,16 +707,21 @@ impl Game {
                     .enchantment_context(self)
                     .event
             }
-            Target::Mob(slot) => {
+            Target::Mob(slot, _) => {
                 super::effects::Living::Mob(slot)
                     .enchantment_context(self)
                     .event
             }
-            Target::Crystal(slot) => {
-                let crystal = self.entities.crystal(slot);
+            Target::Stand(slot) => {
+                super::effects::Living::Stand(slot)
+                    .enchantment_context(self)
+                    .event
+            }
+            Target::Crystal(slot) | Target::Fixture(slot) => {
+                let pos = self.entities.identity(slot).2;
                 enchanting::Event {
                     storm: self.world.storm_active(),
-                    sky: self.world.sees_sky(block_at(crystal.pos)),
+                    sky: self.world.sees_sky(block_at(pos)),
                     ..Default::default()
                 }
             }
@@ -624,6 +774,10 @@ impl Game {
             direct: Some(id),
             direction: Some([x, z]),
             push,
+            part: match target {
+                Target::Mob(_, part) => part,
+                _ => 0,
+            },
             ..HitSource::default()
         };
         let damage = arrow.damage(context, &mut self.rng);
@@ -646,7 +800,40 @@ impl Game {
                 landed
             }
             Target::Crystal(victim) => self.hit_crystal(victim, owner.map(|(id, ..)| id), false),
-            Target::Mob(victim) => {
+            Target::Stand(victim) => {
+                let landed = self.damage_stand(victim, damage, kind, source);
+                if landed {
+                    let stand = self.entities.stand_mut(victim);
+                    if burning {
+                        stand.ignite(100);
+                    }
+                    if push != [0.; 3] {
+                        let scale = stand.knockback_scale();
+                        if scale > 0. {
+                            stand.push([push[0] * scale, push[1], push[2] * scale]);
+                        }
+                    }
+                }
+                landed
+            }
+            Target::Fixture(victim) if self.entities.is_guided(victim) => {
+                self.break_guided(victim, true);
+                true
+            }
+            Target::Fixture(victim) => {
+                let blow = self.blow_by(source.cause.map(|(id, _)| id), Force::Hit);
+                let hit = self.knock(victim, blow);
+                if hit && burning && !trident && victim.pool() == crate::entity::FRAMES {
+                    let fire = &mut self.entities.frame_mut(victim).saved.fire;
+                    *fire = (*fire).max(100);
+                }
+                hit
+            }
+            // A part takes the damage and nothing else that comes with an arrow.
+            Target::Mob(victim, 1..) => {
+                self.damage_mob_from(victim, damage, kind.registry_name(), source, 0, false)
+            }
+            Target::Mob(victim, 0) => {
                 let mob = self.entities.mob_mut(victim);
                 let previous_fire = mob.fire;
                 if burning {
@@ -681,17 +868,25 @@ impl Game {
             }
             arrow.changed = true;
             let [x, y, z] = arrow.velocity;
-            arrow.velocity = [-x * 0.01, -y * 0.03, -z * 0.01];
+            let bounce = if matches!(target, Target::Mob(_, 1..)) {
+                0.1
+            } else {
+                0.03
+            };
+            arrow.velocity = [-x * 0.01, -y * bounce, -z * 0.01];
             let pos = arrow.pos;
             if landed {
                 match target {
                     Target::Player(i) => {
                         self.channel(slot, self.players[i].position, Some(context))
                     }
-                    Target::Mob(mob) => {
+                    Target::Mob(mob, _) => {
                         self.channel(slot, self.entities.mob(mob).pos, Some(context))
                     }
-                    Target::Crystal(_) => {}
+                    Target::Stand(stand) => {
+                        self.channel(slot, self.entities.stand(stand).pos, Some(context))
+                    }
+                    Target::Crystal(_) | Target::Fixture(_) => {}
                 }
             }
             self.entity_sound("minecraft:item.trident.hit", pos, 1.0, 1.0);
@@ -701,8 +896,9 @@ impl Game {
             let ammunition = self.entities.arrow(slot).stack.clone();
             let living = match target {
                 Target::Player(index) => Some(super::effects::Living::Player(index)),
-                Target::Mob(slot) => Some(super::effects::Living::Mob(slot)),
-                Target::Crystal(_) => None,
+                Target::Mob(slot, _) => Some(super::effects::Living::Mob(slot)),
+                Target::Stand(slot) => Some(super::effects::Living::Stand(slot)),
+                Target::Crystal(_) | Target::Fixture(_) => None,
             };
             if let Some(living) = living {
                 if let Kind::Spectral { duration } = self.entities.arrow(slot).kind {
@@ -792,9 +988,10 @@ impl Game {
             let player = &mut self.players[index];
             let arrow = self.entities.arrow_mut(slot);
             match arrow.pickup {
-                Pickup::Disallowed => continue,
+                Pickup::Disallowed if !arrow.kind.returning() => continue,
                 Pickup::Creative if player.game_mode != GameMode::Creative => continue,
-                Pickup::Allowed => {
+                // Loyalty hands even an uncollectable trident back to its owner.
+                Pickup::Allowed | Pickup::Disallowed => {
                     let leftover = player.inventory.add(arrow.stack.clone());
                     if !leftover.is_empty() && player.game_mode != GameMode::Creative {
                         arrow.stack = leftover;
@@ -839,12 +1036,6 @@ impl Game {
             }
         }
     }
-}
-
-pub(super) fn visible(arrow: &Arrow, player: &Player, range: f64) -> bool {
-    let [x, _, z] = arrow.pos;
-    let [px, _, pz] = player.position;
-    !arrow.removed && (x - px).abs() <= range.min(64.0) && (z - pz).abs() <= range.min(64.0)
 }
 
 pub(super) fn pairing(arrow: &Arrow) -> [Bytes; 2] {

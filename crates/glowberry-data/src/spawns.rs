@@ -1,9 +1,11 @@
 //! Biome spawn lists, mob categories and spawn settings baked from vanilla data.
 
+pub use crate::bake::gameplay::spawning::environment_colour;
+
 use crate::{
     EntityTypeId,
     bake::gameplay::spawning::{
-        biome_data, light_data, spawn_targets, structure_data, variant_data,
+        biome_data, dolphin_landmarks, light_data, spawn_targets, structure_data, variant_data,
     },
 };
 
@@ -148,9 +150,40 @@ pub fn overworld_sky_light() -> &'static [(i64, f32)] {
     light_data().sky
 }
 
+pub fn sky_light_factor() -> &'static [(i64, f32)] {
+    crate::bake::gameplay::spawning::visual_track(false)
+}
+
+pub fn star_brightness() -> &'static [(i64, f32)] {
+    crate::bake::gameplay::spawning::visual_track(true)
+}
+
+fn lunar_day(day_time: i64) -> usize {
+    day_time.div_euclid(24_000).rem_euclid(8) as usize
+}
+
+pub const MOON_PHASES: [&str; 8] = [
+    "full_moon",
+    "new_moon",
+    "first_quarter",
+    "third_quarter",
+    "waning_crescent",
+    "waning_gibbous",
+    "waxing_crescent",
+    "waxing_gibbous",
+];
+
+pub fn moon_phase(day_time: i64) -> &'static str {
+    MOON_PHASES[usize::from(light_data().phases[lunar_day(day_time)])]
+}
+
 pub fn surface_slime_chance(day_time: i64) -> f32 {
-    let phases = &light_data().surface_slime;
-    phases[day_time.div_euclid(24_000).rem_euclid(phases.len() as i64) as usize]
+    light_data().surface_slime[lunar_day(day_time)]
+}
+
+/// The structures a fed dolphin leads the way to.
+pub fn dolphin_located() -> &'static [&'static str] {
+    dolphin_landmarks()
 }
 
 pub fn overworld_spawn_targets() -> &'static [[Option<[f32; 2]>; 6]] {
@@ -158,34 +191,66 @@ pub fn overworld_spawn_targets() -> &'static [[Option<[f32; 2]>; 6]] {
 }
 
 pub struct VariantRule {
-    pub id: u8,
-    pub priority: i32,
-    pub biome: VariantBiome,
+    pub(crate) id: u8,
+    pub(crate) priority: i32,
+    pub(crate) place: VariantPlace,
 }
 
 /// Where a variant's rule applies.
-pub enum VariantBiome {
+pub(crate) enum VariantPlace {
     Any,
-    Tag(crate::TagKey),
+    Nowhere,
+    /// The biomes in a tag.
+    Biomes(crate::TagKey),
     /// One biome, by its id in the registry.
-    One(u16),
+    Biome(u16),
+    /// Inside any of these structures.
+    Structures(&'static [&'static str]),
+    /// The least and the most moonlight, from 0 to 1.
+    Moon([f32; 2]),
 }
 
-pub fn variants(registry: &str) -> &'static [VariantRule] {
-    variant_data()
-        .iter()
-        .find(|&&(name, _)| name == registry)
-        .map_or(&[], |&(_, rules)| rules)
+/// What there is to know about the spot an animal turns up at.
+#[derive(Clone, Copy)]
+pub struct Spot<'a> {
+    pub biome: u16,
+    pub moon: f32,
+    /// Whether it is inside a structure, given the structure's id.
+    pub inside: &'a dyn Fn(&str) -> bool,
 }
 
-impl VariantRule {
-    pub fn matches(&self, biome: u16) -> bool {
-        match self.biome {
-            VariantBiome::Any => true,
-            VariantBiome::Tag(tag) => tag.contains(biome),
-            VariantBiome::One(one) => one == biome,
+impl Spot<'_> {
+    /// Somewhere in the open under a new moon.
+    pub fn of(biome: u16) -> Self {
+        Self {
+            biome,
+            moon: 0.,
+            inside: &|_| false,
         }
     }
+}
+
+/// Picks one of the variants that go before the others at a spot. Only a tie
+/// takes a roll, which is given the number of variants in it.
+pub fn pick_variant(registry: &str, spot: &Spot<'_>, roll: impl FnOnce(u32) -> u32) -> Option<u8> {
+    let (_, rules) = variant_data().iter().find(|(name, _)| *name == registry)?;
+    let fits = |rule: &&VariantRule| match rule.place {
+        VariantPlace::Any => true,
+        VariantPlace::Nowhere => false,
+        VariantPlace::Biomes(tag) => tag.contains(spot.biome),
+        VariantPlace::Biome(biome) => biome == spot.biome,
+        VariantPlace::Structures(ids) => ids.iter().any(|id| (spot.inside)(id)),
+        VariantPlace::Moon([least, most]) => (least..=most).contains(&spot.moon),
+    };
+    let best = rules.iter().filter(fits).map(|rule| rule.priority).max()?;
+    let mut first = rules
+        .iter()
+        .filter(|rule| rule.priority == best && fits(rule));
+    let index = match first.clone().count() {
+        1 => 0,
+        count => roll(count as u32) as usize,
+    };
+    first.nth(index).map(|rule| rule.id)
 }
 
 #[cfg(test)]
@@ -251,13 +316,31 @@ mod tests {
                 ("minecraft:desert", "minecraft:warm"),
             ] {
                 let biome = biomes.id_of(biome).unwrap() as u16;
-                let rule = super::variants(&registry)
-                    .iter()
-                    .filter(|rule| rule.matches(biome))
-                    .max_by_key(|rule| rule.priority)
-                    .unwrap();
-                assert_eq!(variants.entries[usize::from(rule.id)], expected);
+                let spot = Spot {
+                    biome,
+                    moon: 0.0,
+                    inside: &|_| false,
+                };
+                let id = pick_variant(&registry, &spot, |_| panic!("a tie")).unwrap();
+                assert_eq!(variants.entries[usize::from(id)], expected);
             }
+        }
+    }
+
+    #[test]
+    fn moonlight_adds_the_black_cat_at_the_lower_bound() {
+        let registry = "minecraft:cat_variant";
+        let cats = SyncedRegistry::get(registry).unwrap();
+        for (moon, eligible) in [(0.899, false), (0.9, true), (1., true)] {
+            let spot = Spot {
+                moon,
+                ..Spot::of(0)
+            };
+            let first = pick_variant(registry, &spot, |_| 0).unwrap();
+            assert_eq!(
+                cats.entries[usize::from(first)] == "minecraft:all_black",
+                eligible
+            );
         }
     }
 }

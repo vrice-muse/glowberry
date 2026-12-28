@@ -23,7 +23,7 @@ use crate::{
 pub(crate) use definitions::DefinitionRecord;
 pub(crate) use definitions::PortalRecord;
 pub(crate) use pools::{
-    Aliases, EMPTY, FEATURE, LEGACY, LIST, MATCH_TERRAIN, MISSING_STAIR, RIGID,
+    Aliases, EMPTY, FEATURE, LEGACY, LIST, MATCH_TERRAIN, MISSING_STAIR, RIGID, SINGLE,
 };
 
 pub const IMAGE: Spec = Spec {
@@ -35,7 +35,9 @@ pub const IMAGE: Spec = Spec {
     bake,
 };
 
-const FOLDERS: [(&str, bool); 13] = [
+/// Every template folder, and whether structures leave its air out. Nothing
+/// generates from the last three here: `/place template` names them.
+const FOLDERS: [(&str, bool); 17] = [
     ("abandoned_camp", true),
     ("ancient_city", false),
     ("bastion", false),
@@ -49,6 +51,10 @@ const FOLDERS: [(&str, bool); 13] = [
     ("underwater_ruin", true),
     ("village", true),
     ("woodland_mansion", false),
+    ("end_city", false),
+    ("desert_well", false),
+    ("fossil", false),
+    ("spring", false),
 ];
 
 static CONTENT: Content<Root> = Content::new(IMAGE);
@@ -60,6 +66,76 @@ struct Root {
     sets: Span<definitions::SetRecord>,
     templates: Section<Span<Entry>>,
     jigsaw: Section<pools::Baked>,
+    tags: Section<Span<TagRecord>>,
+}
+
+/// A structure tag and the definitions in it. Only `/locate` reads them.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct TagRecord {
+    id: Str,
+    members: Span<u16>,
+}
+
+/// Every structure id in registry order, then each tag's name (without its
+/// `#`) and members. Kept from the first lookup by name.
+struct Names {
+    ids: Ids,
+    tags: Box<[(&'static str, Ids)]>,
+}
+
+type Ids = Box<[&'static str]>;
+
+fn names() -> &'static Names {
+    static NAMES: OnceLock<Names> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let ids: Ids = structures().map(|structure| structure.id()).collect();
+        let view = CONTENT.get().image().section(CONTENT.get().tags);
+        let tags = view.slice(*view).iter().map(|tag| {
+            let members = view.slice(tag.members);
+            let members = members.iter().map(|&i| ids[usize::from(i)]).collect();
+            (view.str(tag.id), members)
+        });
+        Names {
+            tags: tags.collect(),
+            ids,
+        }
+    })
+}
+
+/// The structures a command names: one by its id, or a tag's by its name
+/// after a `#`.
+pub fn named(name: &str) -> Option<&'static [&'static str]> {
+    let names = names();
+    if let Some(tag) = name.strip_prefix('#') {
+        let index = names.tags.binary_search_by(|(id, _)| (*id).cmp(tag)).ok()?;
+        return Some(&names.tags[index].1);
+    }
+    let index = names.ids.binary_search(&name).ok()?;
+    Some(&names.ids[index..=index])
+}
+
+/// The block of its chunk, by x and z, that a structure is said to be at.
+pub fn locate_offset(id: &str) -> [i32; 2] {
+    let index = structures().position(|structure| structure.id() == id);
+    sets()
+        .find(|set| {
+            let mut members = set.structures.iter();
+            members.any(|member| Some(usize::from(member.structure)) == index)
+        })
+        .map_or([0; 2], |set| set.offset)
+}
+
+/// Every structure id and every structure tag, each in order.
+pub fn all_names() -> (
+    impl Iterator<Item = &'static str>,
+    impl Iterator<Item = &'static str>,
+) {
+    let names = names();
+    (
+        names.ids.iter().copied(),
+        names.tags.iter().map(|&(tag, _)| tag),
+    )
 }
 
 pub(crate) fn structure(index: usize) -> Definition {
@@ -86,6 +162,11 @@ pub(crate) fn set(index: usize) -> Set {
     definitions::decode_set(root.image().view(&root.slice(root.sets)[index]))
 }
 
+/// Whether vanilla has a structure set by this id.
+pub fn is_set(id: &str) -> bool {
+    sets().any(|set| set.id == id)
+}
+
 pub(crate) fn sets() -> impl ExactSizeIterator<Item = Set> {
     let root = CONTENT.get();
     root.slice(root.sets)
@@ -108,6 +189,13 @@ pub(crate) fn pool(name: &str) -> Option<Pool> {
         .binary_search_by(|entry| root.str(entry.id).cmp(name))
         .ok()?;
     Some(pools::decode_pool(root.image().view(&pools[index])))
+}
+
+pub(crate) fn pool_names() -> impl Iterator<Item = &'static str> {
+    let root = jigsaw();
+    root.slice(root.pools)
+        .iter()
+        .map(move |entry| root.str(entry.id))
 }
 
 pub(crate) fn element(index: u16) -> Element {
@@ -172,6 +260,17 @@ pub(crate) struct Payload {
     pub blocks: Span<TemplateBlock>,
     pub data: Span<BlockEntity>,
     pub entities: Span<Entity>,
+    /// The air that structures leave out, read only by `/place template`.
+    pub air: Section<Span<Air>>,
+}
+
+/// A block of air, and how many of the template's blocks come before it.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct Air {
+    pub before: u32,
+    pub position: [u8; 3],
+    padding: u8,
 }
 
 #[repr(C)]
@@ -241,6 +340,10 @@ pub(crate) fn find(id: &str) -> Option<usize> {
         .ok()
 }
 
+pub(crate) fn templates_len() -> usize {
+    templates().len()
+}
+
 pub(crate) fn name(index: usize) -> &'static str {
     let entry = entry(index);
     entry.str(entry.name)
@@ -254,6 +357,16 @@ pub(crate) fn payload(index: usize) -> View<Payload> {
     *loaded(index)
         .blocks
         .get_or_init(|| CONTENT.get().image().section(entry(index).blocks))
+}
+
+/// The air structures leave out of a template, in the file's order.
+pub(crate) fn air(index: usize) -> Vec<Air> {
+    let payload = payload(index);
+    if payload.air.is_empty() {
+        return Vec::new();
+    }
+    let data = CONTENT.get().image().section_data(payload.air);
+    data.slice(*data.root()).to_vec()
 }
 
 pub(crate) fn connectors(index: usize) -> &'static [Connector] {
@@ -293,11 +406,32 @@ const DIRECTIONS: [Direction; 6] = [
 #[cold]
 fn bake(source: &dyn Source, out: &mut Writer) -> Result<(), Error> {
     let mut entries = Vec::new();
-    for (resource, omit_air) in template_source::resources(source, FOLDERS)? {
+    let mut resources = template_source::resources(source, FOLDERS)?;
+    let loose = source.resources_with_suffix("structure", ".nbt")?;
+    resources.extend(
+        loose
+            .into_iter()
+            .filter(|resource| !resource.id.contains('/'))
+            .map(|resource| (resource, false)),
+    );
+    resources.sort_unstable_by(|(a, _), (b, _)| a.id.cmp(&b.id));
+    for (resource, omit_air) in resources {
         let root = template_source::read(source, &resource)?;
         let palettes = palettes(&root);
-        let connectors = socket_section(out, &root, &palettes[0]);
-        let blocks = out.section(|out| bake_payload(out, &root, &palettes, omit_air));
+        let connectors = palettes.first().map_or_else(Section::zeroed, |palette| {
+            socket_section(out, &root, palette)
+        });
+        let air = if omit_air {
+            left_out(&root, &palettes)
+        } else {
+            Vec::new()
+        };
+        let air = if air.is_empty() {
+            Section::zeroed()
+        } else {
+            out.section(|out| out.slice(&air))
+        };
+        let blocks = out.section(|out| bake_payload(out, &root, &palettes, omit_air, air));
         entries.push((
             resource.id,
             template_source::position(&root, "size"),
@@ -323,6 +457,7 @@ fn bake(source: &dyn Source, out: &mut Writer) -> Result<(), Error> {
             .collect();
         out.slice(&entries)
     });
+    let tags = definitions::bake_tags(source, out)?;
     out.begin_index();
     let (definitions, sets) = definitions::bake(source, out)?;
     out.root(&Root {
@@ -330,6 +465,7 @@ fn bake(source: &dyn Source, out: &mut Writer) -> Result<(), Error> {
         definitions,
         sets,
         jigsaw,
+        tags,
     });
     Ok(())
 }
@@ -355,21 +491,44 @@ fn palettes(root: &Compound) -> Vec<Vec<BlockState>> {
     }
 }
 
+fn is_air(palettes: &[Vec<BlockState>], state: usize) -> bool {
+    palettes.iter().all(|palette| palette[state] == block::AIR)
+}
+
+fn state_index(record: &Compound) -> u16 {
+    u16::try_from(record.int("state").expect("a palette index")).unwrap()
+}
+
+fn left_out(root: &Compound, palettes: &[Vec<BlockState>]) -> Vec<Air> {
+    let mut before = 0;
+    root.compound_list("blocks")
+        .expect("a block list")
+        .filter_map(|record| {
+            if !is_air(palettes, usize::from(state_index(record))) {
+                before += 1;
+                return None;
+            }
+            Some(Air {
+                before,
+                position: template_source::position(record, "pos"),
+                padding: 0,
+            })
+        })
+        .collect()
+}
+
 fn bake_payload(
     out: &mut Writer,
     root: &Compound,
     palettes: &[Vec<BlockState>],
     omit_air: bool,
+    air: Section<Span<Air>>,
 ) -> Payload {
     let mut blocks = Vec::new();
     let mut data = Vec::new();
     for record in root.compound_list("blocks").expect("a block list") {
-        let state = u16::try_from(record.int("state").expect("a palette index")).unwrap();
-        if omit_air
-            && palettes
-                .iter()
-                .all(|palette| palette[usize::from(state)] == block::AIR)
-        {
+        let state = state_index(record);
+        if omit_air && is_air(palettes, usize::from(state)) {
             continue;
         }
         if let Some(nbt) = record.compound("nbt") {
@@ -405,6 +564,7 @@ fn bake_payload(
         blocks: out.slice(&blocks),
         data: out.slice(&data),
         entities: out.slice(&entities),
+        air,
     }
 }
 

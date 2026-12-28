@@ -93,16 +93,17 @@ pub(super) fn register(commands: &mut Dispatcher) {
     );
     commands.register(literal("save-on").requires(4).executes(save_on));
     commands.register(literal("save-off").requires(4).executes(save_off));
+    let minutes = CommandArgument::Integer {
+        min: Some(0),
+        max: None,
+    };
+    commands.register(
+        literal("setidletimeout")
+            .requires(3)
+            .then(argument("minutes", minutes).executes(set_idle_timeout)),
+    );
 
     commands.register(literal("seed").requires(2).executes(seed));
-    commands.register(
-        literal("datapack").requires(2).then(
-            literal("list")
-                .executes(datapack_list)
-                .then(literal("available").executes(datapack_list_available))
-                .then(literal("enabled").executes(datapack_list_enabled)),
-        ),
-    );
     commands.register(
         literal("difficulty")
             .requires(2)
@@ -230,7 +231,11 @@ fn op(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Comm
     {
         let mut admin = game.shared.admin.write().expect("admin lock poisoned");
         for (uuid, name) in targets {
-            if admin.grant(uuid, name.clone(), game.shared.config.op_permission_level) {
+            if admin.grant(
+                uuid,
+                name.clone(),
+                game.shared.config.op_permission_level.get(),
+            ) {
                 changed.push((uuid, name));
             }
         }
@@ -239,9 +244,7 @@ fn op(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Comm
         return Err(CommandError::new("commands.op.failed"));
     }
     for (uuid, name) in changed {
-        if let Some(player) = game.all_players().find(|p| p.uuid == uuid) {
-            game.commands.send_tree(&game.shared, player);
-        }
+        permissions_changed(game, uuid);
         feedback(
             game,
             source,
@@ -266,9 +269,7 @@ fn deop(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Co
         return Err(CommandError::new("commands.deop.failed"));
     }
     for (uuid, name) in changed {
-        if let Some(player) = game.all_players().find(|p| p.uuid == uuid) {
-            game.commands.send_tree(&game.shared, player);
-        }
+        permissions_changed(game, uuid);
         feedback(
             game,
             source,
@@ -285,10 +286,11 @@ fn ban(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Com
         Argument::Message(msg) => msg.raw.to_owned(),
         _ => unreachable!(),
     });
-    let source_conn = source.conn(game);
-    let source_name = source
-        .player()
-        .map_or_else(|_| "Server".into(), |i| game.players[i].name.clone());
+    let source_name = source.player().map_or_else(
+        |_| remote::console_name(game).into(),
+        |i| game.players[i].name.clone(),
+    );
+    let source = source.pinned(game);
     let sender = source.name(game);
 
     let mut banned = Vec::new();
@@ -309,7 +311,7 @@ fn ban(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), Com
             "commands.ban.success",
             [entry.name.into(), entry.reason.into()],
         );
-        send_feedback(game, source_conn, &sender, message);
+        feedback_from(game, source, &sender, message);
         let conn = game
             .all_players()
             .find(|p| p.uuid == entry.uuid)
@@ -340,10 +342,11 @@ fn ban_ip(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), 
         Argument::Message(msg) => msg.raw.to_owned(),
         _ => unreachable!(),
     });
-    let source_conn = source.conn(game);
-    let source_name = source
-        .player()
-        .map_or_else(|_| "Server".into(), |i| game.players[i].name.clone());
+    let source_name = source.player().map_or_else(
+        |_| remote::console_name(game).into(),
+        |i| game.players[i].name.clone(),
+    );
+    let source = source.pinned(game);
     let sender = source.name(game);
 
     let entry = game
@@ -354,9 +357,9 @@ fn ban_ip(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), 
         .ban_ip(ip.clone(), source_name, reason)
         .ok_or_else(|| CommandError::new("commands.banip.failed"))?;
 
-    send_feedback(
+    feedback_from(
         game,
-        source_conn,
+        source,
         &sender,
         Text::translate(
             "commands.banip.success",
@@ -371,9 +374,9 @@ fn ban_ip(game: &mut Game, source: Sender, context: &Context<'_>) -> Result<(), 
         .collect();
     if !affected.is_empty() {
         let names = list_text(affected.iter().map(|(_, name)| name.clone()));
-        send_feedback(
+        feedback_from(
             game,
-            source_conn,
+            source,
             &sender,
             Text::translate(
                 "commands.banip.info",
@@ -487,7 +490,7 @@ fn show_banlist(game: &Game, source: Sender, include_players: bool, include_ips:
     }
 }
 
-fn disconnect_player(game: &mut Game, conn: ConnId, reason: &Text) {
+pub(super) fn disconnect_player(game: &mut Game, conn: ConnId, reason: &Text) {
     let home = game.dimension();
     if let Some(i) = game.locate(conn) {
         game.players[i].send(&play::Disconnect(reason));
@@ -496,8 +499,8 @@ fn disconnect_player(game: &mut Game, conn: ConnId, reason: &Text) {
     }
 }
 
-fn enforce_whitelist(game: &mut Game) {
-    if !game.shared.config.enforce_whitelist {
+pub(super) fn enforce_whitelist(game: &mut Game) {
+    if !game.shared.config.enforce_whitelist.get() {
         return;
     }
     let admin = game.shared.admin.read().expect("admin lock poisoned");
@@ -654,15 +657,41 @@ fn whitelist_reload(game: &mut Game, source: Sender, _: &Context<'_>) -> Result<
 
 fn stop(game: &mut Game, source: Sender, _: &Context<'_>) -> Result<(), CommandError> {
     feedback(game, source, Text::translate("commands.stop.stopping", []));
+    stop_server(game);
+    Ok(())
+}
+
+pub(super) fn stop_server(game: &mut Game) {
     let reason = Text::translate("multiplayer.disconnect.server_shutdown", []);
     let conns: Vec<ConnId> = game.all_players().map(|p| p.conn).collect();
     for conn in conns {
         disconnect_player(game, conn, &reason);
     }
-    #[cfg(feature = "embedded")]
+    #[cfg(any(test, feature = "embedded"))]
     crate::host::stop();
     game.shared.shutdown.notify_one();
-    Ok(())
+}
+
+/// Shows a player the commands they can use now.
+pub(super) fn permissions_changed(game: &Game, player: Uuid) {
+    if let Some(player) = game.all_players().find(|p| p.uuid == player) {
+        game.commands.send_tree(&game.shared, player);
+        if game.commands.permission(&game.shared, player.uuid) >= 2 {
+            for (_, players, entities) in game.entity_sets() {
+                if !players.iter().any(|p| p.conn == player.conn) {
+                    continue;
+                }
+                for &id in &player.tracking {
+                    if let Some(slot) = entities.by_id(id)
+                        && slot.pool() == crate::entity::CARTS
+                        && let Some(orders) = super::super::carts::orders(entities.cart(slot))
+                    {
+                        player.send_bytes(orders);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn save_all(game: &mut Game, source: Sender, _: &Context<'_>) -> Result<(), CommandError> {
@@ -699,6 +728,36 @@ fn save_off(game: &mut Game, source: Sender, _: &Context<'_>) -> Result<(), Comm
     Ok(())
 }
 
+fn set_idle_timeout(
+    game: &mut Game,
+    source: Sender,
+    context: &Context<'_>,
+) -> Result<(), CommandError> {
+    let Some(&Argument::Int(minutes)) = context.get("minutes") else {
+        unreachable!("the parser requires an integer");
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    super::management::set(
+        game,
+        "player-idle-timeout",
+        |c| &c.player_idle_timeout,
+        minutes,
+    );
+    #[cfg(target_arch = "wasm32")]
+    game.shared.config.player_idle_timeout.set(minutes);
+    let message = if minutes > 0 {
+        Text::translate(
+            "commands.setidletimeout.success",
+            [minutes.to_string().into()],
+        )
+    } else {
+        Text::translate("commands.setidletimeout.success.disabled", [])
+    };
+    feedback(game, source, message);
+    context.result.set(Some(minutes));
+    Ok(())
+}
+
 fn seed(game: &mut Game, source: Sender, _: &Context<'_>) -> Result<(), CommandError> {
     let value = game.world.seed().to_string();
     let copyable = Text::plain(value.clone())
@@ -712,94 +771,6 @@ fn seed(game: &mut Game, source: Sender, _: &Context<'_>) -> Result<(), CommandE
         Text::translate("commands.seed.success", [bracketed.into()]),
     );
     Ok(())
-}
-
-fn datapack_list(
-    game: &mut Game,
-    source: Sender,
-    context: &Context<'_>,
-) -> Result<(), CommandError> {
-    datapack_list_enabled(game, source, context)?;
-    datapack_list_available(game, source, context)
-}
-
-fn datapack_list_enabled(
-    game: &mut Game,
-    source: Sender,
-    _: &Context<'_>,
-) -> Result<(), CommandError> {
-    // Vanilla's own pack is baked in and always on, at the bottom.
-    let vanilla = pack_link("vanilla", Text::translate("pack.source.builtin", []), true);
-    let packs: Vec<Text> = std::iter::once(vanilla)
-        .chain(game.world.packs().enabled().map(listed_pack))
-        .collect();
-    source.reply(
-        game,
-        Text::translate(
-            "commands.datapack.list.enabled.success",
-            [(packs.len() as i32).into(), comma_list(packs).into()],
-        ),
-    );
-    Ok(())
-}
-
-fn datapack_list_available(
-    game: &mut Game,
-    source: Sender,
-    _: &Context<'_>,
-) -> Result<(), CommandError> {
-    let packs: Vec<Text> = game.world.packs().available().map(listed_pack).collect();
-    let message = if packs.is_empty() {
-        Text::translate("commands.datapack.list.available.none", [])
-    } else {
-        Text::translate(
-            "commands.datapack.list.available.success",
-            [(packs.len() as i32).into(), comma_list(packs).into()],
-        )
-    };
-    source.reply(game, message);
-    Ok(())
-}
-
-fn listed_pack(pack: &crate::packs::Listed) -> Text {
-    let source = match pack.origin {
-        crate::packs::Origin::World => Text::translate("pack.source.world", []),
-        // Vanilla has no packs for every world, and so no name for them.
-        crate::packs::Origin::Mods => Text::plain("mods"),
-    };
-    pack_link(&pack.id, source, pack.enabled)
-}
-
-/// A pack as vanilla lists one: `[id (source)]`, green when on, and shift
-/// click inserts the id as a command argument. Vanilla's hover shows the
-/// pack's description, which Glowberry doesn't keep.
-fn pack_link(id: &str, source: Text, enabled: bool) -> Text {
-    let name = Text::translate(
-        "pack.nameAndSource",
-        [Text::plain(id.to_owned()).into(), source.into()],
-    )
-    .color("gray");
-    // An id with a slash only parses as an argument in quotes.
-    let bare = |c: char| c.is_ascii_alphanumeric() || "_-.+".contains(c);
-    let argument = if id.chars().all(bare) {
-        id.to_owned()
-    } else {
-        format!("\"{}\"", id.replace('\\', "\\\\").replace('"', "\\\""))
-    };
-    Text::translate("chat.square_brackets", [name.into()])
-        .color(if enabled { "green" } else { "red" })
-        .insertion(argument)
-}
-
-fn comma_list(items: Vec<Text>) -> Text {
-    let mut list = Text::default();
-    for (index, item) in items.into_iter().enumerate() {
-        if index > 0 {
-            list = list.append(Text::plain(", ").color("gray"));
-        }
-        list = list.append(item);
-    }
-    list
 }
 
 fn difficulty_query(
@@ -843,24 +814,11 @@ fn set_difficulty(game: &mut Game, source: Sender, target: Difficulty) -> Result
     if game.world.difficulty() == target {
         return Err(CommandError::with_args(
             "commands.difficulty.failure",
-            [target.as_str().to_owned().into()],
+            [Text::translate(target.translation_key(), []).into()],
             None,
         ));
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Err(error) = game
-        .shared
-        .config
-        .save_property("difficulty", target.as_str())
-    {
-        tracing::warn!("{error}");
-    }
-    game.world.set_difficulty(target);
-    game.difficulty_changed();
-    game.broadcast(&play::ChangeDifficulty {
-        difficulty: target as u8,
-        locked: game.world.difficulty_locked(),
-    });
+    game.change_difficulty(target);
     feedback(
         game,
         source,
@@ -886,6 +844,7 @@ mod tests {
         Joining,
         entity_chunks::tests::{TestWorld, open_game},
     };
+    use crate::world::wait::Wait;
 
     /// `/datapack list` answers with vanilla's two messages, naming a pack in
     /// the world's folder as vanilla does.
@@ -934,6 +893,12 @@ mod tests {
         while packets.try_recv().is_ok() {}
 
         execute(&mut game, 0, "datapack list");
+        // A worker reads the folder, so the answer comes a few ticks later.
+        let wait = Wait::new("the list");
+        while !game.later.is_empty() {
+            wait.on_thread();
+            game.tick();
+        }
         let mut chat = Vec::new();
         while let Ok(packet) = packets.try_recv() {
             let mut reader = Reader::new(&packet);

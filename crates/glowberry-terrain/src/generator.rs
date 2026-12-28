@@ -430,8 +430,10 @@ pub struct Generator {
     ore_random: XoroshiroSeeder,
     pub(crate) zoom_seed: i64,
     biomes: &'static BiomeSearch,
-    /// Biome registry ids by index into [`climate::NAMES`].
+    /// Biome registry ids by index into [`climate::NAMES`]. All the same in
+    /// a world of one biome.
     biome_ids: Box<[u16]>,
+    single_biome: Option<u16>,
     /// Per biome registry id, its base temperature and whether it has the
     /// frozen temperature modifier.
     climates: Box<[(f32, bool)]>,
@@ -445,6 +447,23 @@ pub struct Generator {
     secondary_noise: u32,
     bands: [State; 192],
     band_offset_noise: u32,
+}
+
+/// The shape of overworld terrain, by vanilla's noise settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Shape {
+    #[default]
+    Normal,
+    Amplified,
+    LargeBiomes,
+}
+
+/// An overworld other than the default one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Preset {
+    pub shape: Shape,
+    /// One biome everywhere, by registry id.
+    pub biome: Option<u16>,
 }
 
 /// What the generator's estimate holds at a block.
@@ -526,7 +545,16 @@ enum Stage {
 
 impl Generator {
     pub fn new(seed: i64) -> Self {
-        Self::with_worldgen(seed, &Worldgen::load())
+        Self::with_preset(seed, Preset::default())
+    }
+
+    pub fn with_preset(seed: i64, preset: Preset) -> Self {
+        let mut generator = Self::with_worldgen(seed, &Worldgen::shaped(preset.shape));
+        if let Some(biome) = preset.biome {
+            generator.biome_ids.fill(biome);
+            generator.single_biome = Some(biome);
+        }
+        generator
     }
 
     /// Builds the seed's overworld from already parsed definitions.
@@ -650,6 +678,7 @@ impl Generator {
             zoom_seed: zoom_seed(seed),
             biomes: BiomeSearch::get(),
             biome_ids,
+            single_biome: None,
             climates,
             temperature: Temperature::new(),
             pillars,
@@ -814,6 +843,19 @@ impl Generator {
         biome::zoom(self.zoom_seed, x, y, z)
     }
 
+    /// Every biome this can place, by registry id.
+    pub fn possible_biomes(&self) -> &[u16] {
+        match self.single_biome {
+            Some(_) => &self.biome_ids[..1],
+            None => &self.biome_ids,
+        }
+    }
+
+    /// The only biome of a single biome world.
+    pub fn single_biome(&self) -> Option<u16> {
+        self.single_biome
+    }
+
     /// Samples a quart cell when the chunk that owns its stored biome is absent.
     pub fn biome_at_quart(&self, x: i32, y: i32, z: i32) -> u16 {
         self.biome_at_quart_with_previous([x, y, z], &mut None)
@@ -821,6 +863,9 @@ impl Generator {
 
     /// Preserves the previous parameter entry within a scan, so it wins ties.
     pub fn biome_at_quart_with_previous(&self, [x, y, z]: [i32; 3], last: &mut Option<u16>) -> u16 {
+        if let Some(biome) = self.single_biome {
+            return biome;
+        }
         let climate = self.climate(x * 4, y * 4, z * 4);
         self.biome_ids[self.biomes.biome_index(&climate, last)]
     }
@@ -833,6 +878,9 @@ impl Generator {
         [x, y, z]: [i32; 3],
         last: &mut Option<u16>,
     ) -> u16 {
+        if let Some(biome) = self.single_biome {
+            return biome;
+        }
         let memo = Scratch::memo_for(&mut scratch.density, &self.graph, &self.lattice_plan);
         let climate = self.climate_with([x * 4, y * 4, z * 4], memo);
         self.biome_ids[self.biomes.biome_index(&climate, last)]
@@ -848,6 +896,9 @@ impl Generator {
         qz: i32,
         allowed: impl Fn(u16) -> bool,
     ) -> bool {
+        if let Some(biome) = self.single_biome {
+            return allowed(biome);
+        }
         let memo = Scratch::memo_for(&mut scratch.density, &self.graph, &self.lattice_plan);
         let mut box_hint = None;
         let Some(col) = self.column_climate(qx, qz, &mut box_hint, memo) else {
@@ -867,6 +918,9 @@ impl Generator {
         max: [i32; 3],
         allowed: impl Fn(u16) -> bool,
     ) -> bool {
+        if let Some(biome) = self.single_biome {
+            return allowed(biome);
+        }
         let memo = Scratch::memo_for(&mut scratch.density, &self.graph, &self.lattice_plan);
         let width = (max[0] - min[0] + 1).max(0) as usize;
         if width == 0 || min[1] > max[1] || min[2] > max[2] {
@@ -1681,24 +1735,9 @@ impl Generator {
         let preliminary =
             self.graph
                 .sample_with(self.router.chunk_surface, [x, 0, z], Mode::Point, memo);
-        self.column_info_with(x, z, steep, preliminary, true)
-    }
-
-    fn column_info_with(
-        &self,
-        x: i32,
-        z: i32,
-        steep: bool,
-        preliminary: f32,
-        needs_secondary: bool,
-    ) -> Column {
         let noise = |id: u32| &self.graph.noises[id as usize];
         let surface_sample = noise(self.surface_noise).sample(f64::from(x), 0.0, f64::from(z));
-        let secondary_sample = if needs_secondary {
-            noise(self.secondary_noise).sample(f64::from(x), 0.0, f64::from(z))
-        } else {
-            0.0
-        };
+        let secondary_sample = noise(self.secondary_noise).sample(f64::from(x), 0.0, f64::from(z));
         self.column_info_from_samples(x, z, steep, preliminary, surface_sample, secondary_sample)
     }
 
@@ -2758,54 +2797,6 @@ mod tests {
             wrong.len(),
             wrong[..wrong.len().min(30)].join("\n")
         );
-    }
-
-    /// For working things out: prints one column, vanilla's filled and
-    /// surface blocks next to ours, from `GLOWBERRY_COLUMN` = "seed cx cz x z ylow yhigh".
-    #[test]
-    #[ignore]
-    fn print_column() {
-        let Ok(spec) = std::env::var("GLOWBERRY_COLUMN") else {
-            return;
-        };
-        let v: Vec<i64> = spec.split(' ').map(|w| w.parse().unwrap()).collect();
-        let reference = ReferenceChunk::all()
-            .into_iter()
-            .find(|r| r.seed == v[0] && i64::from(r.x) == v[1] && i64::from(r.z) == v[2])
-            .unwrap();
-        let generator = Generator::new(v[0]);
-        let chunk = generator.generate(reference.x, reference.z);
-        let name = |s: u16| {
-            glowberry_data::BlockState(s)
-                .block()
-                .name()
-                .trim_start_matches("minecraft:")
-        };
-        let (x, z) = (v[3] as usize, v[4] as usize);
-        let (bx, bz) = (reference.x * 16 + x as i32, reference.z * 16 + z as i32);
-        for (dx, dz) in [(0, 0), (-1, 0), (1, 0), (0, -1), (0, 1)] {
-            println!(
-                "chunk surface {} preliminary {} at {dx} {dz}",
-                generator.graph.sample(
-                    generator.router.chunk_surface,
-                    [bx + dx, 0, bz + dz],
-                    Mode::Point
-                ),
-                generator.graph.sample(
-                    generator.router.aquifer.surface,
-                    [bx + dx, 0, bz + dz],
-                    Mode::Point
-                )
-            );
-        }
-        for y in (v[5] as i32..=v[6] as i32).rev() {
-            println!(
-                "{y:4} filled {:12} theirs {:20} ours {}",
-                name(reference.filled(x, y, z)),
-                name(reference.surface(x, y, z)),
-                name(chunk.block(x as i32, y, z as i32))
-            );
-        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use hostile::{Despawn, Hostile, PlayerTargeting};
 
 pub const NAME: &str = "minecraft:ghast";
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct Flight {
     pub destination: [f64; 3],
     pub next_push: u8,
@@ -26,7 +26,7 @@ pub(super) static GHAST: MobType = MobType {
     height: 4.0,
     eye_height: 2.6_f32 as f64,
     speed: 0.7,
-    navigation: &navigation::FARM_GROUND,
+    navigation: &navigation::HEAVY_GROUND,
     follow_range: 100.0,
     panic_speed: 0.0,
     tempt_speed: 0.0,
@@ -36,12 +36,12 @@ pub(super) static GHAST: MobType = MobType {
             search_interval: 10,
             unseen_updates: 30,
             disguise: None,
+            min_range: 0.,
         },
         despawn: Despawn::MONSTER,
         melee: None,
         ranged: None,
         burns_in_daylight: false,
-        water_breathing: false,
         baby: None,
         armour: 0.0,
         experience: 5,
@@ -50,7 +50,6 @@ pub(super) static GHAST: MobType = MobType {
     food: None,
     tempt_item: None,
     tracking_range: 160.0,
-    fall_damage: false,
     descent_scale: None,
     appearance: None,
     voice: None,
@@ -59,9 +58,13 @@ pub(super) static GHAST: MobType = MobType {
         ambient: "minecraft:entity.ghast.ambient",
         hurt: "minecraft:entity.ghast.hurt",
         death: "minecraft:entity.ghast.death",
-        step: "",
+        noises: |_| &Noises::NEUTRAL,
+        ..MobSounds::BLOCK
     },
     hooks: MobHooks {
+        alights: true,
+        comfort: Some(Comfort::Anywhere),
+        voice_volume: 5.,
         cluster_limit: 1,
         metadata: Some(|mob, values| {
             values.push((16, EntityData::Bool(charge(mob) > 10)));

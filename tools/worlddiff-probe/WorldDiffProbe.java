@@ -11,7 +11,12 @@ import jdk.jfr.Recording;
 import jdk.jfr.consumer.RecordingFile;
 import net.minecraft.SharedConstants;
 import net.minecraft.commands.Commands;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.registries.Registries;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.chunk.ProtoChunk;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.Bootstrap;
@@ -35,7 +40,6 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.WorldDimensions;
 import net.minecraft.world.level.levelgen.WorldGenSettings;
-import net.minecraft.world.level.levelgen.presets.WorldPresets;
 import net.minecraft.world.level.storage.LevelDataAndDimensions;
 import net.minecraft.world.level.storage.LevelStorageSource;
 import net.minecraft.world.level.storage.PrimaryLevelData;
@@ -53,6 +57,56 @@ public final class WorldDiffProbe {
       }
       // The dedicated server owns background executors even without a tick loop.
       System.exit(0);
+   }
+
+   // Capture the six actual neighbours before the shape pass, including
+   // walls across chunk edges. A growth can have more than one mark.
+   private static void recordGrowth(net.minecraft.server.level.ServerLevel level, LevelChunk chunk,
+                                   ArrayList<String> rows) {
+      var before = new java.util.LinkedHashMap<BlockPos, String>();
+      var marks = chunk.getPostProcessing();
+      for (int i = 0; i < marks.length; i++) {
+         if (marks[i] == null) continue;
+         for (short offset : marks[i]) {
+            var pos = ProtoChunk.unpackOffsetCoordinates(offset, chunk.getSectionYFromSectionIndex(i), chunk.getPos());
+            int x = pos.getX() & 15, z = pos.getZ() & 15;
+            if (x != 0 && x != 15 && z != 0 && z != 15) continue;
+            var state = chunk.getBlockState(pos);
+            if (!state.is(Blocks.GLOW_LICHEN) && !state.is(Blocks.SCULK_VEIN)) continue;
+            String row = pos.getX() + " " + pos.getY() + " " + pos.getZ() + " " + Block.getId(state);
+            for (var side : Direction.values()) row += " " + Block.getId(level.getBlockState(pos.relative(side)));
+            before.put(pos, row);
+         }
+      }
+      chunk.postProcessGeneration(level);
+      before.forEach((pos, row) -> rows.add(row + " " + Block.getId(chunk.getBlockState(pos))));
+   }
+
+   // The old sweep seed no longer grows a vine here. Give a marked lava
+   // source just one way out, through the tip of a hanging vine.
+   private static void caveVines(net.minecraft.server.level.ServerLevel level, LevelChunk chunk) throws IOException {
+      var rows = new ArrayList<String>();
+      for (int z : new int[]{4, 10}) {
+         var source = new BlockPos(6, 200, z);
+         for (var wall : new BlockPos[]{source.below(), source.west(), source.north(), source.south(), source.east().above(2)}) {
+            level.setBlock(wall, Blocks.STONE.defaultBlockState(), 18);
+         }
+         var body = Blocks.CAVE_VINES_PLANT.defaultBlockState()
+            .setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.BERRIES, z == 10);
+         level.setBlock(source.east().above(), body, 18);
+         level.setBlock(source.east(), Blocks.CAVE_VINES.defaultBlockState(), 18);
+         level.setBlock(source, Blocks.LAVA.defaultBlockState(), 18);
+         var marks = chunk.getPostProcessing();
+         int section = chunk.getSectionIndex(200);
+         if (marks[section] == null) marks[section] = new it.unimi.dsi.fastutil.shorts.ShortArrayList();
+         marks[section].add((short)(6 | (200 & 15) << 4 | z << 8));
+      }
+      chunk.postProcessGeneration(level);
+      for (int z : new int[]{4, 10}) {
+         var tip = new BlockPos(7, 200, z);
+         rows.add(z + " " + Block.getId(chunk.getBlockState(tip)) + " " + Block.getId(chunk.getBlockState(tip.above())));
+      }
+      Files.write(Path.of("vines.txt"), rows);
    }
 
    private static void run(int minX, int minZ, int maxX, int maxZ, String dimension) throws Exception {
@@ -84,12 +138,21 @@ public final class WorldDiffProbe {
                   chunks.getChunk(x, z, ChunkStatus.FULL, true);
                }
             }
+            var growth = System.getenv("PROBE_EDGE_GROWTH") == null ? null : new ArrayList<String>();
             // Leave one full ring for shape updates that read across chunk borders.
             for (int z = minZ + 1; z < maxZ; z++) {
                for (int x = minX + 1; x < maxX; x++) {
-                  ((LevelChunk) chunks.getChunk(x, z, ChunkStatus.FULL, true)).postProcessGeneration(level);
+                  var chunk = (LevelChunk) chunks.getChunk(x, z, ChunkStatus.FULL, true);
+                  if (x == 0 && z == 0 && System.getenv("PROBE_CAVE_VINES") != null) {
+                     caveVines(level, chunk);
+                  } else if (growth == null) {
+                     chunk.postProcessGeneration(level);
+                  } else {
+                     recordGrowth(level, chunk, growth);
+                  }
                }
             }
+            if (growth != null) Files.write(Path.of("growth.txt"), growth);
             // A post-processed fluid can cover a sky opening or extinguish lava.
             var light = chunks.getLightEngine();
             var settled = CompletableFuture.allOf(requested.stream()
@@ -141,7 +204,7 @@ public final class WorldDiffProbe {
          new WorldLoader.PackConfig(packs, WorldDataConfiguration.DEFAULT, false, true),
          Commands.CommandSelection.DEDICATED, settings.getProperties().functionPermissions);
       return WorldLoader.load(config, context -> {
-         var dimensions = WorldPresets.createNormalWorldDimensions(context.datapackWorldRegistries())
+         var dimensions = settings.getProperties().createDimensions(context.datapackWorldRegistries())
             .bake(context.datapackDimensions().lookupOrThrow(Registries.LEVEL_STEM));
          var options = settings.getProperties().worldOptions;
          var difficulty = options.generateStructures() ? Difficulty.EASY : Difficulty.PEACEFUL;

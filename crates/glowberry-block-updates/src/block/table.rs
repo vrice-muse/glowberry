@@ -1,6 +1,6 @@
 use super::{
     Behaviour, Host, Interact, ItemAction, ItemPlacement, Support, SupportShape, shape,
-    vanilla::{Family, family, forced_solid, item_placement, support},
+    vanilla::{Family, bears_up, family, forced_solid, item_placements, streams, support},
 };
 use glowberry_data::{BlockId, BlockState, ItemId, StaticRegistry, property::Direction, tags};
 /// Vanilla data the families read, looked up once.
@@ -41,6 +41,18 @@ impl Vanilla {
     }
 }
 
+/// How a block next to flowing water or lava steers it. By default its shape
+/// decides.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Streams {
+    #[default]
+    ByShape,
+    /// A stream falling beside it isn't drawn down its side, however sturdy.
+    Sheds,
+    /// Pours through, though the block counts as solid.
+    Passes,
+}
+
 /// Per-block facts beyond the generated data.
 struct BlockRules<W: Host> {
     behaviour: &'static Behaviour<W>,
@@ -48,6 +60,9 @@ struct BlockRules<W: Host> {
     /// Whether the block counts as solid, where its shape doesn't decide it.
     solid: Option<bool>,
     bubble_drag: Option<bool>,
+    streams: Streams,
+    /// Feet in it don't feel what is underneath.
+    bears_up: bool,
     /// Replaces the family's reaction to a right click.
     interact: Option<Interact<W>>,
 }
@@ -70,6 +85,8 @@ impl<W: Host> Table<W> {
                     support: SupportShape::Collision,
                     solid: None,
                     bubble_drag: None,
+                    streams: Streams::default(),
+                    bears_up: false,
                     interact: None,
                 })
                 .collect(),
@@ -90,6 +107,8 @@ impl<W: Host> Table<W> {
             if let Some(solid) = forced_solid(name) {
                 rules.set_solid(block, solid);
             }
+            rules.set_streams(block, streams(name));
+            rules.set_bears_up(block, bears_up(name));
         }
         for (tag, drag) in [
             (tags::block::ENABLES_BUBBLE_COLUMN_DRAG_DOWN, true),
@@ -99,10 +118,7 @@ impl<W: Host> Table<W> {
                 rules.set_bubble_base(BlockId(block), drag);
             }
         }
-        for index in 0..items.entries.len() {
-            let item = ItemId(index as u16);
-            rules.register_item(item, item_placement(item, blocks.entries.len()));
-        }
+        item_placements(blocks.entries, &mut rules.items);
         rules
     }
     pub fn connection_exception(&self, state: BlockState) -> bool {
@@ -132,6 +148,33 @@ impl<W: Host> Table<W> {
         self.blocks[usize::from(state.block().0)].bubble_drag
     }
 
+    pub fn set_streams(&mut self, block: BlockId, streams: Streams) {
+        self.blocks[usize::from(block.0)].streams = streams;
+    }
+
+    /// Whether the block keeps a stream from pouring over the edge beneath it.
+    pub fn dams_streams(&self, state: BlockState) -> bool {
+        state.data().stops_movement()
+            || self.counts_as_solid(state)
+                && self.blocks[usize::from(state.block().0)].streams != Streams::Passes
+    }
+
+    /// Whether a stream falling beside the block is drawn down it, where `face`
+    /// is the one on the side away from the stream.
+    pub fn guides_streams(&self, state: BlockState, face: Direction) -> bool {
+        self.blocks[usize::from(state.block().0)].streams != Streams::Sheds
+            && self.face_supports(state, face, Support::Full)
+    }
+
+    /// Keeps the floor under this block from slowing whatever stands in it.
+    pub fn set_bears_up(&mut self, block: BlockId, bears_up: bool) {
+        self.blocks[usize::from(block.0)].bears_up = bears_up;
+    }
+
+    pub fn bears_up(&self, state: BlockState) -> bool {
+        self.blocks[usize::from(state.block().0)].bears_up
+    }
+
     /// Gives one block its own reaction to right clicks, whatever its family does.
     pub fn set_interact(&mut self, block: BlockId, interact: Interact<W>) {
         self.blocks[usize::from(block.0)].interact = Some(interact);
@@ -157,7 +200,7 @@ impl<W: Host> Table<W> {
 
     pub fn item_action(&self, item: ItemId) -> Option<ItemAction> {
         match self.item(item) {
-            ItemPlacement::Action(action) => Some(action),
+            ItemPlacement::Action(action) | ItemPlacement::BlockAction(_, action) => Some(action),
             _ => None,
         }
     }

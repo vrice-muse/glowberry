@@ -155,6 +155,13 @@ impl<T: Pod> Span<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
 pub struct Str(pub(crate) Span<u8>);
 
+impl Str {
+    /// For reading text out of a [`SectionData`], which hands out bytes.
+    pub fn bytes(self) -> Span<u8> {
+        self.0
+    }
+}
+
 /// A self-contained image section, read and checked only when needed.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -483,6 +490,11 @@ impl Checked {
         Some(text.split_terminator('\0'))
     }
 
+    /// What the image takes in memory.
+    pub fn size(&self) -> usize {
+        self.bytes.len
+    }
+
     /// Keeps the image for the life of the process, without its input
     /// list: the writer puts that last, and it only matters at startup.
     pub fn keep(self) -> &'static Image {
@@ -584,7 +596,8 @@ impl Image {
         self.section_data(section).keep()
     }
 
-    pub(crate) fn section_data<T: Pod>(&self, section: Section<T>) -> SectionData<T> {
+    /// As [`Self::section`], for a reader that needs the records only once.
+    pub fn section_data<T: Pod>(&self, section: Section<T>) -> SectionData<T> {
         let data = if let Some(file) = &self.deferred {
             let file = file.lock().unwrap_or_else(PoisonError::into_inner);
             Self::read_section(section, self.base, &file)

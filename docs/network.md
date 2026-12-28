@@ -14,16 +14,47 @@ unimplemented are discarded after framing and rate checks.
 | Network NBT | 2 MiB of accounted data per tag, depth 512, 8 MiB across an untrusted item stack |
 | Chat, commands and completion inputs | 256, 32,767 and 32,500 UTF-16 code units respectively |
 | Handshake and status | 10 seconds each. One status response per connection |
-| Login | 30 seconds, including the session lookup and login acknowledgement. At most 16 session lookups at a time |
-| Configuration | 30 seconds, 64 packets and 8 MiB of decoded bodies. The registry response is sent once |
+| Login | 6 KiB per frame. 30 seconds, including the session lookup and login acknowledgement. At most 16 session lookups at a time |
+| Configuration | 30 seconds in all, not counting time spent on a question, 64 packets and 8 MiB of decoded bodies. The registry response is sent once |
+| Code of conduct and resource pack | 10 minutes to answer each, from when it is sent, in frames of up to 66 KiB, within the packet and byte limits above. The server checks on the client every 15 seconds and closes the connection if the last check went unanswered |
+| Waiting on an answer | 256 connections, 16 per source IP with the same exemptions as pending connections. They give up their pending slot. Past either limit they keep it |
 | Pending connections | 64 total, four per source IP, across handshake, status, login, configuration and player load. The per-IP cap exempts loopback and is disabled when `connection-burst=0` |
 | Connection rate per source IP | Eight initially, then one slot refills every two seconds. Set `connection-burst` in `server.properties` or override it with `GLOWBERRY_CONNECTION_BURST`. Zero disables both per-IP limits. Loopback is exempt. The table stores up to 4,096 active addresses |
 | Play packet rate | 160 packets per second with a burst allowance of 256, and about 2 MiB per second of packet bodies with an 8 MiB burst allowance |
+| Debug data queries | 10 per second per connection with a burst of 20, shared by block entity and entity queries |
 | Chat, command and completion rate | Chat and commands have independent limits. Each defaults to a threshold of ten seconds. Operators are exempt from both. 20 completion requests per second with a burst of 40 |
+| `rate-limit` | Off by default. Once a player's packets, averaged over a few seconds, pass it, they are disconnected. It comes on top of the play packet rate above, which it can't raise |
 | Play queue to the game | Up to 256 waiting or executing packets. Larger packets use more of the 4 MiB accounting budget. The reader waits for space |
 | Play queue to the socket | Chunk batches and packets for newly visible entities wait at 1,024 packets or 1 MiB of packet bodies. Above 2,048 packets or 16 MiB, five seconds without writing bytes to the socket exhausts the queue's grace period. The absolute limits are 8,192 packets and 32 MiB. A blocked play write times out after 15 seconds without progress |
 | Play keepalive | The server sends a challenge every 15 seconds and gives the client 15 seconds to reply with its id |
 | Creative inventory drops | A burst of 74 dropped stacks, then one per 20 ticks |
+
+With `allowed-connection-ids` set, an old ping or a handshake without a
+matching ID closes without a reply. The last `_id` in the hostname query
+wins. A plus means a space, percent escapes decode as UTF-8 and a malformed
+escape anywhere in the query invalidates it. The handshake still has a
+1,024 UTF-16 unit hostname limit. The ID is supplied by the client.
+
+Bans, the whitelist, IP bans and the player limit are checked at login and
+again on the game thread when the player joins, since a question can stay
+open for minutes. A refused join leaves an older session of the same player
+connected.
+
+Declining a required resource pack disconnects at any time, even in play. Any
+other answer the server isn't waiting for does the same during configuration
+and is ignored in play. Glowberry asks for no cookies, so any cookie response
+disconnects, and one over 5,120 bytes is malformed. Clicks on custom buttons
+are checked against vanilla's limits (64 KiB, with 32 KiB of accounted NBT 16
+levels deep) and dropped. Inline dialog input is limited to 64 levels of
+nesting across buttons, lists, text and item components. An unsolicited
+acknowledgement of reconfiguration disconnects the player. The dedicated
+server sends no custom report details and does not start reconfiguration on
+`/reload`.
+
+Vanilla sends a pack hash, address or code of conduct that is too long for its
+packet, and then nobody can join. Glowberry leaves out the hash or the pack
+with a warning and won't start with such a code of conduct. Vanilla also waits
+for an answer for as long as the client replies to its checks.
 
 String lengths are checked in bytes before decoding UTF-8 and in UTF-16
 code units afterwards. Lists and arrays check their field limit or byte
@@ -41,9 +72,54 @@ admission is full the listener closes new sockets before starting a task.
 An excessive movement packet sends the player back to their position at
 the start of the tick. The allowed displacement is 30 blocks per tick
 when `player_movement_check` is enabled.
+A client may send at most one position-bearing movement packet between
+`client_tick_end` packets; a second disconnects the player.
 Glowberry stores `elytra_movement_check` for vanilla worlds. Elytra flight
 simulation is still pending.
 The game also limits nesting in command syntax and SNBT to protect its stack.
+
+## Remote administration
+
+[RCON, Query and the management server](running.md#remote-administration) are
+off by default and start no task until enabled. Their tasks hand work to the
+game thread through one queue of 32 requests, which it empties once per tick.
+
+| Limit | Value |
+| --- | --- |
+| Connections, for each TCP service | 32 logging in, four of them per IPv4 address or IPv6 /64, and 16 logged in. More are closed at once, though the management server answers a client past the 16 with status 503 first |
+| Login | 10 seconds. A wrong password or secret is answered after one second. RCON closes the connection after five refusals |
+| RCON packet | 1,460 bytes with its length, finished within 10 seconds. Replies are cut at 1 MiB and sent 4,096 UTF-16 units at a time |
+| RCON idle time | 10 minutes |
+| Query replies | 200 per second for each kind after a burst of 200, across all addresses |
+| Query token | Valid for 30 to 60 seconds and only for the address it was sent to |
+| Management handshake | 8 KiB |
+| Management message | 64 KiB across its fragments, finished within 10 seconds, with up to 64 requests in a batch |
+| Management profile lookups | 64 per message and 20 seconds for all of them |
+| Management keepalive | A ping after 30 quiet seconds, then 30 seconds to answer |
+| Management notices | A client 1,024 behind is disconnected |
+| Blocked write | 10 seconds |
+
+Passwords and secrets are compared in constant time and never logged. Query
+answers a stranger with a challenge of 24 bytes at most. Only an address that
+repeats its token gets a status, so a spoofed source draws no more than the
+challenge. Tokens are computed from the address and the time and nothing is
+stored for each address.
+
+Differences from vanilla:
+
+- RCON accepts packets that arrive split or several at a time. Vanilla drops
+  the connection.
+- Vanilla's Query tokens last longer, and its replies use the session of the
+  challenge even if the status request names another.
+- The management server refuses numbers it can't use, such as a view distance
+  of 100 or a player limit below zero. Vanilla stores them.
+- It refuses dates that fall outside the years 0000 to 9999 in UTC, such as
+  `9999-12-31T23:59:59-01:00`. A ban file can hold one, and that ban never ends.
+- It checks every `Origin` header and reads several `Sec-WebSocket-Protocol`
+  headers as one list. Vanilla reads the first of each.
+- It only answers at `/`, and closes with code 1001 when the server stops.
+- Glowberry has no whole-world upgrade step, so it sends no world upgrade notices.
+- `rpc.discover` leaves out the descriptions.
 
 ## Fuzzing
 

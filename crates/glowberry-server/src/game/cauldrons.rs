@@ -8,11 +8,11 @@ use glowberry_protocol::{
     item::{Component, ComponentType, ComponentValue, ItemStack},
     packets::{
         block::BlockPos,
-        play::{self, EntityData, GameMode},
+        play::{self, EntityData},
     },
 };
 
-use super::{Game, ray::Ray};
+use super::{Game, effects::Living, ray::Ray};
 use crate::{
     block::{BlockWorld, InsideAction},
     enchantments::damage_tag,
@@ -30,7 +30,13 @@ type LowerWater = fn(&mut BlockWorld<'_>, BlockPos);
 
 #[derive(Clone, Copy)]
 enum Contact {
-    Body { burning: bool },
+    Body {
+        burning: bool,
+    },
+    /// A body that finds lava itself instead of on the way through it.
+    Lava {
+        burning: bool,
+    },
     Arrow,
     Portals,
 }
@@ -41,6 +47,7 @@ struct BlockContact {
     portal: Option<BlockPos>,
     lava: bool,
     bush: bool,
+    wither: bool,
     prickly: bool,
     damage: SmallVec<[(DamageKind, f32); 2]>,
 }
@@ -97,7 +104,7 @@ impl World {
                         }
                         continue;
                     }
-                    if matches!(kind, Contact::Arrow)
+                    if matches!(kind, Contact::Arrow | Contact::Lava { .. })
                         && physics::is_lava(state)
                         && let Some((surface, _)) = physics::fluid_at(self, pos)
                         && overlaps(Aabb {
@@ -115,8 +122,10 @@ impl World {
                     else {
                         continue;
                     };
-                    if matches!(kind, Contact::Body { burning: false })
-                        && matches!(effect.action, InsideAction::Extinguish(_))
+                    if matches!(
+                        kind,
+                        Contact::Body { burning: false } | Contact::Lava { burning: false }
+                    ) && matches!(effect.action, InsideAction::Extinguish(_))
                     {
                         continue;
                     }
@@ -130,6 +139,7 @@ impl World {
                     match effect.action {
                         InsideAction::Damage(kind, amount) => contact.damage.push((kind, amount)),
                         InsideAction::Lava => contact.lava = true,
+                        InsideAction::Wither => contact.wither = true,
                         InsideAction::BerryBush { prickly } => {
                             contact.bush = true;
                             contact.prickly |= prickly;
@@ -193,14 +203,14 @@ impl Game {
             if player.is_some_and(|index| self.spawn_protects(index, at)) {
                 continue;
             }
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             lower(&mut level, at);
             let effects = level.effects;
             self.apply_effects(effects);
         }
     }
 
-    fn cauldron_extinguish_sound(&mut self, pos: [f64; 3], category: i32) {
+    pub(super) fn cauldron_extinguish_sound(&mut self, pos: [f64; 3], category: i32) {
         let pitch = 1.6 + (self.rng.next_f32() - self.rng.next_f32()) * 0.4;
         self.entity_sound_from(
             "minecraft:entity.generic.extinguish_fire",
@@ -211,23 +221,37 @@ impl Game {
         );
     }
 
-    fn cauldron_lava_sound(&mut self, pos: [f64; 3], category: i32) {
+    /// Something burns up in lava.
+    pub(super) fn lava_sound(&mut self, pos: [f64; 3], category: i32) {
         let pitch = 2.0 + self.rng.next_f32() * 0.4;
         self.entity_sound_from("minecraft:entity.generic.burn", pos, 0.4, pitch, category);
     }
 
+    fn rose_contact(&mut self, target: Living) {
+        use crate::effects::{Effect, EffectId};
+        if self.world.difficulty() != glowberry_anvil::Difficulty::Peaceful {
+            self.add_effect(
+                target,
+                Effect::new(EffectId::named("minecraft:wither").unwrap(), 40, 0, true),
+            );
+        }
+    }
+
     pub(super) fn tick_player_contact(&mut self, index: usize) {
         let player = &self.players[index];
-        if player.vitals.is_dead() || player.game_mode == GameMode::Spectator {
+        if player.vitals.is_dead() {
             return;
         }
         let burning = player.projectile_fire > 0;
         let pos = player.position;
         let contact = self.world.block_contact(player.hitbox(), burning);
         let invulnerable = player.game_mode.is_invulnerable();
+        let moved = player.known_movement;
+        if contact.wither && !invulnerable {
+            self.rose_contact(Living::Player(index));
+        }
         // The client already slowed its movement before reporting its position.
         if contact.bush {
-            let moved = player.known_movement;
             self.players[index].vitals.fall_distance = 0.0;
             if contact.scratches(moved) {
                 self.hurt(index, DamageKind::SweetBerryBush, 1.0);
@@ -239,10 +263,6 @@ impl Game {
             }
             self.hurt(index, kind, amount);
         }
-        self.check_cramming(
-            super::effects::Living::Player(index),
-            self.players[index].hitbox(),
-        );
         if !contact.water.is_empty() {
             self.use_cauldron_water(contact, Some(index));
             self.players[index].projectile_fire = 0;
@@ -250,7 +270,7 @@ impl Game {
         } else if contact.lava && !invulnerable {
             self.set_player_alight(index, LAVA_FIRE_TICKS);
             if self.hurt_from(index, DamageKind::Lava, 4.0, None) {
-                self.cauldron_lava_sound(pos, 7);
+                self.lava_sound(pos, 7);
             }
         }
         if burning != (self.players[index].projectile_fire > 0) {
@@ -261,14 +281,19 @@ impl Game {
     pub(super) fn tick_mob_contact(&mut self, slot: Slot, before: [f64; 3]) {
         let mob = self.entities.mob(slot);
         if mob.health <= 0.0 {
+            self.entity_portal(slot, None);
             return;
         }
         let (pos, silent) = (mob.pos, mob.flags.silent());
-        let category = if mob.ty.hostile.is_some() { 5 } else { 6 };
+        let category = mob.sound_source();
         let contact = self.world.block_contact(mob.bbox(), mob.fire > 0);
         let fire_immune = mob.ty.hooks.fire_immune;
+        let bush = contact.bush && !mob.ty.hooks.ignores_bushes;
         self.entity_portal(slot, contact.portal);
-        if contact.bush {
+        if contact.wither && !self.entities.mob(slot).flags.invulnerable() {
+            self.rose_contact(Living::Mob(slot));
+        }
+        if bush {
             self.entities.mob_mut(slot).touch_bush();
             if contact.scratches(std::array::from_fn(|i| pos[i] - before[i])) {
                 self.damage_mob(
@@ -287,10 +312,6 @@ impl Game {
             }
             self.damage_mob(slot, amount, kind.registry_name(), None, 0, false);
         }
-        self.check_cramming(
-            super::effects::Living::Mob(slot),
-            self.entities.mob(slot).bbox(),
-        );
         if !contact.water.is_empty() {
             self.use_cauldron_water(contact, None);
             let mob = self.entities.mob_mut(slot);
@@ -302,8 +323,45 @@ impl Game {
             if self.damage_mob(slot, 4.0, DamageKind::Lava.registry_name(), None, 0, false)
                 && !silent
             {
-                self.cauldron_lava_sound(pos, category);
+                self.lava_sound(pos, category);
             }
+        }
+    }
+
+    pub(super) fn tick_stand_contact(&mut self, slot: Slot) {
+        let stand = self.entities.stand(slot);
+        if stand.removed() || stand.health <= 0.0 {
+            return;
+        }
+        let pos = stand.pos;
+        let burning = stand.fire > 0;
+        let contact = self
+            .world
+            .stationary_contact(stand.bounds(), Contact::Lava { burning });
+        self.entity_portal(slot, contact.portal);
+        if contact.wither
+            && !self
+                .entities
+                .stand(slot)
+                .is(crate::entity::stand::Flags::INVULNERABLE)
+        {
+            self.rose_contact(Living::Stand(slot));
+        }
+        for &(kind, amount) in &contact.damage {
+            if kind == DamageKind::InFire {
+                self.entities.stand_mut(slot).ignite(160);
+            }
+            self.damage_stand(slot, amount, kind, Default::default());
+        }
+        if self.entities.stand(slot).removed() {
+            return;
+        }
+        if !contact.water.is_empty() {
+            self.use_cauldron_water(contact, None);
+            self.entities.stand_mut(slot).set_fire(0);
+            self.cauldron_extinguish_sound(pos, 6);
+        } else if contact.lava {
+            self.entities.stand_mut(slot).ignite(LAVA_FIRE_TICKS);
         }
     }
 
@@ -364,7 +422,7 @@ impl Game {
             burn_sound = kind == "minecraft:lava" && (dead || item.age % 10 == 0);
         }
         if burn_sound {
-            self.cauldron_lava_sound(pos, 6);
+            self.lava_sound(pos, 6);
         }
         self.sync_small_entity_fire(id, old_fire, fire);
     }
@@ -387,7 +445,7 @@ impl Game {
                 orb.count = 0;
             }
             if kind == "minecraft:lava" {
-                self.cauldron_lava_sound(pos, 6);
+                self.lava_sound(pos, 6);
             }
         }
         self.sync_small_entity_fire(id, old_fire, fire);

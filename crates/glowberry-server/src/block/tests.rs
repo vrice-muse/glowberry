@@ -114,15 +114,20 @@ fn families_match_vanilla() {
         ("acacia_hanging_sign", 0, Some(Family::CeilingHangingSign)),
         ("black_wall_banner", 0, Some(Family::WallBanner)),
         ("black_banner", 0, Some(Family::Banner)),
+        ("wither_skeleton_skull", 0, None),
+        ("wither_skeleton_wall_skull", 0, None),
         ("creeper_wall_head", 0, Some(Family::WallSkull)),
         ("creeper_head", 0, Some(Family::Skull)),
         ("grindstone", 0, Some(Family::Grindstone)),
         ("lever", 0, Some(Family::Lever)),
-        ("stone_button", 0, Some(Family::Button)),
+        ("oak_button", 0, Some(Family::Button)),
+        ("stone_button", 0, Some(Family::StoneButton)),
+        ("polished_blackstone_button", 0, Some(Family::StoneButton)),
         ("ladder", 0, Some(Family::Ladder)),
         ("lantern", 0, Some(Family::Lantern)),
         ("moss_carpet", 0, Some(Family::Carpet)),
         ("snow", 0, Some(Family::SnowLayer)),
+        ("grass_block", 1, Some(Family::Turf)),
         ("podzol", 0, Some(Family::Snowy)),
         ("anvil", 0, Some(Family::Anvil)),
         ("campfire", 0, Some(Family::Campfire)),
@@ -145,6 +150,7 @@ fn families_match_vanilla() {
         ("black_candle", 0, Some(Family::Candle)),
         ("amethyst_cluster", 0, Some(Family::Amethyst)),
         ("mangrove_propagule", 0, None),
+        ("open_eyeblossom", 0, Some(Family::Eyeblossom)),
         ("allium", 0, Some(Family::Vegetation)),
         ("pink_petals", 0, Some(Family::FlowerBed)),
         ("firefly_bush", 0, Some(Family::Vegetation)),
@@ -348,8 +354,12 @@ fn placement_matches_vanilla() {
             main_hand: &item,
             off_hand: &empty,
             creative: true,
+            reach: 5.0,
             hungry: false,
             may_build: true,
+            can_edit: true,
+            operator: false,
+            text_filtering: false,
         };
         let result = use_item_on(
             &mut level,
@@ -434,8 +444,12 @@ impl Player {
             main_hand: item,
             off_hand: empty,
             creative: true,
+            reach: 5.0,
             hungry: false,
             may_build: true,
+            can_edit: true,
+            operator: false,
+            text_filtering: false,
         }
     }
 
@@ -691,6 +705,7 @@ fn breaking_the_upper_half_in_survival_can_drop_the_lower_half() {
     let hand = ItemStack::EMPTY;
     let actor = Actor {
         creative: false,
+        reach: 5.0,
         ..LOOKING_SOUTH.actor(&hand, &hand)
     };
     let base = at(0, 0, 0);
@@ -722,6 +737,7 @@ fn breaking_a_bed_foot_in_survival_drops_the_bed() {
     let hand = ItemStack::EMPTY;
     let actor = Actor {
         creative: false,
+        reach: 5.0,
         ..LOOKING_SOUTH.actor(&hand, &hand)
     };
     let dropped = |level: &BlockWorld<'_>, at_pos| {
@@ -778,6 +794,7 @@ fn tall_breaks_match_vanilla() {
         };
         let actor = Actor {
             creative: mode == "creative",
+            reach: 5.0,
             ..LOOKING_SOUTH.actor(&hand, &hand)
         };
         let fixture = || {
@@ -1066,6 +1083,7 @@ fn plant_columns_break_one_segment_per_tick() {
                     luck: 0.0,
                     explosion_radius: None,
                     block_at: &|at| level.block(at),
+                    stage: None,
                 },
                 &mut random,
             );
@@ -1132,6 +1150,32 @@ fn waterlogged_roots_and_last_lichen_face_leave_a_source() {
     level.set_block(east, block::AIR, super::flags::DEFAULT);
     assert_eq!(level.block(roots), block::WATER);
     assert_eq!(level.block(lichen), block::WATER);
+}
+
+fn place_rose(soil: &str) -> bool {
+    let base = at(0, 0, 0);
+    let mut store = world(&[(base, soil)]);
+    let placed = LOOKING_SOUTH.click(&mut store, "wither_rose", base, Direction::Up, TOP);
+    placed == UseResult::Placed(at(0, 1, 0)) && store.block(at(0, 1, 0)) == block::WITHER_ROSE
+}
+
+#[test]
+fn wither_roses_take_root_on_soul_sand() {
+    assert!(place_rose("soul_sand"));
+    assert!(!place_rose("stone"));
+}
+
+#[test]
+fn wither_soils_match_vanilla() {
+    let Ok(file) = std::env::var("GLOWBERRY_WITHER_OUTCOMES") else {
+        return;
+    };
+    for line in fs::read_to_string(file).unwrap().lines() {
+        if let Some(row) = line.strip_prefix("soil ") {
+            let (soil, planted) = row.split_once(' ').unwrap();
+            assert_eq!(place_rose(soil), planted.parse::<bool>().unwrap(), "{soil}");
+        }
+    }
 }
 
 #[test]

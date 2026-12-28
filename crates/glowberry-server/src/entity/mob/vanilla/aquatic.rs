@@ -2,9 +2,14 @@
 //! state fits in the existing mob bytes and is saved only where vanilla does.
 
 mod bucket;
-pub use bucket::{catch, release};
+pub use bucket::{Contents, catch, release};
 mod movement;
-pub(super) const AMPHIBIOUS: movement::Water = movement::Water { amphibious: true };
+pub(super) const WATER: movement::Water = movement::Water::FISH;
+pub(super) const AMPHIBIOUS: movement::Water = movement::Water::AXOLOTL;
+pub(super) const UNDEAD: movement::Water = movement::Water::DROWNED;
+pub(super) const ON_SHORE: movement::Water = movement::Water::SHORE;
+pub(super) const OFF_BEACH: movement::Water = movement::Water::BEACH;
+pub(super) const OPEN_SEA: movement::Water = movement::Water::SEA;
 use super::*;
 
 pub const PLAY_DEAD_MEMORY: &str = "minecraft:play_dead_ticks";
@@ -22,10 +27,23 @@ pub struct WaterColumn<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Bucket {
     pub item: &'static str,
+    /// Whether the animal shares it with water, or goes in an empty one.
+    pub wet: bool,
     pub fill: &'static str,
     pub empty: &'static str,
     pub release: &'static str,
     pub dry_release: &'static str,
+}
+
+impl Bucket {
+    /// What it was before the animal went in.
+    pub fn empty_item(&self) -> &'static str {
+        if self.wet {
+            "minecraft:water_bucket"
+        } else {
+            "minecraft:bucket"
+        }
+    }
 }
 
 /// The optional synchronised appearance occupies the same four inline bytes.
@@ -55,6 +73,26 @@ pub enum SwimGoal {
     Hunt,
 }
 
+/// What a swimmer breathes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Breath {
+    /// Water. It dries out on land.
+    Water,
+    /// Air. The `can_breathe_under_water` tag spares it the trips to the surface.
+    Air,
+}
+
+pub struct Resentment {
+    /// Others of its kind this close join in.
+    pub pod: f64,
+    /// Given the attacker's network id.
+    /// Takes the attacker, and whether it was this one that got hurt.
+    pub remember: fn(&mut Mob, i32, bool),
+}
+
+pub type SwimSteer = fn(&mut Mob, Option<navigation::Step>, bool, &mut Rng) -> bool;
+pub type SwimDrift = fn(&dyn Terrain, &mut Mob, &mut Rng);
+
 /// Register the same rules for movement, spawning and bucket interactions.
 /// A new fish can override just the fields that differ from FISH.
 pub struct Swimmer {
@@ -71,9 +109,34 @@ pub struct Swimmer {
     pub amphibious: bool,
     pub growth: Growth,
     pub tracking_range: f64,
+    /// Idle roam denominator per goal update.
+    pub stroll: u32,
+    /// Picks a first destination on the second tick, before ordinary strolls.
+    pub early_stroll: bool,
+    /// How many blocks short a stroll can finish.
+    pub stroll_reach: u32,
+    /// Turns its walking speed into the one it manages on shore.
+    pub land_pace: fn(f64) -> f64,
+    /// Acceleration in water at speed 1.
+    pub stroke: f64,
+    /// How hard water pushes it up.
+    pub lift: f64,
+    /// The goal sets its gaze independently of the swimming stroke.
+    pub level: bool,
+    pub breath: Breath,
+    /// Turns on whoever hits it.
+    pub resents: Option<Resentment>,
+    /// What a larva becomes at this age, and the sound of it.
+    pub adult: Option<(&'static str, i32, &'static str)>,
+    /// Swimming routes can end on the bank.
+    pub ashore: bool,
+    /// Can step onto the bank while its feet are still under water.
+    pub steps_ashore: bool,
+    pub steer: Option<SwimSteer>,
+    pub drift: Option<SwimDrift>,
 }
 
-fn open_water(column: &WaterColumn<'_>) -> bool {
+pub(super) fn open_water(column: &WaterColumn<'_>) -> bool {
     let [below, _, above] = column.blocks;
     below.data().fluid.is_water() && above == block::WATER
 }
@@ -92,6 +155,20 @@ pub const FISH: Swimmer = Swimmer {
     amphibious: false,
     growth: Growth::Fixed,
     tracking_range: 64.,
+    stroll: 20,
+    early_stroll: false,
+    stroll_reach: 0,
+    land_pace: |speed| speed * 0.075,
+    stroke: 0.025,
+    lift: 0.005,
+    level: false,
+    breath: Breath::Water,
+    resents: None,
+    adult: None,
+    ashore: false,
+    steps_ashore: true,
+    steer: None,
+    drift: None,
 };
 
 const JET: Swimmer = Swimmer {
@@ -108,6 +185,7 @@ const JET: Swimmer = Swimmer {
 const fn fish_bucket(item: &'static str, release: &'static str) -> Option<Bucket> {
     Some(Bucket {
         item,
+        wet: true,
         fill: "minecraft:item.bucket.fill_fish",
         empty: "minecraft:item.bucket.empty_fish",
         release,
@@ -115,12 +193,24 @@ const fn fish_bucket(item: &'static str, release: &'static str) -> Option<Bucket
     })
 }
 
+macro_rules! fish {
+    ($name:literal) => {
+        MobSounds {
+            noises: |_| &Noises {
+                swim: "minecraft:entity.fish.swim",
+                ..Noises::NEUTRAL
+            },
+            ..sounds!($name, SILENT)
+        }
+    };
+}
+
 macro_rules! swimmer {
-    ($kind:expr, $name:literal, $sound:literal, $width:expr, $height:expr, $eye:expr, $health:expr) => {
+    ($kind:expr, $name:literal, $sounds:expr, $width:expr, $height:expr, $eye:expr, $health:expr) => {
         definition(
             $kind,
             concat!("entity.minecraft.", $name),
-            &sounds!($sound),
+            &$sounds,
             [$width, $height, $eye],
             $health,
         )
@@ -128,14 +218,18 @@ macro_rules! swimmer {
 }
 
 pub(super) fn register(registry: &mut MobRegistry) {
+    const SHOAL: Swimmer = Swimmer {
+        stroll_reach: 1,
+        ..FISH
+    };
     static COD: MobType = swimmer!(
         &Swimmer {
             flop: Some("minecraft:entity.cod.flop"),
             bucket: fish_bucket("minecraft:cod_bucket", "minecraft:entity.cod.ambient"),
-            ..FISH
+            ..SHOAL
         },
         "cod",
-        "cod",
+        fish!("cod"),
         0.5,
         0.3,
         0.195,
@@ -148,10 +242,10 @@ pub(super) fn register(registry: &mut MobRegistry) {
             cluster: 5,
             flop: Some("minecraft:entity.salmon.flop"),
             bucket: fish_bucket("minecraft:salmon_bucket", "minecraft:entity.salmon.ambient"),
-            ..FISH
+            ..SHOAL
         },
         "salmon",
-        "salmon",
+        fish!("salmon"),
         0.7,
         0.4,
         0.26,
@@ -169,10 +263,10 @@ pub(super) fn register(registry: &mut MobRegistry) {
                 && ((-13..=0).contains(&c.relative_y)
                     || tags::worldgen_biome::ALLOWS_TROPICAL_FISH_SPAWNS_AT_ANY_HEIGHT
                         .contains((c.biome)()))),
-            ..FISH
+            ..SHOAL
         },
         "tropical_fish",
-        "tropical_fish",
+        fish!("tropical_fish"),
         0.5,
         0.4,
         0.26,
@@ -184,16 +278,16 @@ pub(super) fn register(registry: &mut MobRegistry) {
             school: None,
             flop: Some("minecraft:entity.puffer_fish.flop"),
             bucket: fish_bucket("minecraft:pufferfish_bucket", ""),
-            ..FISH
+            ..SHOAL
         },
         "pufferfish",
-        "puffer_fish",
+        fish!("puffer_fish"),
         0.7,
         0.7,
         0.455,
         3.0
     );
-    static SQUID: MobType = swimmer!(&JET, "squid", "squid", 0.8, 0.8, 0.4, 10.0);
+    static SQUID: MobType = swimmer!(&JET, "squid", sounds!("squid", HUSHED), 0.8, 0.8, 0.4, 10.0);
     static GLOW: MobType = swimmer!(
         &Swimmer {
             appearance: Darkening,
@@ -204,7 +298,7 @@ pub(super) fn register(registry: &mut MobRegistry) {
             ..JET
         },
         "glow_squid",
-        "glow_squid",
+        sounds!("glow_squid", HUSHED),
         0.8,
         0.8,
         0.4,
@@ -218,12 +312,16 @@ pub(super) fn register(registry: &mut MobRegistry) {
             school: None,
             goal: SwimGoal::Hunt,
             amphibious: true,
+            lift: 0.,
             growth: Growth::Ageable,
             tracking_range: 160.,
+            stroll: 4,
+            early_stroll: true,
             appearance: Colour,
             spawn: Some(|c| tags::block::AXOLOTLS_SPAWNABLE_ON.contains(c.blocks[0].block().0)),
             bucket: Some(Bucket {
                 item: "minecraft:axolotl_bucket",
+                wet: true,
                 fill: "minecraft:item.bucket.fill_axolotl",
                 empty: "minecraft:item.bucket.empty_axolotl",
                 release: "minecraft:entity.axolotl.idle_water",
@@ -232,7 +330,16 @@ pub(super) fn register(registry: &mut MobRegistry) {
             ..FISH
         },
         "axolotl",
-        "axolotl",
+        MobSounds {
+            noises: |_| {
+                &Noises {
+                    swim: "minecraft:entity.axolotl.swim",
+                    splash: "minecraft:entity.axolotl.splash",
+                    ..Noises::NEUTRAL
+                }
+            },
+            ..sounds!("axolotl", BLOCK)
+        },
         0.75,
         0.42,
         0.2751,
@@ -243,12 +350,16 @@ pub(super) fn register(registry: &mut MobRegistry) {
             range: 128.,
             goal: SwimGoal::Roam,
             growth: Growth::Larva,
+            adult: Some(("minecraft:frog", 24_000, "minecraft:entity.tadpole.grow_up")),
             tracking_range: 160.,
+            stroll: 12,
+            early_stroll: true,
             school: None,
             spawn: None,
             flop: Some("minecraft:entity.tadpole.flop"),
             bucket: Some(Bucket {
                 item: "minecraft:tadpole_bucket",
+                wet: true,
                 fill: "minecraft:item.bucket.fill_tadpole",
                 empty: "minecraft:item.bucket.empty_tadpole",
                 release: "",
@@ -257,7 +368,7 @@ pub(super) fn register(registry: &mut MobRegistry) {
             ..FISH
         },
         "tadpole",
-        "tadpole",
+        fish!("tadpole"),
         0.4,
         0.3,
         0.19500001,
@@ -271,6 +382,16 @@ pub(super) fn register(registry: &mut MobRegistry) {
     registry.register("minecraft:glow_squid", &GLOW);
     registry.register("minecraft:axolotl", &AXOLOTL);
     registry.register("minecraft:tadpole", &TADPOLE);
+}
+
+/// Fast swimmers cut a corner of their route once they're this close to it.
+pub fn nears(mob: &Mob, node: BlockPos, radius: f64) -> bool {
+    let away = [
+        f64::from(node.x) + 0.5 - mob.pos[0],
+        f64::from(node.y) - mob.pos[1],
+        f64::from(node.z) + 0.5 - mob.pos[2],
+    ];
+    away.map(|v| v * v).iter().sum::<f64>() < radius * radius
 }
 
 pub const fn definition(
@@ -301,11 +422,7 @@ pub const fn definition(
         max_health,
         sounds,
         speed: if kind.amphibious || larva { 1.0 } else { 0.7 },
-        navigation: if kind.amphibious {
-            &movement::Water { amphibious: true }
-        } else {
-            &movement::Water { amphibious: false }
-        },
+        navigation: if kind.amphibious { &AMPHIBIOUS } else { &WATER },
         follow_range: 16.0,
         panic_speed: 1.25,
         tempt_speed: 1.0,
@@ -339,6 +456,8 @@ pub const fn definition(
         },
         food: if hunter {
             Some(tags::item::AXOLOTL_FOOD)
+        } else if larva {
+            Some(tags::item::FROG_FOOD)
         } else {
             None
         },
@@ -349,7 +468,6 @@ pub const fn definition(
         } else {
             &Riding::DEFAULT
         },
-        fall_damage: true,
         descent_scale: None,
         appearance: None,
         voice: None,
@@ -359,7 +477,10 @@ pub const fn definition(
             _ => [0; 5],
         },
         hooks: MobHooks {
+            comfort: Some(Comfort::Anywhere),
             swimmer: Some(kind),
+            no_young: larva,
+            holds_station: true,
             cluster_limit: kind.cluster,
             baby_dimensions: if kind.jet {
                 Some([0.5, 0.5, 0.25])
@@ -372,22 +493,27 @@ pub const fn definition(
                 _ => None,
             },
             persistent: Some(from_bucket),
+            young_chance: if kind.jet { 0.05 } else { 0. },
             metadata: Some(metadata),
             read_field: Some(read),
             write_fields: Some(write),
+            write_memories: if hunter { Some(write_memories) } else { None },
 
             generated: Some(|mob, _, _, rng| {
                 let seed = rng.below(i32::MAX);
                 initialise(mob, &mut Rng::seeded(seed as u64));
             }),
-            summoned: Some(|mob, tag, rng| {
+            summoned: Some(|mob, tag, rng, literal| {
+                if literal && matches!(species(mob).appearance, Colour) {
+                    return;
+                }
                 if !tag.contains("type") && !tag.contains("Variant") {
                     initialise(mob, rng);
                 }
             }),
             sound: Some(|mob, action| match (species(mob).appearance, action) {
                 (_, MobSound::Ambient) if species(mob).growth == Growth::Larva => "",
-                (_, MobSound::Step) | (Inflation, MobSound::Ambient) => "",
+                (Inflation, MobSound::Ambient) => "",
                 (Colour, MobSound::Ambient) if mob.air < 6000 => {
                     "minecraft:entity.axolotl.idle_air"
                 }
@@ -399,7 +525,7 @@ pub const fn definition(
     }
 }
 
-fn species(mob: &Mob) -> &'static Swimmer {
+pub(super) fn species(mob: &Mob) -> &'static Swimmer {
     mob.ty.hooks.swimmer.expect("registered swimmer")
 }
 
@@ -452,28 +578,46 @@ pub fn from_bucket(mob: &Mob) -> bool {
     mob.state[0] != 0
 }
 
-/// Leaders keep their escape heading beyond the detection radius. A
-/// follower makes a short dash before it can go back to the school.
+/// How far to dart on each axis, if a player startled it. It sets off for one
+/// of the eight compass points roughly away from them and keeps to it, a
+/// leader even beyond the detection radius. A follower makes a short dash
+/// before it can go back to the school.
 pub fn avoid_player(
     mob: &mut Mob,
     nearest: Option<(f64, [f64; 3])>,
     rng: &mut Rng,
-) -> Option<[f64; 3]> {
-    let [_, _, _, time, regroup] = &mut mob.goals.0;
+) -> Option<[f64; 2]> {
+    let [x, _, z] = mob.pos;
+    let [_, _, _, time, compass] = &mut mob.goals.0;
     let Some((distance, near)) = nearest.filter(|(distance, _)| *distance < 256.) else {
         *time = 0;
         return None;
     };
     if *time == 0 && distance < 64. {
         *time = 100;
-        *regroup = if mob.goal_target == 0 {
-            6 + rng.below(14) as u8
+        let away = (z - near[2]).atan2(x - near[0]).to_degrees();
+        let quarters = (away + rng.between_f64(-90., 90.)) / 90.;
+        // A route from block to block starts on a diagonal unless it is
+        // nearly straight along an axis.
+        let straight = (quarters - quarters.round()).abs() < 1. / 6.;
+        let heading = if straight {
+            quarters.round() * 2.
         } else {
-            93
+            quarters.floor() * 2. + 1.
         };
+        *compass = heading.rem_euclid(8.) as u8;
     }
     *time = time.saturating_sub(1);
-    (*time > *regroup || distance < 1.).then_some(near)
+    let regroup = if mob.goal_target == 0 { 0 } else { 93 };
+    (*time > regroup).then(|| {
+        let (sin, cos) = (f64::from(*compass) * 45.).to_radians().sin_cos();
+        [cos, sin].map(|v| v * distance.sqrt().max(1.))
+    })
+}
+
+/// Ends a dash, so that whoever is still too close starts another.
+pub fn stop_dash(mob: &mut Mob) {
+    mob.goals.0[3] = 0;
 }
 
 pub fn playing_dead(mob: &Mob) -> bool {

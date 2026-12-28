@@ -1,7 +1,10 @@
 use super::*;
+use crate::world::wait::Wait;
 use crate::{
     entity::mob::{MobRegistry, vanilla::COW},
-    game::entity_chunks::tests::{join_probe, open_game, open_game_with_mobs},
+    game::entity_chunks::tests::{
+        join_probe, open_game, open_game_on_threads, open_game_with_mobs,
+    },
 };
 use serde_json::{Value, json};
 
@@ -219,7 +222,6 @@ fn check_step(packets: &mut crate::net::OutboundReceiver, trace: &str, step: &st
     ];
     let mut chat = [0; 3];
     let mut feedback = rows().filter_map(|row| row.strip_prefix("feedback\t"));
-    let recorded_feedback = trace.contains("\tfeedback\t");
     let mut tabs = rows().filter_map(|row| row.strip_prefix("tab\t"));
     let mut book = Vec::new();
     while let Ok(bytes) = packets.try_recv() {
@@ -246,25 +248,23 @@ fn check_step(packets: &mut crate::net::OutboundReceiver, trace: &str, step: &st
                 }
             }
             clientbound::SYSTEM_CHAT => {
-                if recorded_feedback {
-                    let message = glowberry_nbt::read_network(
-                        r.bytes(r.remaining()).unwrap(),
-                        glowberry_nbt::Limits::network(),
-                    )
-                    .unwrap();
-                    if let Some(obj) = message.as_compound()
-                        && let Some(key) = obj.str("translate")
-                        && key.starts_with("commands.advancement.")
-                    {
-                        let count = obj
-                            .list("with")
-                            .and_then(|args| args.first())
-                            .and_then(|n| n.as_int())
-                            .map(|n| n.to_string())
-                            .unwrap_or_default();
-                        let row = format!("{key}\t{count}");
-                        assert_eq!(feedback.next(), Some(row.as_str()), "{step}: feedback");
-                    }
+                let message = glowberry_nbt::read_network(
+                    r.bytes(r.remaining()).unwrap(),
+                    glowberry_nbt::Limits::network(),
+                )
+                .unwrap();
+                if let Some(obj) = message.as_compound()
+                    && let Some(key) = obj.str("translate")
+                    && key.starts_with("commands.advancement.")
+                {
+                    let count = obj
+                        .list("with")
+                        .and_then(|args| args.first())
+                        .and_then(|n| n.as_int())
+                        .map(|n| n.to_string())
+                        .unwrap_or_default();
+                    let row = format!("{key}\t{count}");
+                    assert_eq!(feedback.next(), Some(row.as_str()), "{step}: feedback");
                 }
                 for (i, key) in keys.iter().enumerate() {
                     chat[i] += usize::from(bytes.windows(key.len()).any(|s| s == key.as_bytes()));
@@ -601,9 +601,8 @@ fn vanilla_recording() {
 
 #[test]
 fn disconnect_queues_progress_before_the_next_login() {
-    use std::time::{Duration, Instant};
     let dir = tempfile::tempdir().unwrap();
-    let mut game = open_game(dir.path());
+    let mut game = open_game_on_threads(dir.path());
     let _first = join_probe(&mut game, [0.5, -60., 0.5]);
     let player = &mut game.players[0];
     let uuid = player.uuid;
@@ -627,10 +626,9 @@ fn disconnect_queues_progress_before_the_next_login() {
         client: Default::default(),
         out,
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut wait = Wait::new("the player's file");
     while game.players.is_empty() {
-        assert!(Instant::now() < deadline, "waiting for player IO");
-        std::thread::sleep(Duration::from_millis(1));
+        wait.on_world(&game.world);
         game.world.tick();
         game.finish_joins();
     }

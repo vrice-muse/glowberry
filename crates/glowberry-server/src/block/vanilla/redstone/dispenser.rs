@@ -47,6 +47,7 @@ pub enum Dispense {
     /// A rail in front or one block below the mouth of the dispenser.
     Cart(BlockPos, ItemStack),
     Release(BlockPos, ItemStack),
+    Stand(BlockPos, ItemStack),
     /// Shot as the projectile the item is.
     Shoot(ItemStack),
     Boat(boat::Kind, [f64; 3], ItemStack),
@@ -65,13 +66,19 @@ pub enum Completion {
 
 mod registry;
 use registry::Action;
-pub(crate) use registry::launch;
+pub(crate) use registry::{Launch, launch};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Target {
     Equip,
     Shear,
+    /// A mob with a shell to brush.
+    Brush,
     Spawn,
+    /// A mob that takes in whole blocks.
+    Swallow,
+    /// A mob with a fuse, before the block itself is lit.
+    Ignite,
 }
 
 /// A registered handler receives one item and returns its replacement.
@@ -152,9 +159,11 @@ impl Pulse {
         let Some(target) = Container::at(world, rules, front) else {
             return false;
         };
-        target.unpack(world);
+        let ready = target.unpack(world);
         let face = self.facing.opposite();
-        let accepted = if let Some(push) = target.rules.push_one {
+        let accepted = if !ready {
+            false
+        } else if let Some(push) = target.rules.push_one {
             push(level, front, face, one)
         } else {
             target.insert(world, face, one, None) == 1
@@ -306,12 +315,41 @@ impl Pulse {
         success: bool,
     ) {
         if !success {
-            self.run(level, stack, next);
+            if !matches!(target, Target::Ignite) || !self.ignite(level, stack) {
+                self.run(level, stack, next);
+            }
+        } else if matches!(target, Target::Ignite) {
+            self.wear(level, stack, 1, Feedback::Ignite);
         } else if matches!(target, Target::Shear) {
             self.wear(level, stack, 1, Feedback::Click);
+        } else if matches!(target, Target::Brush) {
+            self.wear(level, stack, 16, Feedback::Click);
         } else {
             self.consume(level, Feedback::Click);
         }
+    }
+
+    /// Lights the block in front. Returns whether there was anything to light.
+    fn ignite(self, level: &mut BlockWorld<'_>, stack: &ItemStack) -> bool {
+        let front = relative(self.pos, self.facing);
+        let state = level.block(front);
+        if state.block() == block::TNT.block() {
+            if !prime(level, front, None) {
+                return false;
+            }
+            level.set_block(front, block::AIR, flags::DEFAULT);
+        } else if lightable(state) {
+            level.set_block(front, state.with(LIT, true).unwrap(), flags::DEFAULT);
+            level.emit_game_event(front, glowberry_data::game_event::BLOCK_CHANGE, state);
+        } else if state.data().is_air()
+            && let Some(fire) = super::super::portal::ignition_state(level, front)
+        {
+            level.set_block(front, fire, flags::DEFAULT);
+        } else {
+            return false;
+        }
+        self.wear(level, stack, 1, Feedback::Ignite);
+        true
     }
 
     fn run(self, level: &mut BlockWorld<'_>, stack: &ItemStack, start: usize) {
@@ -378,6 +416,7 @@ impl Pulse {
                     at[1] += rise;
                     self.release(level, Dispense::Boat(kind, at, one));
                 }
+                Action::Stand => self.release(level, Dispense::Stand(front, one)),
                 Action::Spawn => return target(level, Target::Spawn),
                 Action::Tnt => {
                     if !prime(level, front, None) {
@@ -451,6 +490,7 @@ impl Pulse {
                         return target(level, Target::Shear);
                     }
                     hive::shear_combs(level, front);
+                    level.emit_game_event(front, glowberry_data::game_event::SHEAR, state);
                     hive::harvest(
                         level,
                         front,
@@ -464,7 +504,6 @@ impl Pulse {
                     );
                 }
                 Action::Grow => {
-                    level.dispensing_meal = true;
                     let hit = BlockHit {
                         pos,
                         face: facing,
@@ -474,11 +513,11 @@ impl Pulse {
                     };
                     let result = (level.behaviour(state).use_item)(level, front, state, &one)
                         .or_else(|| plants::underwater(level, hit, level.block(pos)));
-                    level.dispensing_meal = false;
                     if !matches!(result, Some(crate::block::UseResult::Consumed)) {
                         continue;
                     }
                 }
+                Action::Brush => return target(level, Target::Brush),
                 Action::Equip => return target(level, Target::Equip),
                 Action::Wither => {
                     use crate::block::{HORIZONTAL, wither};
@@ -510,12 +549,17 @@ impl Pulse {
                     return self.release(level, Dispense::Finish(self.slot, Completion::Placed));
                 }
                 Action::Place => {
+                    if one.patch().is_some() && !crate::block::placed::safe(&one) {
+                        return self.finish(level, Feedback::Full);
+                    }
                     let min = [front.x, front.y, front.z].map(f64::from);
                     let area = glowberry_data::Aabb {
                         min,
                         max: min.map(|v| v + 1.),
                     };
-                    if !state.data().is_replaceable() || level.entities_in(&area, true) > 0 {
+                    if !state.data().is_replaceable()
+                        || level.entities_in(&area, crate::block::Felt::Living) > 0
+                    {
                         continue;
                     }
                     let crate::block::ItemPlacement::Block(id) = level.rules.item(one.item())
@@ -542,12 +586,22 @@ impl Pulse {
                         continue;
                     }
                     if let Some(kind) = crate::block_entity::StorageKind::for_block(id) {
-                        let mut storage = crate::block_entity::StorageBlockEntity::new(kind);
-                        storage.unpack_item(&one);
+                        let data = if one.patch().is_some() {
+                            crate::block::placed::Placement::Storage(kind)
+                                .read(placed, front, &one, false)
+                        } else {
+                            None
+                        };
                         level.world_mut().unwrap().set_block_entity(
                             front,
-                            crate::block_entity::BlockEntityData::Storage(storage),
+                            data.unwrap_or_else(|| {
+                                crate::block_entity::BlockEntityData::Storage(
+                                    crate::block_entity::StorageBlockEntity::new(kind),
+                                )
+                            }),
                         );
+                        // The box went down before it had its items.
+                        redstone::notify_comparators(level, front);
                     }
                     let group = level.block(front).block().data().sound_group();
                     if let Some(sound) = group.place_sound {
@@ -560,23 +614,8 @@ impl Pulse {
                         );
                     }
                 }
-                Action::Ignite => {
-                    if state.block() == block::TNT.block() {
-                        if !prime(level, front, None) {
-                            continue;
-                        }
-                        level.set_block(front, block::AIR, flags::DEFAULT);
-                    } else if lightable(state) {
-                        level.set_block(front, state.with(LIT, true).unwrap(), flags::DEFAULT);
-                    } else if state.data().is_air()
-                        && let Some(fire) = super::super::portal::ignition_state(level, front)
-                    {
-                        level.set_block(front, fire, flags::DEFAULT);
-                    } else {
-                        continue;
-                    }
-                    return self.wear(level, stack, 1, Feedback::Ignite);
-                }
+                Action::Ignite => return target(level, Target::Ignite),
+                Action::Swallow => return target(level, Target::Swallow),
                 Action::Transform(id) => {
                     let hit = BlockHit {
                         pos: front,
@@ -614,7 +653,9 @@ impl Pulse {
 
 /// One of the filled slots, each as likely as the next.
 fn pick(world: &mut World, pos: BlockPos) -> Option<(usize, ItemStack)> {
-    world.roll_container_loot(pos, 0.0);
+    if !world.roll_container_loot(pos, 0.0, None, Default::default()) {
+        return None;
+    }
     let storage = world.block_entity(pos)?.as_storage()?;
     let slots = &storage.items[..storage.kind.slots()];
     let filled = slots.iter().filter(|stack| !stack.is_empty()).count() as u32;

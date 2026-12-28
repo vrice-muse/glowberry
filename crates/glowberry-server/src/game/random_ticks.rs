@@ -7,7 +7,7 @@ use glowberry_data::{
 };
 use glowberry_protocol::packets::{block::BlockPos, play::GameMode};
 
-use super::{Game, Player, redstone::Present};
+use super::{Game, Player};
 use crate::{
     block::{BlockWorld, Effect, HORIZONTAL, Precipitation, flags, relative, snow_rests_on},
     world::chunk::ChunkPos,
@@ -24,23 +24,65 @@ impl Game {
             return;
         }
 
-        let radius = i32::from(self.shared.config.simulation_distance).min(8);
+        self.for_each_random_tick_chunk(|game, pos| game.random_tick_chunk(pos, speed));
+    }
+
+    fn for_each_random_tick_chunk(&mut self, mut tick: impl FnMut(&mut Self, ChunkPos)) {
+        let radius = i32::from(self.shared.config.simulation_distance.get()).min(8);
+        let mut nearby = Vec::new();
         for index in 0..self.players.len() {
-            if self.players[index].game_mode == GameMode::Spectator {
+            let player = &self.players[index];
+            if player.game_mode == GameMode::Spectator {
                 continue;
             }
-            let centre = self.players[index].view.center;
+            let centre = player.view.center;
+            if self.players[..index].last().is_some_and(|prev| {
+                prev.game_mode != GameMode::Spectator
+                    && prev.view.center == centre
+                    && prev.position[0] == player.position[0]
+                    && prev.position[2] == player.position[2]
+            }) {
+                continue;
+            }
+            // Only intersecting view squares can share a chunk. Random ticks can
+            // lift players but don't move their view centres. Find overlaps lazily
+            // so a crowd at spawn usually needs just one earlier player.
+            nearby.clear();
+            let mut earlier = (0..index).rev();
             for x in centre.x - radius..=centre.x + radius {
-                for z in centre.z - radius..=centre.z + radius {
+                'chunks: for z in centre.z - radius..=centre.z + radius {
                     let pos = ChunkPos { x, z };
-                    if random_ticks_here(&self.players[index], pos, radius)
-                        && !self.players[..index]
+                    if !random_ticks_here(&self.players[index], pos, radius)
+                        || nearby
                             .iter()
-                            .any(|player| random_ticks_here(player, pos, radius))
+                            .any(|&i| random_ticks_here(&self.players[i], pos, radius))
                     {
-                        self.random_tick_chunk(pos, speed);
+                        continue;
                     }
+                    for i in earlier.by_ref() {
+                        let player = &self.players[i];
+                        let prev = player.view.center;
+                        if prev.x.abs_diff(centre.x) > (2 * radius) as u32
+                            || prev.z.abs_diff(centre.z) > (2 * radius) as u32
+                            || player.game_mode == GameMode::Spectator
+                        {
+                            continue;
+                        }
+                        nearby.push(i);
+                        if random_ticks_here(player, pos, radius) {
+                            continue 'chunks;
+                        }
+                    }
+                    tick(self, pos);
                 }
+            }
+        }
+        for index in 0..self.world.forced.chunks().len() {
+            let pos = self.world.forced.chunks()[index];
+            if !self.players.iter().any(|player| {
+                player.game_mode != GameMode::Spectator && random_ticks_here(player, pos, radius)
+            }) {
+                tick(self, pos);
             }
         }
     }
@@ -74,13 +116,7 @@ impl Game {
                 if crate::block::portal::is_portal(state) {
                     self.tick_portal_spawn(at);
                 } else if state.data().takes_random_ticks() {
-                    let view = Present {
-                        players: &self.players,
-                        entities: &self.entities,
-                    };
-                    let mut level =
-                        BlockWorld::new(&mut self.world, &self.rules, &mut self.changes)
-                            .with_entities(&view);
+                    let mut level = blocks!(self);
                     (self.rules.behaviour(state).random_tick)(&mut level, at, state, &mut self.rng);
                     let effects = level.effects;
                     self.apply_effects(effects);
@@ -123,12 +159,7 @@ impl Game {
         if !rain && !freeze {
             return;
         }
-        let view = Present {
-            entities: &self.entities,
-            players: &self.players,
-        };
-        let mut level =
-            BlockWorld::new(&mut self.world, &self.rules, &mut self.changes).with_entities(&view);
+        let mut level = blocks!(self);
         if freeze {
             level.set_block(below, block::ICE, flags::DEFAULT);
         }
@@ -190,4 +221,95 @@ fn random_ticks_here(player: &Player, pos: ChunkPos, radius: i32) -> bool {
         && pos.z.abs_diff(centre.z) <= radius as u32
         && (x - f64::from(pos.x * 16 + 8)).powi(2) + (z - f64::from(pos.z * 16 + 8)).powi(2)
             < 128.0_f64.powi(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        game::entity_chunks::tests::{TestWorld, join_probe, open_game},
+        rng::Rng,
+    };
+
+    /// Where a player stands, in chunks and blocks past one, and whether it
+    /// only watches.
+    type Spot = ([i32; 2], [i32; 2], bool);
+
+    /// The plain rule: each player in turn ticks whatever nobody before it did.
+    fn plainly(game: &Game, radius: i32) -> Vec<ChunkPos> {
+        let mut chunks = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for player in &game.players {
+            let centre = player.view.center;
+            for x in centre.x - radius..=centre.x + radius {
+                for z in centre.z - radius..=centre.z + radius {
+                    let pos = ChunkPos { x, z };
+                    if random_ticks_here(player, pos, radius) && seen.insert(pos) {
+                        chunks.push(pos);
+                    }
+                }
+            }
+        }
+        for &pos in game.world.forced.chunks() {
+            if seen.insert(pos) {
+                chunks.push(pos);
+            }
+        }
+        chunks
+    }
+
+    #[test]
+    fn chunks_tick_in_the_plain_order_wherever_players_stand() {
+        let dir = TestWorld(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+        let mut game = open_game(&dir.0);
+        let _probes: Vec<_> = (0..12)
+            .map(|_| join_probe(&mut game, [0.5, 64., 0.5]))
+            .collect();
+        for x in [0, 60] {
+            game.world.forced.set(ChunkPos { x, z: 0 }, true);
+        }
+        let draw = |rng: &mut Rng| -> Vec<Spot> {
+            // Crowded at spawn, overlapping or mostly out of each other's sight.
+            let spread = [2, 20, 60][rng.below(3) as usize];
+            (0..=rng.below(12))
+                .map(|_| {
+                    (
+                        [0; 2].map(|_| rng.below(spread) as i32 - spread as i32 / 2),
+                        // Some have stepped out of the chunk their view is centred on.
+                        [0; 2].map(|_| rng.below(3) as i32 * 8),
+                        rng.below(6) == 0,
+                    )
+                })
+                .collect()
+        };
+        crate::checks::compare(
+            0..150,
+            draw,
+            |_| Vec::new(),
+            |spots| {
+                for (index, player) in game.players.iter_mut().enumerate() {
+                    player.game_mode = GameMode::Spectator;
+                    if let Some(&([x, z], past, watching)) = spots.get(index) {
+                        player.view.center = ChunkPos { x, z };
+                        player.position[0] = f64::from(x * 16 + past[0]);
+                        player.position[2] = f64::from(z * 16 + past[1]);
+                        if !watching {
+                            player.game_mode = GameMode::Survival;
+                        }
+                    }
+                }
+                for radius in [4, 8] {
+                    game.shared.config.simulation_distance.set(radius as u8);
+                    let mut ours = Vec::new();
+                    game.for_each_random_tick_chunk(|_, pos| ours.push(pos));
+                    let plain = plainly(&game, radius);
+                    if ours != plain {
+                        let at = ours.iter().zip(&plain).position(|(a, b)| a != b);
+                        return Err(format!("radius {radius}: they part at {at:?}"));
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
 }

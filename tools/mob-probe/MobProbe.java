@@ -45,7 +45,6 @@ import net.minecraft.server.network.CommonListenerCookie;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.ai.attributes.Attributes;
-import net.minecraft.world.entity.monster.zombie.ZombifiedPiglin;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.component.BlocksAttacks;
 import net.minecraft.world.item.component.KineticWeapon;
@@ -148,6 +147,1362 @@ import net.minecraft.world.phys.Vec3;
 /** Observes vanilla population and natural spawning without opening a network listener. */
 public final class MobProbe {
     static PrintWriter dump;
+
+    static String vec12(Vec3 v) {
+        return String.format(java.util.Locale.ROOT, "%.12f,%.12f,%.12f", v.x, v.y, v.z);
+    }
+
+    static void pushClear(ServerLevel world) {
+        var box = new net.minecraft.world.phys.AABB(-4, 95, -4, 24, 115, 24);
+        for (var e : world.getEntities((Entity) null, box, ent -> !(ent instanceof ServerPlayer))) {
+            e.discard();
+        }
+        world.tick(() -> true);
+    }
+
+    static Mob pushSpawn(ServerLevel world, net.minecraft.world.entity.EntityType<? extends Mob> type,
+            double x, double y, double z, boolean noAi, boolean zeroSpeed, boolean baby, boolean noGravity, long seed, long uuidLow) {
+        var mob = type.create(world, EntitySpawnReason.COMMAND);
+        mob.setUUID(new UUID(0, uuidLow));
+        mob.getRandom().setSeed(seed);
+        mob.setPos(x, y, z);
+        mob.setDeltaMovement(Vec3.ZERO);
+        mob.setOnGround(true);
+        mob.setNoGravity(noGravity);
+        mob.setNoAi(noAi);
+        if (baby) mob.setBaby(true);
+        if (zeroSpeed) {
+            var attr = mob.getAttribute(Attributes.MOVEMENT_SPEED);
+            if (attr != null) attr.setBaseValue(0.0);
+        }
+        if (!world.addFreshEntity(mob)) throw new IllegalStateException("Could not add " + mob);
+        return mob;
+    }
+
+    static void pushFloor(ServerLevel world, boolean pit) {
+        for (int x = 0; x <= 16; x++) {
+            for (int z = 0; z <= 16; z++) {
+                world.setBlock(new BlockPos(x, 99, z), Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+                for (int y = 100; y <= 106; y++) {
+                    world.setBlock(new BlockPos(x, y, z), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+                }
+            }
+        }
+        if (pit) {
+            for (int x = 7; x <= 9; x++) {
+                for (int z = 7; z <= 9; z++) {
+                    if (x == 8 && z == 8) continue;
+                    for (int y = 100; y <= 103; y++) {
+                        world.setBlock(new BlockPos(x, y, z), Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+                    }
+                }
+            }
+        }
+    }
+
+    static void chase(ServerLevel world) throws Exception {
+        var server = world.getServer();
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, server);
+        world.getGameRules().set(GameRules.ADVANCE_TIME, false, server);
+        server.getCommands().performPrefixedCommand(server.createCommandSourceStack(), "time set midnight");
+        forceArea(world, 1);
+        pushFloor(world, false);
+        var player = anchor(world, 0, 12.5, 100, 8.5, true);
+        for (int t = 0; t < 30; t++) world.tick(() -> true);
+        for (String plot : List.of("wolf", "iron_golem", "zombie", "recovery", "shove", "player")) {
+            boolean search = plot.equals("player");
+            player.setGameMode(search ? GameType.SURVIVAL : GameType.SPECTATOR);
+            for (int seed = 0; seed < (search ? 512 : 64); seed++) {
+                clearArenaEntities(world, player);
+                // Alternate the goal update phase even for plots with two mobs.
+                if (!search) EntityTypes.PIG.create(world, EntitySpawnReason.COMMAND);
+                var kind = switch (plot) {
+                    case "wolf" -> EntityTypes.WOLF;
+                    case "iron_golem" -> EntityTypes.IRON_GOLEM;
+                    default -> EntityTypes.ZOMBIE;
+                };
+                var prey = search ? null : pushSpawn(world, plot.equals("iron_golem") ? EntityTypes.ZOMBIE :
+                    EntityTypes.VILLAGER, 12.5, 100, 8.5, !plot.equals("shove"), true, false, false, seed, 7001);
+                var mob = pushSpawn(world, kind, 4.5, 100, 8.5, false, false, false, false, seed, 7002);
+                mob.setOnGround(false);
+                if (!search) {
+                    prey.getAttribute(Attributes.MAX_HEALTH).setBaseValue(100);
+                    prey.setHealth(100);
+                    mob.setTarget(prey);
+                }
+                int found = -1, moved = -1, first = -1, second = -1;
+                for (int t = 1; t <= 160; t++) {
+                    float hp = search ? 0 : prey.getHealth();
+                    world.tick(() -> true);
+                    if (found < 0 && mob.getTarget() != null) found = t;
+                    if (moved < 0 && mob.getX() > 4.5001) moved = t;
+                    if (search && moved > 0 && found > 0) break;
+                    if (!search && prey.getHealth() < hp) {
+                        if (first > 0) {
+                            second = t;
+                            break;
+                        }
+                        first = t;
+                        if (plot.equals("recovery")) mob.knockback(0.6, 1, 0, world.damageSources().mobAttack(prey), 1);
+                    }
+                    if (seed < 2 && !search) dump.printf("step %s %d %d %.5f %.5f %.5f %.5f %b %b %.5f %.5f%n",
+                        plot, seed, t, mob.getX(), mob.getY(), mob.getZ(), mob.getDeltaMovement().x,
+                        mob.getNavigation().isDone(), mob.getTarget() != null, prey.getX(), prey.getY());
+                }
+                dump.printf("chase %s %d %d %d %d %d %d %.9f%n", plot, seed, mob.getId() & 1, found,
+                    moved, first, second, search ? player.getX() : prey.getX());
+                mob.discard();
+                if (!search) prey.discard();
+            }
+        }
+    }
+
+    static void noAiMotion(ServerLevel world) throws Exception {
+        var server = world.getServer();
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, server);
+        forceArea(world, 1);
+        pushFloor(world, false);
+        var src = server.createCommandSourceStack();
+        server.getCommands().performPrefixedCommand(src, "setblock 7 100 8 piston[facing=east]");
+        server.getCommands().performPrefixedCommand(src, "setblock 7 100 12 water");
+        server.getCommands().performPrefixedCommand(src, "setblock 8 100 12 water[level=1]");
+        var air = pushSpawn(world, EntityTypes.PIG, 8.5, 104, 2.5, true, false, false, false, 1, 9001);
+        air.setOnGround(false);
+        var hit = pushSpawn(world, EntityTypes.PIG, 8.5, 100, 5.5, true, false, false, false, 2, 9002);
+        hit.knockback(0.4, -1, 0, world.damageSources().generic(), 1);
+        var piston = pushSpawn(world, EntityTypes.PIG, 8.5, 100, 8.5, true, false, false, false, 3, 9003);
+        var stream = pushSpawn(world, EntityTypes.PIG, 8.5, 100, 12.5, true, false, false, false, 4, 9004);
+        world.setBlockAndUpdate(new BlockPos(6, 100, 8), Blocks.REDSTONE_BLOCK.defaultBlockState());
+        for (int tick = 1; tick <= 4; tick++) {
+            world.tick(() -> true);
+            for (var mob : List.of(air, hit, piston, stream)) {
+                dump.printf("%d %s %s%n", tick, vec12(mob.position()), vec12(mob.getDeltaMovement()));
+            }
+        }
+    }
+
+    static int horseFlags(Mob horse) {
+        var data = horse.getEntityData().getNonDefaultValues();
+        if (data != null) for (var field : data) if (field.id() == 18) return (byte)field.value();
+        return 0;
+    }
+
+    static void horseTurns(ServerLevel world) throws Exception {
+        var server = world.getServer();
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, server);
+        forceArea(world, 1);
+        pushFloor(world, false);
+        var player = anchor(world, 0, 8.5, 106, 8.5, true);
+        for (int i = 0; i < 30; i++) world.tick(() -> true);
+        long id = 8000;
+        for (String mode : List.of("death", "again", "driver", "player", "older", "newer", "fall", "loaded")) {
+            boolean human = mode.equals("driver") || mode.equals("player");
+            boolean moving = mode.equals("older") || mode.equals("newer");
+            player.setGameMode(human ? GameType.SURVIVAL : GameType.SPECTATOR);
+            int trials = mode.equals("again") ? 256 : moving ? 128 : 64;
+            for (int seed = 0; seed < trials; seed++) {
+                // Repeat each pair of hits at all four stages of settling.
+                int draw = mode.equals("again") ? seed / 4 : seed;
+                if (moving) EntityTypes.PIG.create(world, EntitySpawnReason.COMMAND);
+                var pig = mode.equals("older") ? pushSpawn(world, EntityTypes.PIG, 8.5, 100, 8.5, true, true, false, false, seed, id++) : null;
+                var horse = (net.minecraft.world.entity.animal.equine.AbstractHorse)pushSpawn(world,
+                    EntityTypes.HORSE, 8.5, 100, 8.5, !moving && !human, !moving, false, false, draw * 7919L, id++);
+                horse.setYRot(0);
+                horse.setYHeadRot(0);
+                horse.yBodyRot = 0;
+                if (mode.equals("driver")) {
+                    horse.setTamed(true);
+                    horse.setItemSlot(EquipmentSlot.SADDLE, new ItemStack(Items.SADDLE));
+                }
+                if (human) player.setPos(horse.position());
+                else if (pig == null) pig = pushSpawn(world, EntityTypes.PIG, 8.5, 100, 8.5, true, true, false, false, seed, id++);
+                LivingEntity rider = human ? player : pig;
+                if (!rider.startRiding(horse, true, false)) throw new IllegalStateException("Missing rider");
+                if (mode.equals("loaded")) horse.hurtTime = 10;
+                else if (mode.equals("fall")) {
+                    horse.setNoAi(false);
+                    horse.setTamed(true);
+                    horse.setOnGround(false);
+                    horse.fallDistance = 10;
+                    horse.setDeltaMovement(0, -0.1, 0);
+                } else if (!moving && !mode.equals("player")) horse.hurtServer(world, world.damageSources().generic(), 1);
+                for (int tick = 1; tick <= (moving ? 320 : 30); tick++) {
+                    if (tick == 8 && mode.equals("death")) horse.hurtServer(world, world.damageSources().generic(), 100);
+                    if (tick == 21 + seed % 4 && mode.equals("again")) horse.hurtServer(world, world.damageSources().generic(), 1);
+                    int before = rider.tickCount;
+                    int flags = horseFlags(horse);
+                    world.tick(() -> true);
+                    if (human && rider.isPassenger()) horse.positionRider(rider);
+                    if (!moving || !rider.isPassenger() || tick == 320)
+                        dump.printf("%s %d %d %b %d %d %s %.3f %d %d %.1f%n", mode, seed, tick, rider.isPassenger(),
+                            rider.tickCount - before, horseFlags(horse), vec12(rider.position().subtract(horse.position())),
+                            horse.position().distanceTo(new Vec3(8.5, 100, 8.5)), horse.getId() & 1, flags, horse.getHealth());
+                    if (!rider.isPassenger()) break;
+                }
+                rider.stopRiding();
+                if (!human) rider.discard();
+                horse.discard();
+            }
+        }
+        server.getPlayerList().remove(player);
+    }
+
+    static void riderPhysics(ServerLevel world) throws Exception {
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, world.getServer());
+        forceArea(world, 1);
+        long id = 7000;
+        for (boolean pit : List.of(false, true)) {
+            pushFloor(world, pit);
+            for (String mode : List.of("still", "tame", "wild", "hurt")) {
+                for (int seed = 0; seed < 128; seed++) {
+                    var horse = (net.minecraft.world.entity.animal.equine.AbstractHorse)pushSpawn(world,
+                        EntityTypes.HORSE, 8.5, 100, 8.5, mode.equals("still"), true, false, false, seed * 7919L, id++);
+                    horse.setTamed(mode.equals("tame"));
+                    horse.setYRot(0);
+                    horse.setYHeadRot(0);
+                    horse.yBodyRot = 0;
+                    var pig = pushSpawn(world, EntityTypes.PIG, 8.5, 100, 8.5, true, true, false, false, seed, id++);
+                    pig.startRiding(horse, true, false);
+                    if (!mode.equals("wild")) horse.hurtServer(world, world.damageSources().generic(), 1);
+                    for (int tick = 1; tick <= 40; tick++) {
+                        world.tickNonPassenger(horse);
+                        int flags = horseFlags(horse);
+                        dump.printf("seat %b %s %d %d %b %s %.1f %.1f %d%n", pit, mode, seed, tick, pig.isPassenger(),
+                            vec12(pig.position().subtract(horse.position())), horse.getHealth(), pig.getHealth(), flags);
+                        if (!pig.isPassenger()) break;
+                    }
+                    pig.discard();
+                    horse.discard();
+                }
+            }
+        }
+        for (boolean water : List.of(true, false)) {
+            pushFloor(world, false);
+            var liquid = water ? Blocks.WATER : Blocks.LAVA;
+            var kind = water ? EntityTypes.PIG : EntityTypes.STRIDER;
+            for (var pos : BlockPos.betweenClosed(4, 100, 4, 12, 102, 12))
+                world.setBlock(pos, liquid.defaultBlockState(), Block.UPDATE_CLIENTS);
+            if (!world.getBlockState(new BlockPos(8, 100, 8)).is(liquid)) throw new IllegalStateException("dry pool");
+            for (boolean still : List.of(false, true)) {
+                for (int seed = 0; seed < 256; seed++) {
+                    var left = pushSpawn(world, kind, 8, 100, 8, still, true, false, false, seed * 7919L, id++);
+                    var right = pushSpawn(world, kind, 8.6, 100, 8, still, true, false, false, seed * 7919L + 1, id++);
+                    for (int tick = 1; tick <= 5; tick++) {
+                        world.tickNonPassenger(left);
+                        world.tickNonPassenger(right);
+                        dump.printf("drift %s %b %d %d %s %s %s %s%n", water ? "pig" : "strider", still, seed, tick,
+                            vec12(left.position()), vec12(left.getDeltaMovement()), vec12(right.position()), vec12(right.getDeltaMovement()));
+                    }
+                    left.discard();
+                    right.discard();
+                }
+            }
+        }
+    }
+
+    static void noAiPush(ServerLevel world) throws Exception {
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, world.getServer());
+        forceArea(world, 1);
+        pushFloor(world, false);
+        var player = new CombatClient().join(world, new GameProfile(new UUID(0, 1001), "PushPlayer"));
+        player.setGameMode(GameType.SURVIVAL);
+        for (String kind : List.of("player", "pig", "boat", "cart")) {
+            player.setPos(2, 100, 2);
+            pushClear(world);
+            var target = pushSpawn(world, EntityTypes.PIG, 8.6, 100, 8, true, true, false, true, 701, 7001);
+            Entity source = switch (kind) {
+                case "player" -> player;
+                case "pig" -> pushSpawn(world, EntityTypes.PIG, 8, 100, 8, false, true, false, true, 702, 7002);
+                default -> {
+                    // Fill the seat so the vehicle pushes instead of picking up the pig.
+                    var vehicle = (kind.equals("boat") ? EntityTypes.OAK_CHEST_BOAT : EntityTypes.MINECART)
+                        .create(world, EntitySpawnReason.COMMAND);
+                    vehicle.setPos(8, 100, 8);
+                    world.addFreshEntity(vehicle);
+                    var rider = pushSpawn(world, EntityTypes.BAT, 8, 100, 8, true, true, false, true, 703, 7003);
+                    if (!rider.startRiding(vehicle, true, false)) throw new IllegalStateException(kind);
+                    if (kind.equals("cart")) vehicle.setDeltaMovement(0.3, 0, 0);
+                    yield vehicle;
+                }
+            };
+            source.setPos(8, 100, 8);
+            if (source == player) player.doTick();
+            else world.tickNonPassenger(source);
+            dump.printf("%s %.12f %.12f", kind, source.getX(), target.getDeltaMovement().x);
+            source.setPos(2, 100, 2);
+            if (source != player) source.discard();
+            world.tickNonPassenger(target);
+            dump.printf(" %.12f %.12f", target.getX(), target.getDeltaMovement().x);
+            target.setNoAi(false);
+            world.tickNonPassenger(target);
+            dump.printf(" %.12f %.12f%n", target.getX(), target.getDeltaMovement().x);
+        }
+        world.getServer().getPlayerList().remove(player);
+    }
+
+    static void push(ServerLevel world) throws Exception {
+        var server = world.getServer();
+        var commands = server.getCommands();
+        var source = server.createCommandSourceStack().withSuppressedOutput();
+        server.setDifficulty(Difficulty.NORMAL, true);
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, server);
+        world.getGameRules().set(GameRules.ADVANCE_TIME, false, server);
+        world.getGameRules().set(GameRules.RANDOM_TICK_SPEED, 0, server);
+        world.getGameRules().set(GameRules.NATURAL_HEALTH_REGENERATION, false, server);
+        world.getGameRules().set(GameRules.MAX_ENTITY_CRAMMING, 24, server);
+        commands.performPrefixedCommand(source, "time set noon");
+        forceArea(world, 1);
+        pushFloor(world, false);
+        long nextUuid = 10_000;
+
+        // 1. Single-turn ordering check: does pushing happen before or after movement on A's turn?
+        {
+            pushClear(world);
+            var a = pushSpawn(world, EntityTypes.PIG, 8.0, 100.0, 8.0, false, true, false, false, 101, nextUuid++);
+            var b = pushSpawn(world, EntityTypes.PIG, 8.2, 100.0, 8.0, false, true, false, false, 102, nextUuid++);
+            dump.printf("turn start A %s %s B %s %s%n", vec12(a.position()), vec12(a.getDeltaMovement()),
+                vec12(b.position()), vec12(b.getDeltaMovement()));
+            world.tickNonPassenger(a);
+            dump.printf("turn afterA A %s %s B %s %s%n", vec12(a.position()), vec12(a.getDeltaMovement()),
+                vec12(b.position()), vec12(b.getDeltaMovement()));
+            world.tickNonPassenger(b);
+            dump.printf("turn afterB A %s %s B %s %s%n", vec12(a.position()), vec12(a.getDeltaMovement()),
+                vec12(b.position()), vec12(b.getDeltaMovement()));
+            world.tickNonPassenger(a);
+            dump.printf("turn afterA2 A %s %s B %s %s%n", vec12(a.position()), vec12(a.getDeltaMovement()),
+                vec12(b.position()), vec12(b.getDeltaMovement()));
+            world.tickNonPassenger(b);
+            dump.printf("turn afterB2 A %s %s B %s %s%n", vec12(a.position()), vec12(a.getDeltaMovement()),
+                vec12(b.position()), vec12(b.getDeltaMovement()));
+        }
+
+        // 2. Two overlapping pigs with various offsets and NoAI combinations.
+        record PairCase(String name, double dx, double dy, double dz, boolean noAiA, boolean noAiB, boolean noGravB) {}
+        var pairCases = List.of(
+            new PairCase("exact", 0.0, 0.0, 0.0, false, false, false),
+            new PairCase("tiny_005", 0.005, 0.0, 0.0, false, false, false),
+            new PairCase("tiny_010", 0.01, 0.0, 0.0, false, false, false),
+            new PairCase("tiny_015", 0.015, 0.0, 0.0, false, false, false),
+            new PairCase("tiny_050", 0.05, 0.0, 0.0, false, false, false),
+            new PairCase("x_200", 0.2, 0.0, 0.0, false, false, false),
+            new PairCase("z_200", 0.0, 0.0, 0.2, false, false, false),
+            new PairCase("diag", 0.2, 0.0, 0.1, false, false, false),
+            new PairCase("edge_89", 0.89, 0.0, 0.0, false, false, false),
+            new PairCase("edge_90", 0.90, 0.0, 0.0, false, false, false),
+            new PairCase("edge_91", 0.91, 0.0, 0.0, false, false, false),
+            new PairCase("dy_89", 0.2, 0.89, 0.0, false, false, true),
+            new PairCase("dy_90", 0.2, 0.90, 0.0, false, false, true),
+            new PairCase("dy_91", 0.2, 0.91, 0.0, false, false, true),
+            new PairCase("noai_both", 0.2, 0.0, 0.0, true, true, false),
+            new PairCase("noai_first", 0.2, 0.0, 0.0, true, false, false),
+            new PairCase("noai_second", 0.2, 0.0, 0.0, false, true, false)
+        );
+        for (var c : pairCases) {
+            pushClear(world);
+            var a = pushSpawn(world, EntityTypes.PIG, 8.0, 100.0, 8.0, c.noAiA, true, false, false, 201, nextUuid++);
+            var b = pushSpawn(world, EntityTypes.PIG, 8.0 + c.dx, 100.0 + c.dy, 8.0 + c.dz, c.noAiB, true, false, c.noGravB, 202, nextUuid++);
+            for (int tick = 1; tick <= 6; tick++) {
+                world.tick(() -> true);
+                dump.printf("pair %s %d A %s %s B %s %s%n", c.name, tick,
+                    vec12(a.position()), vec12(a.getDeltaMovement()),
+                    vec12(b.position()), vec12(b.getDeltaMovement()));
+            }
+        }
+
+        // 3. Several overlapping pigs in a cluster.
+        {
+            pushClear(world);
+            double[][] coords = {
+                {8.0, 8.0}, {8.1, 8.0}, {8.0, 8.15}, {8.15, 8.1}, {7.9, 7.95}
+            };
+            var pigs = new ArrayList<Mob>();
+            for (int i = 0; i < coords.length; i++) {
+                pigs.add(pushSpawn(world, EntityTypes.PIG, coords[i][0], 100.0, coords[i][1],
+                    false, true, false, false, 300 + i, nextUuid++));
+            }
+            for (int tick = 1; tick <= 8; tick++) {
+                world.tick(() -> true);
+                for (int i = 0; i < pigs.size(); i++) {
+                    var m = pigs.get(i);
+                    dump.printf("cluster %d %d %s %s%n", tick, i, vec12(m.position()), vec12(m.getDeltaMovement()));
+                }
+            }
+        }
+
+        // 4. Babies and different sizes (including dx > 1.0 between two wide mobs).
+        {
+            record SizeCase(String name, net.minecraft.world.entity.EntityType<? extends Mob> typeA, boolean babyA,
+                net.minecraft.world.entity.EntityType<? extends Mob> typeB, boolean babyB, double dx) {}
+            var sizeCases = List.of(
+                new SizeCase("baby_adult_pig", EntityTypes.PIG, true, EntityTypes.PIG, false, 0.2),
+                new SizeCase("baby_baby_pig", EntityTypes.PIG, true, EntityTypes.PIG, true, 0.2),
+                new SizeCase("baby_edge_in", EntityTypes.PIG, true, EntityTypes.PIG, false, 0.67),
+                new SizeCase("baby_edge_out", EntityTypes.PIG, true, EntityTypes.PIG, false, 0.68),
+                new SizeCase("chicken_cow", EntityTypes.CHICKEN, false, EntityTypes.COW, false, 0.2),
+                new SizeCase("golem_golem_110", EntityTypes.IRON_GOLEM, false, EntityTypes.IRON_GOLEM, false, 1.1),
+                new SizeCase("golem_golem_120", EntityTypes.IRON_GOLEM, false, EntityTypes.IRON_GOLEM, false, 1.2)
+            );
+            for (var c : sizeCases) {
+                pushClear(world);
+                var a = pushSpawn(world, c.typeA, 8.0, 100.0, 8.0, false, true, c.babyA, false, 401, nextUuid++);
+                var b = pushSpawn(world, c.typeB, 8.0 + c.dx, 100.0, 8.0, false, true, c.babyB, false, 402, nextUuid++);
+                for (int tick = 1; tick <= 6; tick++) {
+                    world.tick(() -> true);
+                    dump.printf("size %s %d A %s %s B %s %s%n", c.name, tick,
+                        vec12(a.position()), vec12(a.getDeltaMovement()),
+                        vec12(b.position()), vec12(b.getDeltaMovement()));
+                }
+            }
+        }
+
+        // 5. Sweep of mob types & non-living entities & special states: who pushes and who is pushed.
+        {
+            var mobTypes = List.<net.minecraft.world.entity.EntityType<? extends Mob>>of(
+                EntityTypes.PIG, EntityTypes.COW, EntityTypes.SHEEP, EntityTypes.CHICKEN, EntityTypes.MOOSHROOM,
+                EntityTypes.VILLAGER, EntityTypes.WANDERING_TRADER, EntityTypes.ZOMBIE, EntityTypes.HUSK,
+                EntityTypes.DROWNED, EntityTypes.ZOMBIE_VILLAGER, EntityTypes.FROSTBITE, EntityTypes.SKELETON,
+                EntityTypes.STRAY, EntityTypes.BOGGED, EntityTypes.PARCHED, EntityTypes.WITHER_SKELETON,
+                EntityTypes.CREEPER, EntityTypes.SPIDER, EntityTypes.CAVE_SPIDER, EntityTypes.SLIME,
+                EntityTypes.MAGMA_CUBE, EntityTypes.SILVERFISH, EntityTypes.ENDERMITE, EntityTypes.ENDERMAN,
+                EntityTypes.WITCH, EntityTypes.PILLAGER, EntityTypes.VINDICATOR, EntityTypes.EVOKER,
+                EntityTypes.RAVAGER, EntityTypes.VEX, EntityTypes.BLAZE, EntityTypes.GHAST, EntityTypes.WITHER,
+                EntityTypes.PHANTOM, EntityTypes.BAT, EntityTypes.BEE, EntityTypes.STRIDER, EntityTypes.HOGLIN,
+                EntityTypes.ZOGLIN, EntityTypes.PIGLIN, EntityTypes.PIGLIN_BRUTE, EntityTypes.ZOMBIFIED_PIGLIN,
+                EntityTypes.IRON_GOLEM, EntityTypes.SNOW_GOLEM, EntityTypes.COPPER_GOLEM, EntityTypes.CREAKING,
+                EntityTypes.HORSE, EntityTypes.DONKEY, EntityTypes.MULE, EntityTypes.SKELETON_HORSE,
+                EntityTypes.ZOMBIE_HORSE, EntityTypes.LLAMA, EntityTypes.TRADER_LLAMA, EntityTypes.CAMEL,
+                EntityTypes.CAMEL_HUSK, EntityTypes.ZOMBIE_NAUTILUS, EntityTypes.WOLF, EntityTypes.CAT,
+                EntityTypes.OCELOT, EntityTypes.PARROT, EntityTypes.RABBIT, EntityTypes.COD, EntityTypes.SALMON,
+                EntityTypes.PUFFERFISH, EntityTypes.TROPICAL_FISH, EntityTypes.SQUID, EntityTypes.GLOW_SQUID,
+                EntityTypes.AXOLOTL, EntityTypes.TADPOLE, EntityTypes.GUARDIAN, EntityTypes.ELDER_GUARDIAN
+            );
+            for (var type : mobTypes) {
+                pushClear(world);
+                String name = BuiltInRegistries.ENTITY_TYPE.getKey(type).getPath();
+                // Use NoAI=true with NoGravity=true so flyers/swimmers/hoppers stay at y=100
+                // and every type is 100% deterministic. (We verified above that NoAI still runs pushing.)
+                var pig = pushSpawn(world, EntityTypes.PIG, 8.0, 100.0, 8.0, true, true, false, true, 501, nextUuid++);
+                var other = pushSpawn(world, type, 8.2, 100.0, 8.0, true, true, false, true, 502, nextUuid++);
+                world.tickNonPassenger(pig);
+                var pigAfterPig = pig.getDeltaMovement();
+                var otherAfterPig = other.getDeltaMovement();
+                // Reset velocities and let other tick against pig.
+                pig.setPos(8.0, 100.0, 8.0);
+                pig.setDeltaMovement(Vec3.ZERO);
+                other.setPos(8.2, 100.0, 8.0);
+                other.setDeltaMovement(Vec3.ZERO);
+                world.tickNonPassenger(other);
+                var pigAfterOther = pig.getDeltaMovement();
+                var otherAfterOther = other.getDeltaMovement();
+                dump.printf("type %s pigTick pig=%s other=%s otherTick pig=%s other=%s%n",
+                    name, vec12(pigAfterPig), vec12(otherAfterPig), vec12(pigAfterOther), vec12(otherAfterOther));
+            }
+
+            // Special states: roosting bat, sleeping villager, climbing pig, dying pig, sitting wolf/cat/camel,
+            // riding/mounted mobs, non-living entities (item_frame, glow_item_frame, painting, item, xp_orb, arrow, end_crystal, tnt, falling_block).
+            // Roosting bat:
+            pushClear(world);
+            world.setBlock(new BlockPos(8, 101, 8), Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+            var pig = pushSpawn(world, EntityTypes.PIG, 8.0, 100.0, 8.0, false, true, false, true, 511, nextUuid++);
+            var bat = (net.minecraft.world.entity.ambient.Bat) pushSpawn(world, EntityTypes.BAT, 8.2, 100.0, 8.0, false, true, false, true, 512, nextUuid++);
+            bat.setResting(true);
+            world.tickNonPassenger(pig);
+            dump.printf("special bat_resting pigTick pig=%s other=%s%n", vec12(pig.getDeltaMovement()), vec12(bat.getDeltaMovement()));
+            pig.setPos(8.0, 100.0, 8.0); pig.setDeltaMovement(Vec3.ZERO);
+            bat.setPos(8.2, 100.0, 8.0); bat.setDeltaMovement(Vec3.ZERO);
+            world.tickNonPassenger(bat);
+            dump.printf("special bat_resting otherTick pig=%s other=%s%n", vec12(pig.getDeltaMovement()), vec12(bat.getDeltaMovement()));
+            world.setBlock(new BlockPos(8, 101, 8), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+
+            // Sleeping villager:
+            pushClear(world);
+            commands.performPrefixedCommand(source, "time set midnight");
+            commands.performPrefixedCommand(source, "setblock 8 100 8 red_bed[facing=south,part=head]");
+            commands.performPrefixedCommand(source, "setblock 8 100 7 red_bed[facing=south,part=foot]");
+            var villager = pushSpawn(world, EntityTypes.VILLAGER, 8.5, 100.0, 8.5, false, true, false, true, 513, nextUuid++);
+            villager.startSleeping(new BlockPos(8, 100, 8));
+            pig = pushSpawn(world, EntityTypes.PIG, 8.3, 100.0, 8.5, false, true, false, true, 514, nextUuid++);
+            world.tickNonPassenger(pig);
+            dump.printf("special villager_sleeping pigTick sleeping=%b pig=%s other=%s%n",
+                villager.isSleeping(), vec12(pig.getDeltaMovement()), vec12(villager.getDeltaMovement()));
+            pig.setPos(8.3, 100.0, 8.5); pig.setDeltaMovement(Vec3.ZERO);
+            villager.setDeltaMovement(Vec3.ZERO);
+            world.tickNonPassenger(villager);
+            dump.printf("special villager_sleeping otherTick sleeping=%b pig=%s other=%s%n",
+                villager.isSleeping(), vec12(pig.getDeltaMovement()), vec12(villager.getDeltaMovement()));
+            world.setBlock(new BlockPos(8, 100, 8), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+            world.setBlock(new BlockPos(8, 100, 7), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+            commands.performPrefixedCommand(source, "time set noon");
+
+            // Climbing pig on ladder:
+            pushClear(world);
+            world.setBlock(new BlockPos(8, 100, 7), Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+            world.setBlock(new BlockPos(8, 100, 8), Blocks.LADDER.defaultBlockState()
+                .setValue(BlockStateProperties.HORIZONTAL_FACING, net.minecraft.core.Direction.SOUTH), Block.UPDATE_CLIENTS);
+            pig = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, true, 515, nextUuid++);
+            var climber = pushSpawn(world, EntityTypes.PIG, 8.7, 100.0, 8.5, false, true, false, true, 516, nextUuid++);
+            world.tickNonPassenger(pig);
+            dump.printf("special pig_on_ladder pigTick pigClimb=%b otherClimb=%b pig=%s other=%s%n",
+                pig.onClimbable(), climber.onClimbable(), vec12(pig.getDeltaMovement()), vec12(climber.getDeltaMovement()));
+            // One pig OFF ladder, one ON ladder:
+            pushClear(world);
+            pig = pushSpawn(world, EntityTypes.PIG, 7.8, 100.0, 8.5, false, true, false, true, 517, nextUuid++);
+            climber = pushSpawn(world, EntityTypes.PIG, 8.2, 100.0, 8.5, false, true, false, true, 518, nextUuid++);
+            world.tickNonPassenger(pig);
+            dump.printf("special off_vs_ladder pigTick pigClimb=%b otherClimb=%b pig=%s other=%s%n",
+                pig.onClimbable(), climber.onClimbable(), vec12(pig.getDeltaMovement()), vec12(climber.getDeltaMovement()));
+            pig.setPos(7.8, 100.0, 8.5); pig.setDeltaMovement(Vec3.ZERO);
+            climber.setPos(8.2, 100.0, 8.5); climber.setDeltaMovement(Vec3.ZERO);
+            world.tickNonPassenger(climber);
+            dump.printf("special off_vs_ladder otherTick pigClimb=%b otherClimb=%b pig=%s other=%s%n",
+                pig.onClimbable(), climber.onClimbable(), vec12(pig.getDeltaMovement()), vec12(climber.getDeltaMovement()));
+            world.setBlock(new BlockPos(8, 100, 8), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+            world.setBlock(new BlockPos(8, 100, 7), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+
+            // Dying pig:
+            pushClear(world);
+            pig = pushSpawn(world, EntityTypes.PIG, 8.0, 100.0, 8.0, false, true, false, true, 519, nextUuid++);
+            var dying = pushSpawn(world, EntityTypes.PIG, 8.2, 100.0, 8.0, false, true, false, true, 520, nextUuid++);
+            dying.setHealth(0.0f);
+            world.tickNonPassenger(pig);
+            dump.printf("special dying_pig pigTick pig=%s other=%s%n", vec12(pig.getDeltaMovement()), vec12(dying.getDeltaMovement()));
+            pig.setPos(8.0, 100.0, 8.0); pig.setDeltaMovement(Vec3.ZERO);
+            dying.setPos(8.2, 100.0, 8.0); dying.setDeltaMovement(Vec3.ZERO);
+            world.tickNonPassenger(dying);
+            dump.printf("special dying_pig otherTick pig=%s other=%s%n", vec12(pig.getDeltaMovement()), vec12(dying.getDeltaMovement()));
+
+            // Sitting wolf & sitting camel:
+            pushClear(world);
+            pig = pushSpawn(world, EntityTypes.PIG, 8.0, 100.0, 8.0, false, true, false, true, 521, nextUuid++);
+            var wolf = (net.minecraft.world.entity.animal.wolf.Wolf) pushSpawn(world, EntityTypes.WOLF, 8.2, 100.0, 8.0, false, true, false, true, 522, nextUuid++);
+            wolf.setOrderedToSit(true);
+            wolf.setInSittingPose(true);
+            world.tickNonPassenger(pig);
+            dump.printf("special sitting_wolf pigTick pig=%s other=%s%n", vec12(pig.getDeltaMovement()), vec12(wolf.getDeltaMovement()));
+            pig.setPos(8.0, 100.0, 8.0); pig.setDeltaMovement(Vec3.ZERO);
+            wolf.setPos(8.2, 100.0, 8.0); wolf.setDeltaMovement(Vec3.ZERO);
+            world.tickNonPassenger(wolf);
+            dump.printf("special sitting_wolf otherTick pig=%s other=%s%n", vec12(pig.getDeltaMovement()), vec12(wolf.getDeltaMovement()));
+
+            // Rider and mount: zombie riding horse vs bystander pig overlapping horse, and overlapping rider.
+            pushClear(world);
+            var horse = pushSpawn(world, EntityTypes.HORSE, 8.0, 100.0, 8.0, false, true, false, false, 523, nextUuid++);
+            var rider = pushSpawn(world, EntityTypes.PIG, 8.0, 100.0, 8.0, false, true, false, false, 524, nextUuid++);
+            rider.startRiding(horse, true, false);
+            horse.positionRider(rider);
+            var bystander = pushSpawn(world, EntityTypes.PIG, 8.3, 100.0, 8.0, false, true, false, false, 525, nextUuid++);
+            world.tickNonPassenger(bystander);
+            dump.printf("special mounted_horse bystanderTick by=%s horse=%s rider=%s%n",
+                vec12(bystander.getDeltaMovement()), vec12(horse.getDeltaMovement()), vec12(rider.getDeltaMovement()));
+            bystander.setPos(8.3, 100.0, 8.0); bystander.setDeltaMovement(Vec3.ZERO);
+            horse.setPos(8.0, 100.0, 8.0); horse.setDeltaMovement(Vec3.ZERO); rider.setDeltaMovement(Vec3.ZERO);
+            world.tickNonPassenger(horse);
+            dump.printf("special mounted_horse horseTick by=%s horse=%s rider=%s%n",
+                vec12(bystander.getDeltaMovement()), vec12(horse.getDeltaMovement()), vec12(rider.getDeltaMovement()));
+
+            // Bystander overlapping rider's vertical height (horse height ~1.6, rider at y~101.2):
+            pushClear(world);
+            horse = pushSpawn(world, EntityTypes.HORSE, 8.0, 100.0, 8.0, false, true, false, true, 526, nextUuid++);
+            rider = pushSpawn(world, EntityTypes.PIG, 8.0, 100.0, 8.0, false, true, false, true, 527, nextUuid++);
+            rider.startRiding(horse, true, false);
+            horse.positionRider(rider);
+            bystander = pushSpawn(world, EntityTypes.PIG, 8.2, rider.getY(), 8.0, false, true, false, true, 528, nextUuid++);
+            world.tickNonPassenger(bystander);
+            dump.printf("special overlap_rider bystanderTick by=%s horse=%s rider=%s%n",
+                vec12(bystander.getDeltaMovement()), vec12(horse.getDeltaMovement()), vec12(rider.getDeltaMovement()));
+
+            // Detail checks for subtle cases:
+            // 1. Dying pig after deathTime > 0:
+            pushClear(world);
+            pig = pushSpawn(world, EntityTypes.PIG, 8.0, 100.0, 8.0, false, true, false, true, 530, nextUuid++);
+            var deadPig = pushSpawn(world, EntityTypes.PIG, 8.2, 100.0, 8.0, false, true, false, true, 531, nextUuid++);
+            deadPig.setHealth(0.0f);
+            deadPig.deathTime = 5;
+            world.tickNonPassenger(pig);
+            var dpPig1 = pig.getDeltaMovement();
+            var dpOther1 = deadPig.getDeltaMovement();
+            pig.setDeltaMovement(Vec3.ZERO); deadPig.setDeltaMovement(Vec3.ZERO);
+            world.tickNonPassenger(deadPig);
+            dump.printf("detail dead_pig5 pigTick pig=%s other=%s otherTick pig=%s other=%s%n",
+                vec12(dpPig1), vec12(dpOther1), vec12(pig.getDeltaMovement()), vec12(deadPig.getDeltaMovement()));
+
+            // 2. Ladder climber with initial vel alone vs with pig:
+            pushClear(world);
+            world.setBlock(new BlockPos(8, 100, 7), Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+            world.setBlock(new BlockPos(8, 100, 8), Blocks.LADDER.defaultBlockState()
+                .setValue(BlockStateProperties.HORIZONTAL_FACING, net.minecraft.core.Direction.SOUTH), Block.UPDATE_CLIENTS);
+            var climbSolo = pushSpawn(world, EntityTypes.PIG, 8.2, 100.0, 8.5, true, true, false, true, 532, nextUuid++);
+            climbSolo.setDeltaMovement(0.2, 0.0, 0.0);
+            world.tickNonPassenger(climbSolo);
+            dump.printf("detail climb_solo_noai vel=%s%n", vec12(climbSolo.getDeltaMovement()));
+            pushClear(world);
+            var climbNoai = pushSpawn(world, EntityTypes.PIG, 8.2, 100.0, 8.5, true, true, false, true, 533, nextUuid++);
+            var offNoai = pushSpawn(world, EntityTypes.PIG, 7.8, 100.0, 8.5, false, true, false, true, 534, nextUuid++);
+            world.tickNonPassenger(climbNoai);
+            dump.printf("detail climb_vs_off_noai climbTick climb=%s off=%s%n",
+                vec12(climbNoai.getDeltaMovement()), vec12(offNoai.getDeltaMovement()));
+            world.setBlock(new BlockPos(8, 100, 8), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+            world.setBlock(new BlockPos(8, 100, 7), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+
+            // 3. Single-turn checks for boat+golem, cart+pig, pig+cart, cart+boat:
+            pushClear(world);
+            var bTurn = EntityTypes.OAK_BOAT.create(world, EntitySpawnReason.COMMAND);
+            bTurn.setUUID(new UUID(0, nextUuid++));
+            bTurn.setPos(8.0, 100.0, 8.0);
+            world.addFreshEntity(bTurn);
+            var gTurn = pushSpawn(world, EntityTypes.IRON_GOLEM, 8.6, 100.0, 8.0, false, true, false, true, 535, nextUuid++);
+            world.tickNonPassenger(bTurn);
+            dump.printf("detail boat_turn afterBoat bVel=%s gVel=%s%n", vec12(bTurn.getDeltaMovement()), vec12(gTurn.getDeltaMovement()));
+            bTurn.setPos(8.0, 100.0, 8.0); bTurn.setDeltaMovement(Vec3.ZERO);
+            gTurn.setPos(8.6, 100.0, 8.0); gTurn.setDeltaMovement(Vec3.ZERO);
+            world.tickNonPassenger(gTurn);
+            dump.printf("detail boat_turn afterGolem bVel=%s gVel=%s%n", vec12(bTurn.getDeltaMovement()), vec12(gTurn.getDeltaMovement()));
+
+            pushClear(world);
+            for (int x = 5; x <= 11; x++) {
+                world.setBlock(new BlockPos(x, 100, 8), Blocks.RAIL.defaultBlockState(), Block.UPDATE_CLIENTS);
+            }
+            var cTurn = EntityTypes.CHEST_MINECART.create(world, EntitySpawnReason.COMMAND);
+            cTurn.setUUID(new UUID(0, nextUuid++));
+            cTurn.setPos(8.5, 100.0625, 8.5);
+            world.addFreshEntity(cTurn);
+            var pTurn = pushSpawn(world, EntityTypes.PIG, 8.8, 100.0, 8.5, false, true, false, true, 536, nextUuid++);
+            world.tickNonPassenger(cTurn);
+            dump.printf("detail cart_turn afterCart cVel=%s pVel=%s%n", vec12(cTurn.getDeltaMovement()), vec12(pTurn.getDeltaMovement()));
+            cTurn.setPos(8.5, 100.0625, 8.5); cTurn.setDeltaMovement(Vec3.ZERO);
+            pTurn.setPos(8.8, 100.0, 8.5); pTurn.setDeltaMovement(Vec3.ZERO);
+            world.tickNonPassenger(pTurn);
+            dump.printf("detail cart_turn afterPig cVel=%s pVel=%s%n", vec12(cTurn.getDeltaMovement()), vec12(pTurn.getDeltaMovement()));
+            // Moving cart vs pig:
+            cTurn.setPos(8.5, 100.0625, 8.5); cTurn.setDeltaMovement(0.2, 0.0, 0.0);
+            pTurn.setPos(8.8, 100.0, 8.5); pTurn.setDeltaMovement(Vec3.ZERO);
+            world.tickNonPassenger(pTurn);
+            dump.printf("detail cart_moving_turn afterPig cVel=%s pVel=%s%n", vec12(cTurn.getDeltaMovement()), vec12(pTurn.getDeltaMovement()));
+            for (int x = 5; x <= 11; x++) {
+                world.setBlock(new BlockPos(x, 100, 8), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+            }
+
+            // Boat vs minecart:
+            pushClear(world);
+            var bmc = EntityTypes.OAK_BOAT.create(world, EntitySpawnReason.COMMAND);
+            bmc.setUUID(new UUID(0, nextUuid++));
+            bmc.setPos(8.0, 100.0, 8.0);
+            world.addFreshEntity(bmc);
+            var cmc = EntityTypes.CHEST_MINECART.create(world, EntitySpawnReason.COMMAND);
+            cmc.setUUID(new UUID(0, nextUuid++));
+            cmc.setPos(8.6, 100.0, 8.0);
+            world.addFreshEntity(cmc);
+            world.tickNonPassenger(bmc);
+            dump.printf("detail boat_cart afterBoat bVel=%s cVel=%s%n", vec12(bmc.getDeltaMovement()), vec12(cmc.getDeltaMovement()));
+            bmc.setPos(8.0, 100.0, 8.0); bmc.setDeltaMovement(Vec3.ZERO);
+            cmc.setPos(8.6, 100.0, 8.0); cmc.setDeltaMovement(Vec3.ZERO);
+            world.tickNonPassenger(cmc);
+            dump.printf("detail boat_cart afterCart bVel=%s cVel=%s%n", vec12(bmc.getDeltaMovement()), vec12(cmc.getDeltaMovement()));
+
+            // 4. Bat cramming & rider in boat/cart cramming & cramming probability:
+            pushFloor(world, true);
+            world.getGameRules().set(GameRules.MAX_ENTITY_CRAMMING, 2, server);
+            pushClear(world);
+            var bp0 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 540, nextUuid++);
+            var bat1 = pushSpawn(world, EntityTypes.BAT, 8.5, 100.0, 8.5, true, true, false, true, 541, nextUuid++);
+            var bat2 = pushSpawn(world, EntityTypes.BAT, 8.5, 100.0, 8.5, true, true, false, true, 542, nextUuid++);
+            for (int t = 0; t < 40; t++) world.tick(() -> true);
+            dump.printf("detail cram_bats pigHp=%.1f bat1Hp=%.1f bat2Hp=%.1f%n", bp0.getHealth(), bat1.getHealth(), bat2.getHealth());
+
+            pushClear(world);
+            var horseCram = pushSpawn(world, EntityTypes.HORSE, 8.5, 100.0, 8.5, true, true, false, false, 543, nextUuid++);
+            float horseStart = horseCram.getHealth();
+            var riderCram = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 544, nextUuid++);
+            riderCram.startRiding(horseCram, true, false);
+            var cP1 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 545, nextUuid++);
+            var cP2 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 546, nextUuid++);
+            for (int t = 0; t < 40; t++) world.tick(() -> true);
+            dump.printf("detail cram_horse_rider horseStart=%.1f horseEnd=%.1f riderEnd=%.1f p1End=%.1f p2End=%.1f%n",
+                horseStart, horseCram.getHealth(), riderCram.getHealth(), cP1.getHealth(), cP2.getHealth());
+
+            // 1 pig in boat + 2 pigs (total 4 entities, boat + 3 pigs) with rule=2:
+            pushClear(world);
+            var boatCram = EntityTypes.OAK_CHEST_BOAT.create(world, EntitySpawnReason.COMMAND);
+            boatCram.setUUID(new UUID(0, nextUuid++));
+            boatCram.setPos(8.5, 100.0, 8.5);
+            world.addFreshEntity(boatCram);
+            var boatRider = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 547, nextUuid++);
+            boatRider.startRiding(boatCram, true, false);
+            var bp1 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 548, nextUuid++);
+            var bp2 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 549, nextUuid++);
+            for (int t = 0; t < 40; t++) world.tick(() -> true);
+            dump.printf("detail cram_boat_rider riderEnd=%.1f p1End=%.1f p2End=%.1f%n",
+                boatRider.getHealth(), bp1.getHealth(), bp2.getHealth());
+
+            // Cramming probability: 40 pigs on 1 tick with rule=1 (seeded!):
+            pushClear(world);
+            world.getGameRules().set(GameRules.MAX_ENTITY_CRAMMING, 1, server);
+            var probPigs = new ArrayList<Mob>();
+            for (int i = 0; i < 40; i++) {
+                probPigs.add(pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 550 + i, nextUuid++));
+            }
+            world.tick(() -> true);
+            int hurtCount = 0;
+            for (var m : probPigs) if (m.getHealth() < m.getMaxHealth()) hurtCount++;
+            dump.printf("detail cram_prob hurt=%d/40%n", hurtCount);
+
+            // Vexes do not push on their own turn, but still take cramming damage (3 vexes + 1 pig, rule=2):
+            pushFloor(world, false);
+            world.getGameRules().set(GameRules.MAX_ENTITY_CRAMMING, 2, server);
+            pushClear(world);
+            var vx1 = pushSpawn(world, EntityTypes.VEX, 8.5, 100.0, 8.5, true, true, false, true, 591, nextUuid++);
+            var vx2 = pushSpawn(world, EntityTypes.VEX, 8.5, 100.0, 8.5, true, true, false, true, 592, nextUuid++);
+            var vx3 = pushSpawn(world, EntityTypes.VEX, 8.5, 100.0, 8.5, true, true, false, true, 593, nextUuid++);
+            var vxp = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 594, nextUuid++);
+            for (int t = 0; t < 40; t++) world.tick(() -> true);
+            dump.printf("detail cram_vex v1=%.1f v2=%.1f v3=%.1f pig=%.1f%n",
+                vx1.getHealth(), vx2.getHealth(), vx3.getHealth(), vxp.getHealth());
+
+            // Passenger excluded from bystanders' cramming count, while rider counts its own boat (rule=2):
+            pushClear(world);
+            var pigA = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 595, nextUuid++);
+            var passBoat = EntityTypes.OAK_CHEST_BOAT.create(world, EntitySpawnReason.COMMAND);
+            passBoat.setUUID(new UUID(0, nextUuid++));
+            passBoat.setPos(8.5, 100.0, 8.5);
+            world.addFreshEntity(passBoat);
+            var pigB = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 596, nextUuid++);
+            pigB.startRiding(passBoat, true, false);
+            for (int t = 0; t < 40; t++) world.tick(() -> true);
+            dump.printf("detail cram_boat_passenger aHp=%.1f bHp=%.1f%n", pigA.getHealth(), pigB.getHealth());
+
+            world.getGameRules().set(GameRules.MAX_ENTITY_CRAMMING, 24, server);
+
+            // Non-living entities: item_frame, glow_item_frame, item, xp_orb, arrow, end_crystal, tnt, falling_block, armor_stand.
+            pushClear(world);
+            world.setBlock(new BlockPos(8, 100, 7), Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+            var frame = new net.minecraft.world.entity.decoration.ItemFrame(world, new BlockPos(8, 100, 8), net.minecraft.core.Direction.SOUTH);
+            frame.setUUID(new UUID(0, nextUuid++));
+            world.addFreshEntity(frame);
+            var glowFrame = new net.minecraft.world.entity.decoration.GlowItemFrame(world, new BlockPos(9, 100, 8), net.minecraft.core.Direction.SOUTH);
+            glowFrame.setUUID(new UUID(0, nextUuid++));
+            world.addFreshEntity(glowFrame);
+            var itemEnt = new net.minecraft.world.entity.item.ItemEntity(world, 8.2, 100.0, 8.0, new ItemStack(Items.STONE));
+            itemEnt.setUUID(new UUID(0, nextUuid++));
+            itemEnt.setDeltaMovement(Vec3.ZERO);
+            world.addFreshEntity(itemEnt);
+            var orb = new net.minecraft.world.entity.ExperienceOrb(world, 8.2, 100.0, 8.0, 1);
+            orb.setUUID(new UUID(0, nextUuid++));
+            orb.setDeltaMovement(Vec3.ZERO);
+            world.addFreshEntity(orb);
+            var crystal = EntityTypes.END_CRYSTAL.create(world, EntitySpawnReason.COMMAND);
+            crystal.setUUID(new UUID(0, nextUuid++));
+            crystal.setPos(8.2, 100.0, 8.0);
+            world.addFreshEntity(crystal);
+            var tnt = new PrimedTnt(world, 8.2, 100.0, 8.0, null);
+            tnt.setUUID(new UUID(0, nextUuid++));
+            tnt.setDeltaMovement(Vec3.ZERO);
+            tnt.setFuse(100);
+            world.addFreshEntity(tnt);
+            pig = pushSpawn(world, EntityTypes.PIG, 8.0, 100.0, 8.0, false, true, false, true, 529, nextUuid++);
+            world.tickNonPassenger(pig);
+            dump.printf("special non_living pig=%s frame=%s item=%s orb=%s crystal=%s tnt=%s%n",
+                vec12(pig.getDeltaMovement()), vec12(frame.getDeltaMovement()),
+                vec12(itemEnt.getDeltaMovement()), vec12(orb.getDeltaMovement()),
+                vec12(crystal.getDeltaMovement()), vec12(tnt.getDeltaMovement()));
+            world.setBlock(new BlockPos(8, 100, 7), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+        }
+
+        // 6. Mob against Player (server side), plus player against player.
+        {
+            var client = new CombatClient();
+            var player = client.join(world, new GameProfile(new UUID(0, 1001), "PushPlayer"));
+            player.setNoGravity(true);
+            for (var mode : List.of(GameType.SURVIVAL, GameType.CREATIVE, GameType.ADVENTURE, GameType.SPECTATOR)) {
+                pushClear(world);
+                player.setGameMode(mode);
+                player.setPos(8.0, 100.0, 8.0);
+                player.setDeltaMovement(Vec3.ZERO);
+                player.setOnGround(true);
+                client.drain();
+                var pig = pushSpawn(world, EntityTypes.PIG, 8.2, 100.0, 8.0, false, true, false, false, 601, nextUuid++);
+                for (int tick = 1; tick <= 5; tick++) {
+                    world.tick(() -> true);
+                    player.doTick();
+                    dump.printf("player %s %d pPos=%s pVel=%s mPos=%s mVel=%s pkts=%s%n",
+                        mode.getName(), tick,
+                        vec12(player.position()), vec12(player.getDeltaMovement()),
+                        vec12(pig.position()), vec12(pig.getDeltaMovement()),
+                        client.drain());
+                }
+            }
+            // Player ticks alone vs pig ticks alone (turn order check for player):
+            pushClear(world);
+            player.setGameMode(GameType.SURVIVAL);
+            player.setPos(8.0, 100.0, 8.0);
+            player.setDeltaMovement(Vec3.ZERO);
+            client.drain();
+            var pig = pushSpawn(world, EntityTypes.PIG, 8.2, 100.0, 8.0, false, true, false, false, 602, nextUuid++);
+            player.doTick();
+            dump.printf("player_turn afterPlayer pPos=%s pVel=%s mPos=%s mVel=%s pkts=%s%n",
+                vec12(player.position()), vec12(player.getDeltaMovement()),
+                vec12(pig.position()), vec12(pig.getDeltaMovement()), client.drain());
+            player.setDeltaMovement(Vec3.ZERO);
+            pig.setDeltaMovement(Vec3.ZERO);
+            world.tickNonPassenger(pig);
+            dump.printf("player_turn afterPig pPos=%s pVel=%s mPos=%s mVel=%s pkts=%s%n",
+                vec12(player.position()), vec12(player.getDeltaMovement()),
+                vec12(pig.position()), vec12(pig.getDeltaMovement()), client.drain());
+
+            // Player sleeping vs pig:
+            pushClear(world);
+            commands.performPrefixedCommand(source, "time set midnight");
+            commands.performPrefixedCommand(source, "setblock 8 100 8 red_bed[facing=south,part=head]");
+            commands.performPrefixedCommand(source, "setblock 8 100 7 red_bed[facing=south,part=foot]");
+            player.setGameMode(GameType.SURVIVAL);
+            player.startSleeping(new BlockPos(8, 100, 8));
+            pig = pushSpawn(world, EntityTypes.PIG, 8.3, 100.0, 8.5, false, true, false, true, 603, nextUuid++);
+            world.tickNonPassenger(pig);
+            player.doTick();
+            dump.printf("player_sleeping sleeping=%b pVel=%s mVel=%s%n",
+                player.isSleeping(), vec12(player.getDeltaMovement()), vec12(pig.getDeltaMovement()));
+            player.stopSleeping();
+            world.setBlock(new BlockPos(8, 100, 8), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+            world.setBlock(new BlockPos(8, 100, 7), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+            commands.performPrefixedCommand(source, "time set noon");
+
+            // Player on ladder vs pig:
+            pushClear(world);
+            world.setBlock(new BlockPos(8, 100, 7), Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+            world.setBlock(new BlockPos(8, 100, 8), Blocks.LADDER.defaultBlockState()
+                .setValue(BlockStateProperties.HORIZONTAL_FACING, net.minecraft.core.Direction.SOUTH), Block.UPDATE_CLIENTS);
+            player.setPos(8.5, 100.0, 8.5);
+            player.setDeltaMovement(Vec3.ZERO);
+            pig = pushSpawn(world, EntityTypes.PIG, 8.7, 100.0, 8.5, false, true, false, true, 604, nextUuid++);
+            world.tickNonPassenger(pig);
+            player.doTick();
+            dump.printf("player_ladder pClimb=%b pVel=%s mVel=%s%n",
+                player.onClimbable(), vec12(player.getDeltaMovement()), vec12(pig.getDeltaMovement()));
+            world.setBlock(new BlockPos(8, 100, 8), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+            world.setBlock(new BlockPos(8, 100, 7), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+
+            // Two survival players overlapping:
+            var client2 = new CombatClient();
+            var player2 = client2.join(world, new GameProfile(new UUID(0, 1002), "PushOther"));
+            player2.setNoGravity(true);
+            player.setGameMode(GameType.SURVIVAL);
+            player2.setGameMode(GameType.SURVIVAL);
+            player.setPos(8.0, 100.0, 8.0); player.setDeltaMovement(Vec3.ZERO);
+            player2.setPos(8.2, 100.0, 8.0); player2.setDeltaMovement(Vec3.ZERO);
+            client.drain(); client2.drain();
+            player.doTick();
+            player2.doTick();
+            dump.printf("player_pair p1Vel=%s p2Vel=%s p1Pkts=%s p2Pkts=%s%n",
+                vec12(player.getDeltaMovement()), vec12(player2.getDeltaMovement()),
+                client.drain(), client2.drain());
+            server.getPlayerList().remove(player2);
+
+            // 7. Vehicles: boats and minecarts against mobs and players.
+            // 7a. Full boat (chest boat with 1 passenger) vs pig:
+            pushClear(world);
+            player.setPos(2.0, 100.0, 2.0);
+            var chestBoat = EntityTypes.OAK_CHEST_BOAT.create(world, EntitySpawnReason.COMMAND);
+            chestBoat.setUUID(new UUID(0, nextUuid++));
+            chestBoat.setPos(8.0, 100.0, 8.0);
+            world.addFreshEntity(chestBoat);
+            var passenger = pushSpawn(world, EntityTypes.PIG, 8.0, 100.0, 8.0, false, true, false, false, 701, nextUuid++);
+            passenger.startRiding(chestBoat, true, false);
+            pig = pushSpawn(world, EntityTypes.PIG, 8.6, 100.0, 8.0, false, true, false, false, 702, nextUuid++);
+            for (int tick = 1; tick <= 6; tick++) {
+                world.tick(() -> true);
+                dump.printf("vehicle boat_full_pig %d vPos=%s vVel=%s mPos=%s mVel=%s%n", tick,
+                    vec12(chestBoat.position()), vec12(chestBoat.getDeltaMovement()),
+                    vec12(pig.position()), vec12(pig.getDeltaMovement()));
+            }
+
+            // 7b. Empty oak boat vs wide mob (iron golem, cannot board):
+            pushClear(world);
+            var boat = EntityTypes.OAK_BOAT.create(world, EntitySpawnReason.COMMAND);
+            boat.setUUID(new UUID(0, nextUuid++));
+            boat.setPos(8.0, 100.0, 8.0);
+            world.addFreshEntity(boat);
+            var golem = pushSpawn(world, EntityTypes.IRON_GOLEM, 8.6, 100.0, 8.0, false, true, false, false, 703, nextUuid++);
+            for (int tick = 1; tick <= 6; tick++) {
+                world.tick(() -> true);
+                dump.printf("vehicle boat_empty_golem %d vPos=%s vVel=%s mPos=%s mVel=%s%n", tick,
+                    vec12(boat.position()), vec12(boat.getDeltaMovement()),
+                    vec12(golem.position()), vec12(golem.getDeltaMovement()));
+            }
+
+            // 7c. Empty oak boat vs survival player:
+            pushClear(world);
+            boat = EntityTypes.OAK_BOAT.create(world, EntitySpawnReason.COMMAND);
+            boat.setUUID(new UUID(0, nextUuid++));
+            boat.setPos(8.0, 100.0, 8.0);
+            world.addFreshEntity(boat);
+            player.setPos(8.6, 100.0, 8.0);
+            player.setDeltaMovement(Vec3.ZERO);
+            for (int tick = 1; tick <= 6; tick++) {
+                world.tick(() -> true);
+                player.doTick();
+                dump.printf("vehicle boat_player %d vPos=%s vVel=%s pPos=%s pVel=%s%n", tick,
+                    vec12(boat.position()), vec12(boat.getDeltaMovement()),
+                    vec12(player.position()), vec12(player.getDeltaMovement()));
+            }
+            player.setPos(2.0, 100.0, 2.0);
+
+            // 7d. Two empty boats overlapping:
+            pushClear(world);
+            var boat1 = EntityTypes.OAK_BOAT.create(world, EntitySpawnReason.COMMAND);
+            boat1.setUUID(new UUID(0, nextUuid++));
+            boat1.setPos(8.0, 100.0, 8.0);
+            world.addFreshEntity(boat1);
+            var boat2 = EntityTypes.OAK_BOAT.create(world, EntitySpawnReason.COMMAND);
+            boat2.setUUID(new UUID(0, nextUuid++));
+            boat2.setPos(8.6, 100.0, 8.0);
+            world.addFreshEntity(boat2);
+            for (int tick = 1; tick <= 6; tick++) {
+                world.tick(() -> true);
+                dump.printf("vehicle boat_boat %d aPos=%s aVel=%s bPos=%s bVel=%s%n", tick,
+                    vec12(boat1.position()), vec12(boat1.getDeltaMovement()),
+                    vec12(boat2.position()), vec12(boat2.getDeltaMovement()));
+            }
+
+            // 7e. Stationary rideable minecart on rail vs pig:
+            pushClear(world);
+            for (int x = 5; x <= 11; x++) {
+                world.setBlock(new BlockPos(x, 100, 8), Blocks.RAIL.defaultBlockState(), Block.UPDATE_CLIENTS);
+            }
+            var cart = EntityTypes.MINECART.create(world, EntitySpawnReason.COMMAND);
+            cart.setUUID(new UUID(0, nextUuid++));
+            cart.setPos(8.5, 100.0625, 8.5);
+            world.addFreshEntity(cart);
+            pig = pushSpawn(world, EntityTypes.PIG, 8.8, 100.0, 8.5, false, true, false, false, 704, nextUuid++);
+            for (int tick = 1; tick <= 6; tick++) {
+                world.tick(() -> true);
+                dump.printf("vehicle cart_rail_pig %d vPos=%s vVel=%s mPos=%s mVel=%s ridden=%b%n", tick,
+                    vec12(cart.position()), vec12(cart.getDeltaMovement()),
+                    vec12(pig.position()), vec12(pig.getDeltaMovement()), !cart.getPassengers().isEmpty());
+            }
+
+            // 7f. Stationary chest minecart on rail vs pig:
+            pushClear(world);
+            var chestCart = EntityTypes.CHEST_MINECART.create(world, EntitySpawnReason.COMMAND);
+            chestCart.setUUID(new UUID(0, nextUuid++));
+            chestCart.setPos(8.5, 100.0625, 8.5);
+            world.addFreshEntity(chestCart);
+            pig = pushSpawn(world, EntityTypes.PIG, 8.8, 100.0, 8.5, false, true, false, false, 705, nextUuid++);
+            for (int tick = 1; tick <= 6; tick++) {
+                world.tick(() -> true);
+                dump.printf("vehicle chest_cart_rail_pig %d vPos=%s vVel=%s mPos=%s mVel=%s%n", tick,
+                    vec12(chestCart.position()), vec12(chestCart.getDeltaMovement()),
+                    vec12(pig.position()), vec12(pig.getDeltaMovement()));
+            }
+
+            // 7g. Stationary minecart on rail vs survival player:
+            pushClear(world);
+            cart = EntityTypes.MINECART.create(world, EntitySpawnReason.COMMAND);
+            cart.setUUID(new UUID(0, nextUuid++));
+            cart.setPos(8.5, 100.0625, 8.5);
+            world.addFreshEntity(cart);
+            player.setPos(8.8, 100.0, 8.5);
+            player.setDeltaMovement(Vec3.ZERO);
+            for (int tick = 1; tick <= 6; tick++) {
+                world.tick(() -> true);
+                player.doTick();
+                dump.printf("vehicle cart_rail_player %d vPos=%s vVel=%s pPos=%s pVel=%s%n", tick,
+                    vec12(cart.position()), vec12(cart.getDeltaMovement()),
+                    vec12(player.position()), vec12(player.getDeltaMovement()));
+            }
+            player.setPos(2.0, 100.0, 2.0);
+            for (int x = 5; x <= 11; x++) {
+                world.setBlock(new BlockPos(x, 100, 8), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+            }
+
+            // 7h. Stationary minecart off-rail vs pig:
+            pushClear(world);
+            cart = EntityTypes.MINECART.create(world, EntitySpawnReason.COMMAND);
+            cart.setUUID(new UUID(0, nextUuid++));
+            cart.setPos(8.5, 100.0, 8.5);
+            world.addFreshEntity(cart);
+            pig = pushSpawn(world, EntityTypes.PIG, 8.8, 100.0, 8.5, false, true, false, false, 706, nextUuid++);
+            for (int tick = 1; tick <= 6; tick++) {
+                world.tick(() -> true);
+                dump.printf("vehicle cart_offrail_pig %d vPos=%s vVel=%s mPos=%s mVel=%s%n", tick,
+                    vec12(cart.position()), vec12(cart.getDeltaMovement()),
+                    vec12(pig.position()), vec12(pig.getDeltaMovement()));
+            }
+
+            // 8. max_entity_cramming: 0, 2, 24 (default), plus edge cases.
+            pushFloor(world, true);
+            // 8a. Basic counts at rule = 0, 2, 24:
+            record CramCase(String name, int rule, int count, int ticks) {}
+            for (var c : List.of(
+                new CramCase("rule0_30", 0, 30, 20),
+                new CramCase("rule2_2", 2, 2, 40),
+                new CramCase("rule2_3", 2, 3, 40),
+                new CramCase("rule24_24", 24, 24, 20),
+                new CramCase("rule24_25", 24, 25, 20)
+            )) {
+                pushClear(world);
+                world.getGameRules().set(GameRules.MAX_ENTITY_CRAMMING, c.rule, server);
+                var mobs = new ArrayList<Mob>();
+                for (int i = 0; i < c.count; i++) {
+                    mobs.add(pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 800 + i, nextUuid++));
+                }
+                int hurtEvents = 0;
+                String dmgType = "-";
+                float firstLoss = 0;
+                int firstTick = -1;
+                for (int tick = 1; tick <= c.ticks; tick++) {
+                    float[] beforeHp = new float[mobs.size()];
+                    for (int i = 0; i < mobs.size(); i++) beforeHp[i] = mobs.get(i).getHealth();
+                    world.tick(() -> true);
+                    for (int i = 0; i < mobs.size(); i++) {
+                        float loss = beforeHp[i] - mobs.get(i).getHealth();
+                        if (loss > 0) {
+                            hurtEvents++;
+                            if (firstTick < 0) {
+                                firstTick = tick;
+                                firstLoss = loss;
+                                var src = mobs.get(i).getLastDamageSource();
+                                dmgType = src == null ? "null" : src.typeHolder().unwrapKey().map(k -> k.identifier().toString()).orElse("?");
+                            }
+                            if (c.name.equals("rule2_3")) {
+                                dump.printf("cram_tick %s tick=%d mob=%d loss=%.1f hp=%.1f%n", c.name, tick, i, loss, mobs.get(i).getHealth());
+                            }
+                        }
+                    }
+                }
+                dump.printf("cram %s rule=%d count=%d events=%d firstTick=%d loss=%.1f type=%s%n",
+                    c.name, c.rule, c.count, hurtEvents, firstTick, firstLoss, dmgType);
+            }
+
+            // 8b. Cramming edge cases at rule = 2:
+            world.getGameRules().set(GameRules.MAX_ENTITY_CRAMMING, 2, server);
+
+            // Boats counting toward cramming (1 pig + 2 chest boats):
+            pushClear(world);
+            pig = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 850, nextUuid++);
+            for (int i = 0; i < 2; i++) {
+                var b = EntityTypes.OAK_CHEST_BOAT.create(world, EntitySpawnReason.COMMAND);
+                b.setUUID(new UUID(0, nextUuid++));
+                b.setPos(8.5, 100.0, 8.5);
+                world.addFreshEntity(b);
+                var riderP = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 851 + i, nextUuid++);
+                riderP.startRiding(b, true, false);
+            }
+            for (int t = 0; t < 40 && pig.getHealth() == pig.getMaxHealth(); t++) world.tick(() -> true);
+            dump.printf("cram_edge boats hp=%.1f%n", pig.getHealth());
+
+            // Minecarts counting toward cramming (1 pig + 2 chest minecarts):
+            pushClear(world);
+            pig = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 853, nextUuid++);
+            for (int i = 0; i < 2; i++) {
+                var c = EntityTypes.CHEST_MINECART.create(world, EntitySpawnReason.COMMAND);
+                c.setUUID(new UUID(0, nextUuid++));
+                c.setPos(8.5, 100.0, 8.5);
+                world.addFreshEntity(c);
+            }
+            for (int t = 0; t < 40 && pig.getHealth() == pig.getMaxHealth(); t++) world.tick(() -> true);
+            dump.printf("cram_edge carts hp=%.1f%n", pig.getHealth());
+
+            // NoAI pigs: 3 NoAI pigs, and 1 AI + 2 NoAI pigs:
+            pushClear(world);
+            var noaiPigs = new ArrayList<Mob>();
+            for (int i = 0; i < 3; i++) {
+                noaiPigs.add(pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 854 + i, nextUuid++));
+            }
+            for (int t = 0; t < 40; t++) world.tick(() -> true);
+            dump.printf("cram_edge noai_all hp=%.1f,%.1f,%.1f%n", noaiPigs.get(0).getHealth(), noaiPigs.get(1).getHealth(), noaiPigs.get(2).getHealth());
+
+            pushClear(world);
+            pig = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 857, nextUuid++);
+            var na1 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 858, nextUuid++);
+            var na2 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 859, nextUuid++);
+            for (int t = 0; t < 40 && pig.getHealth() == pig.getMaxHealth(); t++) world.tick(() -> true);
+            dump.printf("cram_edge ai_with_noai aiHp=%.1f na1Hp=%.1f na2Hp=%.1f%n", pig.getHealth(), na1.getHealth(), na2.getHealth());
+
+            // Climbing disables cramming (3 pigs on ladder):
+            pushClear(world);
+            world.setBlock(new BlockPos(8, 100, 8), Blocks.LADDER.defaultBlockState()
+                .setValue(BlockStateProperties.HORIZONTAL_FACING, net.minecraft.core.Direction.SOUTH), Block.UPDATE_CLIENTS);
+            var climbPigs = new ArrayList<Mob>();
+            for (int i = 0; i < 3; i++) {
+                climbPigs.add(pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 860 + i, nextUuid++));
+            }
+            for (int t = 0; t < 40; t++) world.tick(() -> true);
+            dump.printf("cram_edge ladder onClimb=%b hp=%.1f,%.1f,%.1f%n",
+                climbPigs.get(0).onClimbable(), climbPigs.get(0).getHealth(), climbPigs.get(1).getHealth(), climbPigs.get(2).getHealth());
+            world.setBlock(new BlockPos(8, 100, 8), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+
+            // Riding: 1 pig riding tame horse + 2 pigs (rule=2):
+            pushClear(world);
+            var mountH = pushSpawn(world, EntityTypes.HORSE, 8.5, 100.0, 8.5, false, true, false, false, 863, nextUuid++);
+            if (mountH instanceof net.minecraft.world.entity.animal.equine.AbstractHorse h) {
+                h.setTamed(true);
+            }
+            float mountStart = mountH.getHealth();
+            var riderM = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 864, nextUuid++);
+            riderM.startRiding(mountH, true, false);
+            var p1 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 865, nextUuid++);
+            var p2 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 866, nextUuid++);
+            for (int t = 0; t < 40; t++) world.tick(() -> true);
+            dump.printf("cram_edge riding mountStart=%.1f mountHp=%.1f riderHp=%.1f p1Hp=%.1f p2Hp=%.1f%n",
+                mountStart, mountH.getHealth(), riderM.getHealth(), p1.getHealth(), p2.getHealth());
+
+            // Sleeping player still crams with 2 overlapping pigs (rule=2):
+            pushClear(world);
+            pushFloor(world, false);
+            commands.performPrefixedCommand(source, "time set midnight");
+            world.tick(() -> true);
+            commands.performPrefixedCommand(source, "setblock 8 100 8 red_bed[facing=south,part=head]");
+            commands.performPrefixedCommand(source, "setblock 8 100 7 red_bed[facing=south,part=foot]");
+            player.getRandom().setSeed(878);
+            player.setGameMode(GameType.SURVIVAL);
+            player.setHealth(player.getMaxHealth());
+            player.startSleeping(new BlockPos(8, 100, 8));
+            var sp1 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 876, nextUuid++);
+            var sp2 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, false, 877, nextUuid++);
+            for (int t = 0; t < 40 && player.getHealth() == player.getMaxHealth(); t++) {
+                player.doTick();
+            }
+            dump.printf("cram_edge player_sleeping sleeping=%b pHp=%.1f%n",
+                player.isSleeping(), player.getHealth());
+            player.stopSleeping();
+            world.setBlock(new BlockPos(8, 100, 8), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+            world.setBlock(new BlockPos(8, 100, 7), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+            commands.performPrefixedCommand(source, "time set noon");
+            pushFloor(world, true);
+
+            // Sleeping players and villagers count towards a mob's cramming count (rule=2):
+            for (var variant : List.of("none", "player_awake", "player_sleeping", "villager_awake", "villager_sleeping")) {
+                pushClear(world);
+                pushFloor(world, false);
+                world.getGameRules().set(GameRules.MAX_ENTITY_CRAMMING, 2, server);
+                commands.performPrefixedCommand(source, "time set midnight");
+                commands.performPrefixedCommand(source, "setblock 8 100 8 red_bed[facing=south,part=head]");
+                commands.performPrefixedCommand(source, "setblock 8 100 7 red_bed[facing=south,part=foot]");
+                Mob vill = null;
+                player.setPos(2.0, 100.0, 2.0);
+                player.setGameMode(GameType.SURVIVAL);
+                player.setHealth(player.getMaxHealth());
+                if (variant.startsWith("player")) {
+                    player.setPos(8.5, 100.0, 8.5);
+                    if (variant.endsWith("sleeping")) player.startSleeping(new BlockPos(8, 100, 8));
+                } else if (variant.startsWith("villager")) {
+                    vill = pushSpawn(world, EntityTypes.VILLAGER, 8.5, 100.0, 8.5, true, true, false, true, 880, nextUuid++);
+                    commands.performPrefixedCommand(source, "data merge entity " + vill.getStringUUID() + " {Invulnerable:1b}");
+                    if (variant.endsWith("sleeping")) vill.startSleeping(new BlockPos(8, 100, 8));
+                }
+                var q1 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, true, 881, nextUuid++);
+                var q2 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, true, true, false, true, 882, nextUuid++);
+                int firstHurt = -1;
+                for (int t = 0; t < 40; t++) {
+                    world.tick(() -> true);
+                    if (firstHurt < 0 && (q1.getHealth() < q1.getMaxHealth() || q2.getHealth() < q2.getMaxHealth())) firstHurt = t;
+                }
+                dump.printf("cram_sleepcount %s q1=%.1f q2=%.1f firstHurt=%d otherSleeping=%b%n", variant,
+                    q1.getHealth(), q2.getHealth(), firstHurt,
+                    vill != null ? vill.isSleeping() : player.isSleeping());
+                if (player.isSleeping()) player.stopSleeping();
+                player.setPos(2.0, 100.0, 2.0);
+                world.setBlock(new BlockPos(8, 100, 8), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+                world.setBlock(new BlockPos(8, 100, 7), Blocks.AIR.defaultBlockState(), Block.UPDATE_CLIENTS);
+                commands.performPrefixedCommand(source, "time set noon");
+            }
+            pushFloor(world, true);
+
+            // Player cramming (survival, creative, spectator) + spectator counting toward pig:
+            for (var mode : List.of(GameType.SURVIVAL, GameType.CREATIVE, GameType.SPECTATOR)) {
+                pushClear(world);
+                player.setGameMode(mode);
+                player.setHealth(player.getMaxHealth());
+                player.setPos(8.5, 100.0, 8.5);
+                var pm1 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 867, nextUuid++);
+                var pm2 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 868, nextUuid++);
+                for (int t = 0; t < 40; t++) {
+                    world.tick(() -> true);
+                    player.doTick();
+                }
+                dump.printf("cram_edge player_%s pHp=%.1f m1Hp=%.1f m2Hp=%.1f%n",
+                    mode.getName(), player.getHealth(), pm1.getHealth(), pm2.getHealth());
+            }
+            player.setPos(2.0, 100.0, 2.0);
+            player.setGameMode(GameType.SURVIVAL);
+            player.setHealth(player.getMaxHealth());
+
+            // Team collisionRule=never vs cramming (3 pigs on never team):
+            pushClear(world);
+            var sb = world.getScoreboard();
+            var tNeverCram = sb.addPlayerTeam("cram_never");
+            tNeverCram.setCollisionRule(net.minecraft.world.scores.Team.CollisionRule.NEVER);
+            var teamCramPigs = new ArrayList<Mob>();
+            for (int i = 0; i < 3; i++) {
+                var m = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 870 + i, nextUuid++);
+                sb.addPlayerToTeam(m.getScoreboardName(), tNeverCram);
+                teamCramPigs.add(m);
+            }
+            for (int t = 0; t < 40; t++) world.tick(() -> true);
+            dump.printf("cram_edge team_never hp=%.1f,%.1f,%.1f%n",
+                teamCramPigs.get(0).getHealth(), teamCramPigs.get(1).getHealth(), teamCramPigs.get(2).getHealth());
+            sb.removePlayerTeam(tNeverCram);
+
+            // Team collisionRule=never with 1 pig on never team + 2 unteamed pigs:
+            pushClear(world);
+            tNeverCram = sb.addPlayerTeam("cram_never");
+            tNeverCram.setCollisionRule(net.minecraft.world.scores.Team.CollisionRule.NEVER);
+            var tn0 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 873, nextUuid++);
+            sb.addPlayerToTeam(tn0.getScoreboardName(), tNeverCram);
+            var tu1 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 874, nextUuid++);
+            var tu2 = pushSpawn(world, EntityTypes.PIG, 8.5, 100.0, 8.5, false, true, false, false, 875, nextUuid++);
+            for (int t = 0; t < 40; t++) world.tick(() -> true);
+            dump.printf("cram_edge team_never_mixed neverHp=%.1f u1Hp=%.1f u2Hp=%.1f%n",
+                tn0.getHealth(), tu1.getHealth(), tu2.getHealth());
+            sb.removePlayerTeam(tNeverCram);
+
+            // 9. Team collision rules matrix (always, never, pushOtherTeams, pushOwnTeam, none).
+            world.getGameRules().set(GameRules.MAX_ENTITY_CRAMMING, 24, server);
+            pushFloor(world, false);
+            var tAlways1 = sb.addPlayerTeam("t_always1");
+            tAlways1.setCollisionRule(net.minecraft.world.scores.Team.CollisionRule.ALWAYS);
+            var tAlways2 = sb.addPlayerTeam("t_always2");
+            tAlways2.setCollisionRule(net.minecraft.world.scores.Team.CollisionRule.ALWAYS);
+            var tNever1 = sb.addPlayerTeam("t_never1");
+            tNever1.setCollisionRule(net.minecraft.world.scores.Team.CollisionRule.NEVER);
+            var tNever2 = sb.addPlayerTeam("t_never2");
+            tNever2.setCollisionRule(net.minecraft.world.scores.Team.CollisionRule.NEVER);
+            var tOther1 = sb.addPlayerTeam("t_other1");
+            tOther1.setCollisionRule(net.minecraft.world.scores.Team.CollisionRule.PUSH_OTHER_TEAMS);
+            var tOther2 = sb.addPlayerTeam("t_other2");
+            tOther2.setCollisionRule(net.minecraft.world.scores.Team.CollisionRule.PUSH_OTHER_TEAMS);
+            var tOwn1 = sb.addPlayerTeam("t_own1");
+            tOwn1.setCollisionRule(net.minecraft.world.scores.Team.CollisionRule.PUSH_OWN_TEAM);
+            var tOwn2 = sb.addPlayerTeam("t_own2");
+            tOwn2.setCollisionRule(net.minecraft.world.scores.Team.CollisionRule.PUSH_OWN_TEAM);
+
+            var teamMap = new java.util.LinkedHashMap<String, net.minecraft.world.scores.PlayerTeam>();
+            teamMap.put("none", null);
+            teamMap.put("always1", tAlways1);
+            teamMap.put("always2", tAlways2);
+            teamMap.put("never1", tNever1);
+            teamMap.put("never2", tNever2);
+            teamMap.put("other1", tOther1);
+            teamMap.put("other2", tOther2);
+            teamMap.put("own1", tOwn1);
+            teamMap.put("own2", tOwn2);
+
+            String[][] teamPairs = {
+                {"none", "none"},
+                {"none", "always1"}, {"none", "never1"}, {"none", "other1"}, {"none", "own1"},
+                {"always1", "always1"}, {"always1", "always2"},
+                {"never1", "never1"}, {"never1", "never2"},
+                {"other1", "other1"}, {"other1", "other2"},
+                {"own1", "own1"}, {"own1", "own2"},
+                {"always1", "never1"}, {"always1", "other1"}, {"always1", "own1"},
+                {"never1", "other1"}, {"never1", "own1"},
+                {"other1", "own1"},
+            };
+            for (var pair : teamPairs) {
+                pushClear(world);
+                var a = pushSpawn(world, EntityTypes.PIG, 8.0, 100.0, 8.0, false, true, false, false, 901, nextUuid++);
+                var b = pushSpawn(world, EntityTypes.PIG, 8.2, 100.0, 8.0, false, true, false, false, 902, nextUuid++);
+                if (teamMap.get(pair[0]) != null) sb.addPlayerToTeam(a.getScoreboardName(), teamMap.get(pair[0]));
+                if (teamMap.get(pair[1]) != null) sb.addPlayerToTeam(b.getScoreboardName(), teamMap.get(pair[1]));
+                world.tick(() -> true);
+                world.tick(() -> true);
+                dump.printf("team %s %s aVel=%s bVel=%s aPos=%s bPos=%s%n",
+                    pair[0], pair[1],
+                    vec12(a.getDeltaMovement()), vec12(b.getDeltaMovement()),
+                    vec12(a.position()), vec12(b.position()));
+            }
+
+            // Team collision rules with player and vehicles:
+            for (var ruleName : List.of("never1", "other1", "own1")) {
+                pushClear(world);
+                sb.addPlayerToTeam(player.getScoreboardName(), teamMap.get(ruleName));
+                player.setPos(8.0, 100.0, 8.0);
+                player.setDeltaMovement(Vec3.ZERO);
+                var mSame = pushSpawn(world, EntityTypes.PIG, 8.2, 100.0, 8.0, false, true, false, false, 950, nextUuid++);
+                sb.addPlayerToTeam(mSame.getScoreboardName(), teamMap.get(ruleName));
+                world.tick(() -> true);
+                player.doTick();
+                dump.printf("team_player same %s pVel=%s mVel=%s%n", ruleName, vec12(player.getDeltaMovement()), vec12(mSame.getDeltaMovement()));
+                pushClear(world);
+                player.setPos(8.0, 100.0, 8.0);
+                player.setDeltaMovement(Vec3.ZERO);
+                var mDiff = pushSpawn(world, EntityTypes.PIG, 8.2, 100.0, 8.0, false, true, false, false, 951, nextUuid++);
+                world.tick(() -> true);
+                player.doTick();
+                dump.printf("team_player diff %s pVel=%s mVel=%s%n", ruleName, vec12(player.getDeltaMovement()), vec12(mDiff.getDeltaMovement()));
+                sb.removePlayerFromTeam(player.getScoreboardName(), teamMap.get(ruleName));
+            }
+            player.setPos(2.0, 100.0, 2.0);
+
+            // Team never / other / own vs full boat and minecart:
+            for (var entry : List.of(
+                    java.util.Map.entry("never", tNever1),
+                    java.util.Map.entry("other", tOther1),
+                    java.util.Map.entry("own", tOwn1))) {
+                pushClear(world);
+                var b = EntityTypes.OAK_CHEST_BOAT.create(world, EntitySpawnReason.COMMAND);
+                b.setUUID(new UUID(0, nextUuid++));
+                b.setPos(8.0, 100.0, 8.0);
+                world.addFreshEntity(b);
+                var rp = pushSpawn(world, EntityTypes.PIG, 8.0, 100.0, 8.0, false, true, false, false, 960, nextUuid++);
+                rp.startRiding(b, true, false);
+                var mTeam = pushSpawn(world, EntityTypes.PIG, 8.6, 100.0, 8.0, false, true, false, false, 961, nextUuid++);
+                sb.addPlayerToTeam(mTeam.getScoreboardName(), entry.getValue());
+                world.tick(() -> true);
+                world.tick(() -> true);
+                dump.printf("team_vehicle boat_%s vVel=%s mVel=%s%n",
+                    entry.getKey(), vec12(b.getDeltaMovement()), vec12(mTeam.getDeltaMovement()));
+
+                pushClear(world);
+                var c = EntityTypes.CHEST_MINECART.create(world, EntitySpawnReason.COMMAND);
+                c.setUUID(new UUID(0, nextUuid++));
+                c.setPos(8.5, 100.0, 8.5);
+                world.addFreshEntity(c);
+                mTeam = pushSpawn(world, EntityTypes.PIG, 8.8, 100.0, 8.5, false, true, false, false, 962, nextUuid++);
+                sb.addPlayerToTeam(mTeam.getScoreboardName(), entry.getValue());
+                world.tick(() -> true);
+                world.tick(() -> true);
+                dump.printf("team_vehicle cart_%s vVel=%s mVel=%s%n",
+                    entry.getKey(), vec12(c.getDeltaMovement()), vec12(mTeam.getDeltaMovement()));
+            }
+
+            // 10. Large-entity prefilter margins: tall giant (downward) and wide ghast (horizontal).
+            for (double py : new double[] {103.0, 104.5, 106.0, 110.0}) {
+                pushClear(world);
+                var giant = pushSpawn(world, EntityTypes.GIANT, 8.5, 100.0, 8.5, true, true, false, true, 970, nextUuid++);
+                var gp = pushSpawn(world, EntityTypes.PIG, 8.9, py, 8.5, false, true, false, true, 971, nextUuid++);
+                world.tickNonPassenger(gp);
+                dump.printf("margin giant_pig y=%.1f pig=%s giant=%s%n", py, vec12(gp.getDeltaMovement()), vec12(giant.getDeltaMovement()));
+                gp.setPos(8.9, py, 8.5);
+                gp.setDeltaMovement(Vec3.ZERO);
+                giant.setDeltaMovement(Vec3.ZERO);
+                world.tickNonPassenger(giant);
+                dump.printf("margin giant_turn y=%.1f pig=%s giant=%s%n", py, vec12(gp.getDeltaMovement()), vec12(giant.getDeltaMovement()));
+            }
+            pushClear(world);
+            var giantPlayer = pushSpawn(world, EntityTypes.GIANT, 8.5, 100.0, 8.5, false, true, false, true, 972, nextUuid++);
+            player.setPos(8.9, 106.0, 8.5);
+            player.setDeltaMovement(Vec3.ZERO);
+            world.tickNonPassenger(giantPlayer);
+            dump.printf("margin giant_player_mob giant=%s player=%s%n", vec12(giantPlayer.getDeltaMovement()), vec12(player.getDeltaMovement()));
+            giantPlayer.setDeltaMovement(Vec3.ZERO);
+            giantPlayer.setPos(8.5, 100.0, 8.5);
+            player.setDeltaMovement(Vec3.ZERO);
+            player.setPos(8.9, 106.0, 8.5);
+            player.doTick();
+            dump.printf("margin giant_player_turn giant=%s player=%s%n", vec12(giantPlayer.getDeltaMovement()), vec12(player.getDeltaMovement()));
+            player.setPos(2.0, 100.0, 2.0);
+
+            for (double dx : new double[] {1.2, 2.3}) {
+                pushClear(world);
+                pushSpawn(world, EntityTypes.GHAST, 8.5, 100.0, 8.5, true, true, false, true, 973, nextUuid++);
+                var gp = pushSpawn(world, EntityTypes.PIG, 8.5 + dx, 101.0, 8.5, false, true, false, true, 974, nextUuid++);
+                world.tickNonPassenger(gp);
+                dump.printf("margin ghast_pig dx=%.1f pig=%s%n", dx, vec12(gp.getDeltaMovement()));
+            }
+
+            server.getPlayerList().remove(player);
+        }
+    }
 
     static void portalBlocks(ServerLevel world) throws Exception {
         var server = world.getServer();
@@ -367,6 +1722,109 @@ public final class MobProbe {
         }
     }
 
+    static void placementClicks(ServerLevel world) throws Exception {
+        forceArea(world, 0);
+        var p = anchor(world, 1, 8.5, 80, 5.5, false);
+        var listener = new CombatClient() {
+            @Override public void send(net.minecraft.network.protocol.Packet<?> packet,
+                    io.netty.channel.ChannelFutureListener listener, boolean flush) {
+                if (packet instanceof ClientboundSoundPacket sound &&
+                        sound.getSound().value().location().getPath().equals("item.bucket.empty_powder_snow"))
+                    dump.printf("pitch %s%n", sound.getPitch());
+            }
+        }.join(world, "Listener");
+        listener.setPos(8.5, 80, 4.5);
+        var pos = new BlockPos(8, 80, 8);
+        var hand = InteractionHand.MAIN_HAND;
+        for (var item : BuiltInRegistries.ITEM) {
+            var name = BuiltInRegistries.ITEM.getKey(item).getPath();
+            boolean shelf = name.endsWith("_shelf");
+            if (!shelf && item != Items.LIGHT && item != Items.VAULT && item != Items.POWDER_SNOW_BUCKET) continue;
+            for (var face : net.minecraft.core.Direction.values()) {
+                if (shelf != face.getAxis().isHorizontal() || !shelf && face != net.minecraft.core.Direction.UP) continue;
+                var base = pos.relative(face.getOpposite());
+                world.setBlockAndUpdate(base, Blocks.STONE.defaultBlockState());
+                for (int yaw = 0; yaw < (shelf ? 360 : 1); yaw += 45) {
+                    world.setBlockAndUpdate(pos, (item == Items.LIGHT ? Blocks.WATER : Blocks.AIR).defaultBlockState());
+                    p.setYRot(yaw);
+                    p.setItemInHand(hand, new ItemStack(item));
+                    var hit = new net.minecraft.world.phys.BlockHitResult(Vec3.atCenterOf(base), face, base, false);
+                    p.gameMode.useItemOn(p, world, p.getItemInHand(hand), hand, hit);
+                    dump.printf("place %s %d %d %d%n", name, face.ordinal(), yaw, Block.getId(world.getBlockState(pos)));
+                    if (item == Items.VAULT) dump.println("vault " + world.getBlockEntity(pos).saveWithoutMetadata(world.registryAccess()));
+                }
+                world.setBlockAndUpdate(base, Blocks.AIR.defaultBlockState());
+                world.setBlockAndUpdate(pos, Blocks.AIR.defaultBlockState());
+            }
+        }
+        world.getServer().getPlayerList().remove(listener);
+    }
+
+    static void eggUse(ServerLevel world) throws Exception {
+        forceArea(world, 0);
+        var p = anchor(world, 1, 8.5, 82, 8.5, false);
+        p.setGameMode(GameType.SURVIVAL);
+        p.setXRot(90);
+        var hand = InteractionHand.MAIN_HAND;
+        var pos = new BlockPos(8, 80, 8);
+        var area = new net.minecraft.world.phys.AABB(pos).inflate(10);
+        var hit = new net.minecraft.world.phys.BlockHitResult(Vec3.atCenterOf(pos), net.minecraft.core.Direction.UP, pos, false);
+        for (var difficulty : List.of(Difficulty.PEACEFUL, Difficulty.NORMAL)) {
+            world.getServer().setDifficulty(difficulty, true);
+            for (var item : BuiltInRegistries.ITEM) {
+                var name = BuiltInRegistries.ITEM.getKey(item).getPath();
+                if (!name.endsWith("_spawn_egg")) continue;
+                var type = BuiltInRegistries.ENTITY_TYPE.getOptional(net.minecraft.resources.Identifier.withDefaultNamespace(
+                    name.substring(0, name.length() - "_spawn_egg".length()))).orElseThrow();
+                dump.printf("%s %s", difficulty.name(), name);
+                for (String mode : List.of("block", "water", "parent", "dispenser")) {
+                    p.setPos(8.5, 82, 8.5);
+                    p.setXRot(90);
+                    world.setBlockAndUpdate(pos, (mode.equals("water") ? Blocks.WATER : Blocks.STONE).defaultBlockState());
+                    var held = new ItemStack(item, 2);
+                    p.setItemInHand(hand, held);
+                    switch (mode) {
+                        case "block" -> p.gameMode.useItemOn(p, world, held, hand, hit);
+                        case "water" -> p.gameMode.useItem(p, world, held, hand);
+                        case "parent" -> {
+                            world.getServer().setDifficulty(Difficulty.NORMAL, true);
+                            var mob = placeMob(world, (Mob)type.create(world, EntitySpawnReason.COMMAND), 8.5, 81, 8.5);
+                            mob.finalizeSpawn(world, world.getCurrentDifficultyAt(pos), EntitySpawnReason.COMMAND, null);
+                            world.getServer().setDifficulty(difficulty, true);
+                            p.interactOn(mob, hand, Vec3.ZERO);
+                            p.stopRiding();
+                            if (p.containerMenu != p.inventoryMenu) p.closeContainer();
+                        }
+                        case "dispenser" -> {
+                            var state = Blocks.DISPENSER.defaultBlockState();
+                            world.setBlockAndUpdate(pos, state);
+                            var box = (net.minecraft.world.Container)world.getBlockEntity(pos);
+                            box.setItem(0, held.copy());
+                            state.tick(world, pos, world.getRandom());
+                            held = box.getItem(0);
+                            box.clearContent();
+                        }
+                    }
+                    dump.printf(" %d", held.getCount());
+                    world.getEntities(p, area, e -> true).forEach(e -> e.discard());
+                }
+                dump.println();
+            }
+        }
+        for (int x = 3; x <= 13; x++) for (int z = 3; z <= 13; z++)
+            world.setBlockAndUpdate(new BlockPos(x, 80, z), Blocks.STONE.defaultBlockState());
+        p.setPos(8.5, 81, 6);
+        p.setItemInHand(hand, new ItemStack(Items.BEEF, 2));
+        for (int x : List.of(8, 9)) {
+            var wolf = placeMob(world, EntityTypes.WOLF.create(world, EntitySpawnReason.COMMAND), x, 81, 8);
+            p.interactOn(wolf, hand, Vec3.ZERO);
+            dump.printf("feed %d %b%n", p.getItemInHand(hand).getCount(), wolf.isInLove());
+        }
+        tickN(world, 150);
+        for (var wolf : world.getEntitiesOfClass(net.minecraft.world.entity.animal.wolf.Wolf.class, area))
+            dump.printf("wolf %b %b%n", wolf.isBaby(), wolf.isTame());
+    }
+
     static void utility(ServerLevel world, boolean spawners) throws Exception {
         forceArea(world, 0);
         var p = anchor(world, 1, 8.5, 82, 8.5, false);
@@ -584,7 +2042,7 @@ public final class MobProbe {
                 "execute in the_nether run fill 1 100 1 1 102 2 nether_portal[axis=z]"))
             server.getCommands().performPrefixedCommand(source, command);
         for (String kind : List.of("pig {NoAI:1b}", "item {Item:{id:stone,count:1}}", "experience_orb {}",
-                "oak_boat {}", "minecart {}", "arrow {}", "snowball {}", "ender_pearl {}",
+                "oak_boat {}", "minecart {}", "arrow {}", "snowball {}", "ender_pearl {}", "shulker_bullet {}",
                 "falling_block {BlockState:\"minecraft:sand\",Time:1}", "tnt {}",
                 "cow {NoAI:1b,Passengers:[{id:pig,NoAI:1b}]}")) {
             String[] parts = kind.split(" ", 2);
@@ -819,11 +2277,11 @@ public final class MobProbe {
             Bootstrap.bootStrap();
             var storage = LevelStorageSource.createDefault(Path.of("worlds")).createAccess("mobs");
             var packs = ServerPacksSource.createPackRepository(storage);
-            boolean live = List.of("wither", "paintings", "utility", "egg-spawners", "rabbit-gardens", "rabbits", "rabbit-spawns", "bat-dark", "bat-floor", "bat-night3", "bats", "bat-flight", "bat-spawns", "residency", "leash-long", "portal-review", "portal-blocks", "portal-spawns", "portals", "hearts", "trader-spawns", "village-mobs", "special", "phantoms", "illagers", "patrols", "tamePack", "skelFamily", "catPlots", "companionBehaviour", "companionDetails", "companion-spawns", "companions", "farm-animals", "farm-spawns", "effects", "effects-reactions", "copper", "copper-reach", "aquatic", "aquatic-reload", "water-spawns", "bee-spawns", "bees", "bee-farms", "natural", "slimes", "suffocation", "peaceful", "path", "stray-conversion", "frostbite", "zombie-variants", "variant-spawns", "variant-groups", "winter-data",
-                "winter-review", "villager-restock", "village", "trade-progress", "trades", "trade-rebalance", "trade-maps", "trade-normal", "trade-repeat", "village-work").contains(args[0]);
+            boolean live = WildlifeProbe.MODES.contains(args[0]) || List.of("script", "push", "guardian-boxed", "guardian-review", "guardians", "guardian-spawns", "wither-fight", "wither", "paintings", "placement-clicks", "egg-use", "utility", "egg-spawners", "rabbit-gardens", "rabbits", "rabbit-spawns", "wildlife-spawns", "bat-dark", "bat-floor", "bat-night3", "bats", "bat-flight", "bat-spawns", "residency", "leash-long", "portal-review", "portal-blocks", "portal-spawns", "portals", "hearts", "trader-spawns", "village-mobs", "special", "phantoms", "illagers", "patrols", "tamePack", "skelFamily", "catPlots", "companionBehaviour", "companionDetails", "companion-spawns", "companions", "farm-animals", "farm-spawns", "effects", "effects-reactions", "copper", "copper-reach", "aquatic", "aquatic-reload", "water-spawns", "bee-spawns", "bees", "bee-farms", "natural", "slimes", "suffocation", "peaceful", "path", "stray-conversion", "zombie-doors", "mob-pickup", "creeper-drops", "frostbite", "zombie-variants", "variant-spawns", "variant-groups", "swimming", "winter-data",
+                "bee-routes", "wolf-hunts", "noai-motion", "chase", "shulkers", "horse-turns", "rider-physics", "noai-push", "winter-review", "villager-restock", "village", "trade-progress", "trades", "trade-rebalance", "trade-maps", "trade-normal", "trade-repeat", "village-work").contains(args[0]);
             boolean netherMobs = args[0].equals("nether-mobs");
             boolean netherRules = args[0].equals("rules") && args.length > 1 && args[1].equals("nether");
-            boolean fixture = live || netherMobs || List.of("rules", "ghast", "strider").contains(args[0]);
+            boolean fixture = live || netherMobs || List.of("rules", "ghast", "strider", "falls", "falls-pack").contains(args[0]);
             boolean real = fixture || args[0].equals("normal") || args[0].equals("survey");
             repeatMaps = args[0].equals("trade-repeat");
             boolean normalMaps = repeatMaps || args[0].equals("trade-normal");
@@ -840,8 +2298,18 @@ public final class MobProbe {
             try (var file = new PrintWriter(Files.newBufferedWriter(Path.of(args[0].equals("aquatic-reload") ? "reload.txt" : "mobs.txt")))) {
                 dump = file;
                 switch (args[0]) {
+                    case "shulkers" -> ShellProbe.run(server.overworld());
+                    case "script" -> StandProbe.run(server.overworld(), List.of(args).subList(1, args.length));
+                    case "push" -> push(server.overworld());
+                    case "chase" -> chase(server.overworld());
+                    case "noai-motion" -> noAiMotion(server.overworld());
+                    case "horse-turns" -> horseTurns(server.overworld());
+                    case "rider-physics" -> riderPhysics(server.overworld());
+                    case "noai-push" -> noAiPush(server.overworld());
                     case "paintings" -> paintings(server.overworld());
                     case "portal-blocks" -> portalBlocks(server.overworld());
+                    case "placement-clicks" -> placementClicks(server.overworld());
+                    case "egg-use" -> eggUse(server.overworld());
                     case "utility", "egg-spawners" -> utility(server.overworld(), args[0].equals("egg-spawners"));
                     case "portal-spawns" -> portalSpawns(server.overworld());
                     case "portals" -> portals(server.overworld());
@@ -849,6 +2317,10 @@ public final class MobProbe {
                     case "leash-long" -> leashLong(server.overworld());
                     case "residency" -> residency(server.overworld());
                     case "boats" -> boats(server.overworld());
+                    case "guardian-boxed" -> guardianBoxed(server.overworld());
+                    case "guardian-review" -> guardianReview(server.overworld());
+                    case "guardians" -> guardians(server.overworld());
+                    case "guardian-spawns" -> guardianSpawns(server.overworld());
                     case "water-spawns" -> waterSpawns(server.overworld());
                     case "aquatic" -> aquatic(server.overworld());
                     case "aquatic-reload" -> aquaticReload(server.overworld());
@@ -859,11 +2331,19 @@ public final class MobProbe {
                     case "jockeys" -> jockeys(server.overworld());
                     case "projectiles" -> projectiles(server.overworld());
                     case "combat" -> combat(server.overworld());
+                    case "weapons" -> weapons(server.overworld());
+                    case "grudges" -> grudges(server.overworld());
                     case "effects" -> effects(server.overworld());
                     case "effects-reactions" -> effectReactions(server.overworld());
+                    case "tuning" -> tuning(server.overworld());
                     case "attributes" -> attributes(server.overworld());
                     case "damage" -> damage(server.overworld());
+                    case "falls", "falls-pack" -> falls(server.overworld());
                     case "bee-spawns" -> nestSpawns(server.overworld());
+                    case "wither-fight" -> {
+                        if (args.length > 1 && args[1].equals("outcomes")) WitherProbe.outcomes(server.overworld());
+                        else WitherProbe.record(server.overworld());
+                    }
                     case "wither" -> wither(server.overworld());
                     case "copper" -> copper(server.overworld());
                     case "copper-reach" -> copperReach(server.overworld());
@@ -873,6 +2353,10 @@ public final class MobProbe {
                     case "hearts" -> hearts(server.overworld());
                     case "special", "phantoms" -> special(server.overworld(), args[0].equals("phantoms"));
                     case "bee-farms" -> beeFarms(server.overworld());
+                    case "first-bees" -> firstBees(server.overworld());
+                    case "bee-stings" -> beeStings(server.overworld());
+                    case "bee-routes" -> beeRoutes(server.overworld());
+                    case "wolf-hunts" -> wolfHunts(server.overworld());
                     case "flat" -> flat(server.overworld(), args);
                     case "normal" -> normal(server.overworld(), args);
                     case "survey" -> survey(server.overworld(), args);
@@ -884,7 +2368,10 @@ public final class MobProbe {
                     }
                     case "rabbits" -> rabbits(server.overworld());
                     case "rabbit-gardens" -> gardens(server.overworld(), args);
-                    case "rabbit-spawns" -> rabbitSpawns(server.overworld());
+                    case "rabbit-spawns" -> groups(server.overworld(), EntityTypes.RABBIT,
+                        List.of(Blocks.SAND, Blocks.GRASS_BLOCK, Blocks.SNOW_BLOCK, Blocks.STONE),
+                        tag -> "" + tag.getIntOr("RabbitType", -1));
+                    case "wildlife-spawns" -> wildlifeSpawns(server.overworld());
                     case "bat-spawns" -> batSpawns(server.overworld());
                     case "bats" -> bats(server.overworld());
                     case "bat-flight" -> batFlight(server.overworld());
@@ -910,10 +2397,14 @@ public final class MobProbe {
                     case "companionBehaviour" -> companionBehaviour(server.overworld());
                     case "companionDetails" -> companionDetails(server.overworld());
                     case "zombie-variants" -> zombieVariants(server.overworld());
+                    case "swimming" -> swimming(server.overworld());
                     case "variant-groups" -> variantGroups(server.overworld());
                     case "illagers" -> illagers(server.overworld());
                     case "patrols" -> patrols(server.overworld());
                     case "stray-conversion" -> strayConversion(server.overworld());
+                    case "zombie-doors" -> zombieDoors(server.overworld());
+                    case "mob-pickup" -> mobPickup(server.overworld());
+                    case "creeper-drops" -> creeperDrops(server.overworld());
                     case "frostbite" -> frostbite(server.overworld());
                     case "winter-data" -> winterData(server.overworld());
                     case "winter-review" -> winterReview(server.overworld());
@@ -924,7 +2415,7 @@ public final class MobProbe {
                     case "village" -> village(server.overworld());
                     case "trades", "trade-rebalance", "trade-maps", "trade-normal", "trade-repeat" -> trades(server.overworld(), mapsEnabled);
                     case "villager-restock" -> villagerRestock(server.overworld());
-                    default -> throw new IllegalArgumentException(args[0]);
+                    default -> WildlifeProbe.run(server.overworld(), args[0]);
                 }
             }
             server.close();
@@ -936,6 +2427,13 @@ public final class MobProbe {
     }
 
     static boolean mapsEnabled, repeatMaps, rebalance;
+    /** Moves a ridden mob on the server, as the rider's client would. */
+    static boolean steered;
+
+    static boolean biomeHasWrecks() {
+        var biome = System.getenv("MOB_PROBE_BIOME");
+        return biome != null && biome.endsWith("ocean");
+    }
 
     static GameTestServer probeServer(LevelStorageSource.LevelStorageAccess storage, PackRepository packs, long seed, boolean flat) throws Exception {
         var configData = WorldDataConfiguration.DEFAULT;
@@ -955,8 +2453,14 @@ public final class MobProbe {
                 var holder = registries.lookupOrThrow(Registries.BIOME)
                     .getOrThrow(ResourceKey.create(Registries.BIOME, Identifier.parse(biome)));
                 var settings = ((FlatLevelSource) dimensions.overworld()).settings();
+                // An ocean keeps the structures a dolphin leads to.
+                var wrecks = registries.lookupOrThrow(Registries.STRUCTURE_SET);
+                Optional<net.minecraft.core.HolderSet<net.minecraft.world.level.levelgen.structure.StructureSet>> structures =
+                    biome.endsWith("ocean") ? Optional.of(net.minecraft.core.HolderSet.direct(
+                        wrecks.getOrThrow(net.minecraft.world.level.levelgen.structure.BuiltinStructureSets.SHIPWRECKS),
+                        wrecks.getOrThrow(net.minecraft.world.level.levelgen.structure.BuiltinStructureSets.OCEAN_RUINS))) : Optional.empty();
                 var generator = new FlatLevelSource(settings.withBiomeAndLayers(
-                    settings.getLayersInfo(), Optional.empty(), holder));
+                    settings.getLayersInfo(), structures, holder));
                 dimensions = dimensions.replaceOverworldGenerator(registries, generator);
             }
             var baked = dimensions.bake(context.datapackDimensions().lookupOrThrow(Registries.LEVEL_STEM));
@@ -965,7 +2469,7 @@ public final class MobProbe {
             var data = new PrimaryLevelData(settings, baked.specialWorldProperty(), com.mojang.serialization.Lifecycle.stable());
             // Skip spawn preparation so every requested chunk is still a protochunk.
             data.setInitialized(true);
-            var options = new WorldOptions(seed, mapsEnabled, false);
+            var options = new WorldOptions(seed, mapsEnabled || biomeHasWrecks(), false);
             var generation = new WorldGenSettings(options, dimensions);
             return new WorldLoader.DataLoadOutput<>(new WorldDataAndGenSettings(data, generation), baked.dimensionsRegistryAccess());
         }, WorldStem::new, Util.backgroundExecutor(), executor)).get();
@@ -1047,7 +2551,9 @@ public final class MobProbe {
 
         ServerPlayer join(ServerLevel level, GameProfile profile) {
             var server = level.getServer();
-            var player = new ServerPlayer(server, level, profile, ClientInformation.createDefault());
+            var player = new ServerPlayer(server, level, profile, ClientInformation.createDefault()) {
+                @Override public boolean isClientAuthoritative() { return !steered; }
+            };
             server.getPlayerList().placeNewPlayer(this, player, CommonListenerCookie.createInitial(profile, false));
             player.setGameMode(GameType.SURVIVAL);
             player.connection.handleAcceptPlayerLoad(new ServerboundPlayerLoadedPacket());
@@ -1496,6 +3002,97 @@ public final class MobProbe {
     }
 
     // Record command creation before random spawn bonuses or equipment modifiers.
+    /** One controlled move per measurement, with no random movement goals. */
+    static void tuning(ServerLevel world) throws Exception {
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, world.getServer());
+        forceArea(world, 0);
+        pushFloor(world, false);
+        var pig = pushSpawn(world, EntityTypes.PIG, 8.5, 100, 8.5, false, false, false, false, 1, 1);
+        var goals = Mob.class.getDeclaredField("goalSelector");
+        goals.setAccessible(true);
+        var selector = (net.minecraft.world.entity.ai.goal.GoalSelector) goals.get(pig);
+        var player = new CombatClient().join(world, "Alice");
+        player.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(Items.CARROT));
+        // Pigs have separate goals for food and for the steering item.
+        var tempt = selector.getAvailableGoals().stream().map(g -> g.getGoal())
+            .filter(g -> g instanceof net.minecraft.world.entity.ai.goal.TemptGoal).toList();
+        for (double range : new double[]{3, 12}) {
+            pig.getAttribute(Attributes.TEMPT_RANGE).setBaseValue(range);
+            for (double offset : new double[]{-0.25, 0, 0.25}) {
+                player.setPos(8.5 + range + offset, 100, 8.5);
+                dump.println("tempt " + range + " " + (range + offset) + " " + tempt.stream().anyMatch(g -> g.canUse()));
+            }
+        }
+        // Use a target goal with a guaranteed check to isolate the follow
+        // distance from random search delays and the pig's food goals.
+        for (double range : new double[]{3, 12, 20}) {
+            pig.getAttribute(Attributes.FOLLOW_RANGE).setBaseValue(range);
+            var follow = new net.minecraft.world.entity.ai.goal.target.NearestAttackableTargetGoal<>(
+                pig, net.minecraft.world.entity.player.Player.class, 1, false, false, null);
+            for (double offset : new double[]{-0.25, 0, 0.25}) {
+                player.setPos(8.5 + range + offset, 100, 8.5);
+                dump.println("follow " + range + " " + (range + offset) + " " + follow.canUse());
+            }
+        }
+        world.getServer().getPlayerList().remove(player);
+        selector.removeAllGoals(g -> true);
+        for (double scale : new double[]{0.25, 1.5, 2, 1}) {
+            pig.getAttribute(Attributes.SCALE).setBaseValue(scale);
+            pig.refreshDimensions();
+            dump.println("scale " + scale + " " + pig.getBbWidth() + " " + pig.getBbHeight() + " " + pig.getEyeHeight());
+        }
+        for (double gravity : new double[]{0, -0.1, 0.3, 0.08}) {
+            pig.getAttribute(Attributes.GRAVITY).setBaseValue(gravity);
+            pig.setPos(8.5, 104, 8.5);
+            pig.setOnGround(false);
+            pig.setDeltaMovement(Vec3.ZERO);
+            pig.travel(Vec3.ZERO);
+            dump.println("gravity " + gravity + " " + pig.getDeltaMovement().y);
+        }
+        var jump = net.minecraft.world.entity.LivingEntity.class.getDeclaredMethod("jumpFromGround");
+        jump.setAccessible(true);
+        for (double strength : new double[]{0, 0.2, 0.7, 1.2}) {
+            pig.getAttribute(Attributes.JUMP_STRENGTH).setBaseValue(strength);
+            pig.setPos(8.5, 100, 8.5);
+            pig.setOnGround(true);
+            pig.setDeltaMovement(Vec3.ZERO);
+            jump.invoke(pig);
+            dump.println("jump " + strength + " " + pig.getDeltaMovement().y);
+        }
+        var edge = new BlockPos(9, 100, 8);
+        world.setBlock(edge, Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+        for (double step : new double[]{0, 0.75, 1, 1.5}) {
+            pig.getAttribute(Attributes.STEP_HEIGHT).setBaseValue(step);
+            pig.setPos(8.5, 100, 8.5);
+            pig.setOnGround(true);
+            pig.setDeltaMovement(0.4, 0, 0);
+            pig.travel(Vec3.ZERO);
+            dump.println("step " + step + " " + pig.getX() + " " + pig.getY());
+        }
+        for (int x = 7; x <= 10; x++) for (int z = 7; z <= 10; z++)
+            world.setBlock(new BlockPos(x, 100, z), Blocks.WATER.defaultBlockState(), Block.UPDATE_CLIENTS);
+        for (boolean ground : List.of(true, false)) {
+            for (double efficiency : new double[]{0, 0.5, 1}) {
+                pig.getAttribute(Attributes.WATER_MOVEMENT_EFFICIENCY).setBaseValue(efficiency);
+                pig.setPos(8.5, 100, 8.5);
+                pig.setDeltaMovement(Vec3.ZERO);
+                pig.tick();
+                pig.setPos(8.5, 100, 8.5);
+                pig.setOnGround(ground);
+                pig.setDeltaMovement(0.25, 0, 0);
+                pig.travel(Vec3.ZERO);
+                double coast = pig.getDeltaMovement().x;
+                pig.setPos(8.5, 100, 8.5);
+                pig.setOnGround(ground);
+                pig.setYRot(0);
+                pig.setSpeed(0.25f);
+                pig.setDeltaMovement(Vec3.ZERO);
+                pig.travel(new Vec3(0, 0, 0.25));
+                dump.println("water " + efficiency + " " + ground + " " + coast + " " + (pig.getZ() - 8.5));
+            }
+        }
+    }
+
     static void attributes(ServerLevel world) {
         var attributes = BuiltInRegistries.ATTRIBUTE.listElements().toList();
         for (var type : BuiltInRegistries.ENTITY_TYPE) {
@@ -1508,6 +3105,37 @@ public final class MobProbe {
             }
             dump.println();
         }
+    }
+
+    static void falls(ServerLevel world) throws Exception {
+        forceArea(world, 0);
+        var server = world.getServer();
+        var src = server.createCommandSourceStack().withSuppressedOutput();
+        var player = new CombatClient().join(world, "Alice");
+        player.setPos(8, 100, 4);
+        for (var type : List.of(EntityTypes.IRON_GOLEM, EntityTypes.CHICKEN, EntityTypes.CAT,
+                EntityTypes.VEX, EntityTypes.PIG, EntityTypes.PLAYER)) {
+            var id = BuiltInRegistries.ENTITY_TYPE.getKey(type).getPath();
+            LivingEntity target = type == EntityTypes.PLAYER ? player
+                : placeMob(world, (Mob)type.create(world, EntitySpawnReason.COMMAND), 8, 100, 6);
+            for (var source : List.of("fall", "stalagmite", "ender_pearl", "generic", "landing")) {
+                target.damageCooldownTime = 0;
+                target.setHealth(target.getMaxHealth());
+                if (source.equals("landing")) {
+                    target.causeFallDamage(5., 1.f, world.damageSources().fall());
+                } else {
+                    server.getCommands().performPrefixedCommand(src, "damage @e[type=" + id + ",limit=1] 2 " + source);
+                }
+                dump.println(id + " " + source + " " + target.getHealth());
+            }
+            if (target != player) target.discard();
+        }
+        server.getCommands().performPrefixedCommand(src, "summon item 8 100 6 {Item:{id:diamond,count:1}}");
+        var item = world.getEntities(player, new net.minecraft.world.phys.AABB(7, 99, 5, 9, 101, 7))
+            .stream().filter(e -> e instanceof net.minecraft.world.entity.item.ItemEntity).findFirst().orElseThrow();
+        server.getCommands().performPrefixedCommand(src, "damage @e[type=item,limit=1] 5 fall");
+        dump.println("item fall " + item.isAlive());
+        server.getPlayerList().remove(player);
     }
 
     static void damage(ServerLevel world) throws Exception {
@@ -1611,6 +3239,229 @@ public final class MobProbe {
             server.getPlayerList().remove(player);
         }
         server.getPlayerList().remove(attacker);
+    }
+
+    static void weapons(ServerLevel world) throws Exception {
+        var server = world.getServer();
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, server);
+        server.setDifficulty(Difficulty.NORMAL, true);
+        forceArea(world, 0);
+        // Zombies would catch fire by day.
+        cmd(world, "time set midnight");
+        var client = new CombatClient();
+        var player = client.join(world, "Target");
+        player.getAttribute(Attributes.MAX_HEALTH).setBaseValue(100);
+        player.setNoGravity(true);
+        var enchants = world.registryAccess().lookupOrThrow(Registries.ENCHANTMENT);
+        for (var pair : List.of("zombie iron_sword", "fox iron_sword", "vindicator iron_axe",
+                "piglin golden_sword", "drowned trident", "zombie mace", "zombie smash", "ravager air", "skeleton bow", "pillager crossbow",
+                "drowned throw", "player iron_sword")) {
+            var names = pair.split(" ");
+            var weapon = names[1];
+            boolean ranged = List.of("throw", "bow", "crossbow").contains(weapon);
+            var trials = switch (weapon) {
+                case "mace" -> "breach:4 density:5 wind_burst:3";
+                case "smash" -> "breach:4";
+                case "air" -> "none:0";
+                case "throw" -> "impaling:5 loyalty:3";
+                case "bow" -> "power:5 punch:2 flame:1";
+                case "crossbow" -> "piercing:4 multishot:1 power:5 punch:2 flame:1";
+                default -> "sharpness:5 smite:5 bane_of_arthropods:5 impaling:5 knockback:2 fire_aspect:2 sweeping_edge:3";
+            };
+            for (var trial : trials.split(" ")) {
+                String enchant = trial.split(":")[0];
+                int max = Integer.parseInt(trial.split(":")[1]);
+                for (var kind : List.of("player", "pig", "armor_stand", "zombie", "spider", "squid", "kill")) {
+                    if (kind.equals("kill") && !enchant.equals("fire_aspect")) continue;
+                    if (names[0].equals("player") && !kind.equals("kill")) continue;
+                    if (kind.equals("zombie") && !enchant.equals("smite")) continue;
+                    if (kind.equals("spider") && !enchant.equals("bane_of_arthropods")) continue;
+                    if (kind.equals("squid") && !enchant.equals("impaling")) continue;
+                    for (int level : max == 0 ? new int[]{0} : max == 1 ? new int[]{0,1} : new int[]{0,1,max}) {
+                        var hand = new ItemStack(BuiltInRegistries.ITEM.getValue(
+                            Identifier.parse(switch (weapon) {
+                                case "throw" -> "trident";
+                                case "smash" -> "mace";
+                                default -> weapon;
+                            })));
+                        if (level > 0) hand.enchant(enchants.getOrThrow(ResourceKey.create(
+                            Registries.ENCHANTMENT, Identifier.parse(enchant))), level);
+                        var target = kind.equals("player") ? player : (net.minecraft.world.entity.LivingEntity)
+                            BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(kind.equals("kill") ? "pig" : kind))
+                                .create(world, EntitySpawnReason.COMMAND);
+                        target.setPos(8, 100, 8);
+                        target.setNoGravity(true);
+                        if (target instanceof Mob mob) mob.setNoAi(true);
+                        if (target != player) world.addFreshEntity(target);
+                        target.setItemSlot(EquipmentSlot.CHEST, enchant.equals("breach")
+                            ? new ItemStack(Items.DIAMOND_CHESTPLATE) : ItemStack.EMPTY);
+                        target.clearFire();
+                        if (target == player) {
+                            for (int i = 0; i < 25; i++) {
+                                player.tick();
+                                player.doTick();
+                            }
+                        } else {
+                            player.setPos(2, 100, 2);
+                            if (target instanceof Mob) target.getAttribute(Attributes.MAX_HEALTH).setBaseValue(100);
+                            target.tick();
+                        }
+                        target.setPos(8, 100, 8);
+                        target.setOnGround(true);
+                        target.setDeltaMovement(Vec3.ZERO);
+                        target.setInvulnerableTime(0);
+                        target.setHealth(kind.equals("kill") ? 1 : target.getMaxHealth());
+                        float before = target.getHealth();
+                        var attacker = names[0].equals("player") ? player : placeMob(world,
+                            (Mob) BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(names[0]))
+                                .create(world, EntitySpawnReason.COMMAND), 8, 100, 5);
+                        if (attacker instanceof Mob mob) mob.setNoAi(true);
+                        attacker.setItemSlot(EquipmentSlot.MAINHAND, hand);
+                        attacker.tick();
+                        if (attacker == player) for (int i = 0; i < 25; i++) player.doTick();
+                        attacker.setPos(8, 100, 5);
+                        attacker.setYRot(90);
+                        attacker.fallDistance = weapon.equals("smash") || weapon.equals("mace") && !enchant.equals("breach") ? 5 : 0;
+                        attacker.setDeltaMovement(0.25, 0, 0);
+                        client.drain();
+                        int count = 0, pierce = 0;
+                        double base = 0;
+                        if (ranged) {
+                            if (weapon.equals("crossbow")) {
+                                attacker.startUsingItem(InteractionHand.MAIN_HAND);
+                                for (int i = 0; i < 30; i++) attacker.tick();
+                                attacker.releaseUsingItem();
+                            }
+                            switch (attacker) {
+                                case net.minecraft.world.entity.monster.skeleton.Skeleton s -> s.performRangedAttack(target, 1f);
+                                case net.minecraft.world.entity.monster.illager.Pillager p -> p.performRangedAttack(target, 1f);
+                                case net.minecraft.world.entity.monster.zombie.Drowned d -> d.performRangedAttack(target, 1f);
+                                default -> throw new AssertionError(pair);
+                            }
+                            var shots = world.getEntities(attacker, attacker.getBoundingBox().inflate(5),
+                                e -> e instanceof net.minecraft.world.entity.projectile.Projectile);
+                            count = shots.size();
+                            if (count == 0) throw new AssertionError(pair);
+                            var shot = shots.getFirst();
+                            var saved = TagValueOutput.createWithContext(ProblemReporter.DISCARDING, world.registryAccess());
+                            shot.saveWithoutId(saved);
+                            // Skeletons roll a fresh damage value for each arrow.
+                            base = saved.buildResult().getDoubleOr("damage", 0);
+                            pierce = saved.buildResult().getByteOr("PierceLevel", (byte)0);
+                            // Fix the impact speed and angle independently of the shooter's aim.
+                            shot.setPos(8, 100.35, 7);
+                            shot.setDeltaMovement(0, 0, 1.5);
+                            shot.tick();
+                            shots.forEach(Entity::discard);
+                        } else if (attacker instanceof Mob mob) mob.doHurtTarget(world, target);
+                        else player.attack(target);
+                        var slow = target.getEffect(MobEffects.SLOWNESS);
+                        dump.printf("%s %s %s %d %s %s %s %s %d %d %d %s %d %s %d%n", pair, kind, enchant, level,
+                            before, target.getHealth(), vector(target.getDeltaMovement()), vector(attacker.getDeltaMovement()),
+                            Math.max(0, target.getRemainingFireTicks()), slow == null ? -1 : slow.getAmplifier(),
+                            slow == null ? 0 : slow.getDuration(), target.isRemoved(), count, base, pierce);
+                        if (attacker != player) attacker.discard();
+                        if (target != player) target.discard();
+                    }
+                }
+            }
+        }
+        server.getPlayerList().remove(player);
+    }
+
+    // Who a mob goes for, then who its anger is at: A or B for a player, z for
+    // another mob, U for anger at nobody in particular.
+    static String grudge(ServerLevel world, Mob mob, ServerPlayer... players) {
+        var saved = saveMob(world, mob);
+        var at = saved.getIntArray("angry_at");
+        String target = mob.getTarget() == null ? "-" : "z";
+        String anger = at.isPresent() ? "z" : saved.getLongOr("anger_end_time", -1) > world.getGameTime() ? "U" : "-";
+        for (int i = 0; i < players.length; i++) {
+            var name = String.valueOf((char) ('A' + i));
+            if (mob.getTarget() == players[i]) target = name;
+            if (at.isPresent() && java.util.Arrays.equals(at.get(), net.minecraft.core.UUIDUtil.uuidToIntArray(players[i].getUUID()))) anger = name;
+        }
+        return target + anger + (saved.getBooleanOr("Sitting", false) ? "s" : "");
+    }
+
+    // Turns are driven one mob at a time, the mate before whoever is hit.
+    static void grudges(ServerLevel world) throws Exception {
+        var server = world.getServer();
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, server);
+        server.setDifficulty(Difficulty.NORMAL, true);
+        forceArea(world, 0);
+        cmd(world, "fill 0 80 0 15 80 15 stone");
+        var a = anchor(world, 1, 6.5, 81, 4.5, false);
+        // Bees could pick anyone near the hive, so the others join later.
+        var hive = new BlockPos(8, 81, 4);
+        for (boolean universal : new boolean[]{false, true}) for (boolean smoked : new boolean[]{false, true}) {
+            cmd(world, "gamerule universal_anger " + universal);
+            a.setGameMode(GameType.SURVIVAL);
+            world.setBlockAndUpdate(hive.below(), (smoked ? Blocks.CAMPFIRE : Blocks.STONE).defaultBlockState());
+            cmd(world, NEST.replace("601", "0"));
+            var outside = placeMob(world, EntityTypes.BEE.create(world, EntitySpawnReason.COMMAND), 10, 82, 5);
+            a.gameMode.destroyBlock(hive);
+            for (var bee : world.getEntitiesOfClass(Mob.class, PLOT)) {
+                dump.printf("hive %s %s %s %s", universal, smoked, bee == outside ? "outside" : "inside", grudge(world, bee, a));
+                world.tickNonPassenger(bee);
+                dump.println(" " + grudge(world, bee, a));
+                bee.discard();
+            }
+            world.setBlockAndUpdate(hive.below(), Blocks.STONE.defaultBlockState());
+        }
+        cmd(world, "gamerule universal_anger false");
+        for (int wait = 0; wait < 2; wait++) {
+            var zombie = placeMob(world, EntityTypes.ZOMBIE.create(world, EntitySpawnReason.COMMAND), 14, 81, 4);
+            zombie.setNoAi(true);
+            var golem = placeMob(world, EntityTypes.IRON_GOLEM.create(world, EntitySpawnReason.COMMAND), 8, 81, 4);
+            for (int t = 0; t < 400 && golem.getTarget() == null; t++) world.tickNonPassenger(golem);
+            for (int t = 0; t < wait; t++) world.tickNonPassenger(golem);
+            golem.setPos(8, 81, 4);
+            golem.setInvulnerableTime(0);
+            golem.hurtServer(world, world.damageSources().playerAttack(a), 1);
+            dump.print("golem " + wait + " " + grudge(world, golem, a));
+            for (int t = 0; t < 6; t++) {
+                world.tickNonPassenger(golem);
+                dump.print(" " + grudge(world, golem, a));
+            }
+            dump.println();
+            golem.discard();
+            zombie.discard();
+        }
+        var b = anchor(world, 2, 11.5, 81, 7.5, false);
+        var owner = anchor(world, 3, 14.5, 81, 4.5, false);
+        b.setGameMode(GameType.SURVIVAL);
+        for (var test : List.of("sitting", "creative", "double", "universal")) {
+            boolean universal = test.equals("universal"), pets = test.equals("sitting") || test.equals("creative");
+            cmd(world, "gamerule universal_anger " + universal);
+            a.setGameMode(test.equals("creative") ? GameType.CREATIVE : GameType.SURVIVAL);
+            for (var name : pets ? List.of("wolf") : List.of("wolf", "bee", "zombified_piglin")) for (int run = 0; run < (universal ? 384 : 4); run++) {
+                var type = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(name));
+                var mate = placeMob(world, (Mob) type.create(world, EntitySpawnReason.COMMAND), 8.5, 81, 7.5);
+                var hit = placeMob(world, (Mob) type.create(world, EntitySpawnReason.COMMAND), 8.5, 81, 4.5);
+                if (pets) for (var pet : List.of(mate, hit)) {
+                    var wolf = (net.minecraft.world.entity.TamableAnimal) pet;
+                    wolf.tame(owner);
+                    wolf.setOrderedToSit(true);
+                    wolf.setInSittingPose(true);
+                }
+                mate.getRandom().setSeed(7919L * run + 11);
+                hit.getRandom().setSeed(7919L * run + 13);
+                for (int t = 0; t < 8 + run % 2; t++) for (var mob : List.of(mate, hit)) world.tickNonPassenger(mob);
+                a.setHealth(20);
+                b.setHealth(20);
+                hit.hurtServer(world, world.damageSources().playerAttack(a), 1);
+                if (test.equals("double")) mate.hurtServer(world, world.damageSources().playerAttack(b), 1);
+                dump.print(test + " " + name + " " + run);
+                for (int t = 0; t <= 6; t++) {
+                    if (t > 0) for (var mob : List.of(mate, hit)) world.tickNonPassenger(mob);
+                    dump.print(" " + grudge(world, mate, a, b) + "/" + grudge(world, hit, a, b));
+                }
+                dump.println();
+                mate.discard();
+                hit.discard();
+            }
+        }
     }
 
     static void combat(ServerLevel world) throws Exception {
@@ -2000,7 +3851,13 @@ public final class MobProbe {
                 if (method.equals("shears") || method.equals("glass_bottle")) {
                     server.getCommands().performPrefixedCommand(source, "setblock 7 81 4 dispenser[facing=east]{Items:[{Slot:0b,id:'minecraft:" + method + "',count:1}]}");
                     world.setBlockAndUpdate(h.west(2), Blocks.REDSTONE_BLOCK.defaultBlockState());
-                    for (int tick = 0; tick < 5; ++tick) world.tick(() -> true);
+                    for (int tick = 1; tick <= 5; ++tick) {
+                        world.tick(() -> true);
+                        var residents = world.getBlockEntity(h).saveWithoutMetadata(world.registryAccess()).getListOrEmpty("bees");
+                        dump.printf("dispense %s %s %d %d %d %d%n", block, method, tick,
+                            residents.size(), world.getEntitiesOfClass(Mob.class, PLOT).size(),
+                            residents.isEmpty() ? -1 : residents.getCompoundOrEmpty(0).getIntOr("ticks_in_hive", -1));
+                    }
                     world.setBlockAndUpdate(h.west(2), Blocks.AIR.defaultBlockState());
                 } else {
                     var axe = new ItemStack(Items.DIAMOND_AXE);
@@ -2429,6 +4286,288 @@ public final class MobProbe {
         return "IDLE";
     }
 
+    static void firstBees(ServerLevel world) throws Exception {
+        flatGround(world);
+        var player = new CombatClient().join(world, "Hitter");
+        player.setGameMode(GameType.SURVIVAL);
+        for (int seed = 0; seed < 8; seed++) {
+            var bee = EntityTypes.BEE.create(world, EntitySpawnReason.COMMAND);
+            bee.setPos(10.5, 83, 8.5);
+            world.addFreshEntity(bee);
+            bee.getRandom().setSeed(seed);
+            boolean flew = false;
+            for (int t = 1; t <= 200; t++) {
+                world.tick(() -> true);
+                boolean flying = !bee.getNavigation().isDone();
+                if (flew && !flying && bee.getY() > 80.1) {
+                    dump.printf("idle %d %d %b %s %s%n", seed, t, bee.isNoGravity(), vec12(bee.position()), vec12(bee.getDeltaMovement()));
+                }
+                flew |= flying;
+            }
+            bee.discard();
+        }
+        for (String plot : List.of("fall", "fresh", "awake")) {
+            for (int seed = 0; seed < 64; seed++) {
+                clearArenaEntities(world, player);
+                player.teleportTo(8.5, 80, 8.5);
+                player.setDeltaMovement(Vec3.ZERO);
+                player.removeAllEffects();
+                player.setHealth(player.getMaxHealth());
+                for (int t = 0; t < 20; t++) player.doTick();
+                var bee = EntityTypes.BEE.create(world, EntitySpawnReason.COMMAND);
+                boolean fall = plot.equals("fall");
+                bee.setPos(10.5, fall ? 83 : 80, 8.5);
+                if (!world.addFreshEntity(bee)) throw new IllegalStateException("Could not add bee");
+                bee.getRandom().setSeed(seed);
+                if (plot.equals("awake")) world.tick(() -> true);
+                if (!fall) player.attack(bee);
+                float hp = bee.getHealth();
+                int target = -1, sting = -1;
+                for (int t = 1; t <= (fall ? 12 : 250); t++) {
+                    world.tick(() -> true);
+                    player.doTick();
+                    if (fall) {
+                        if (!bee.getNavigation().isDone()) break;
+                        dump.printf(java.util.Locale.ROOT, "fall %d %d %.12f %.12f%n",
+                            seed, t, bee.getY(), bee.getDeltaMovement().y);
+                    }
+                    if (target < 0 && bee.getTarget() == player) target = t;
+                    if (saveMob(world, bee).getBooleanOr("HasStung", false)) {
+                        sting = t;
+                        break;
+                    }
+                }
+                if (!fall) dump.printf("%s %d %.1f %d %d%n", plot, seed, hp, target, sting);
+                bee.discard();
+            }
+        }
+        world.getServer().getPlayerList().remove(player);
+    }
+
+    static void wolfHunts(ServerLevel world) throws Exception {
+        flatGround(world);
+        var server = world.getServer();
+        server.setDifficulty(Difficulty.NORMAL, true);
+        cmd(world, "time set midnight");
+        var player = new CombatClient().join(world, "Keeper");
+        for (String mode : List.of("near", "missing", "leash", "leadclose", "spectator",
+                "chase", "wall", "edge", "far", "hidden", "dead")) {
+            int runs = mode.equals("near") ? 128 : 1;
+            for (int seed = 0; seed < runs; seed++) {
+                player.teleportTo(4.5, 80, 9.5);
+                player.setGameMode(mode.equals("spectator") ? GameType.SPECTATOR : GameType.CREATIVE);
+                String owner = mode.equals("missing") ? "Owner:[I;1,2,3,4]" : ownerNbt(player);
+                cmd(world, "summon wolf 4.5 80 4.5 {" + owner + ",Tags:[\"w\"]}");
+                cmd(world, "summon skeleton 9.5 80 4.5 {NoAI:1b,Tags:[\"s\"]}");
+                var wolf = only(world, EntityTypes.WOLF, "w");
+                var prey = only(world, EntityTypes.SKELETON, "s");
+                if (mode.equals("leash") || mode.equals("leadclose")) wolf.setLeashedTo(player, false);
+                if (mode.equals("hidden")) cmd(world, "fill 7 80 -8 7 83 18 stone");
+                if (mode.equals("dead")) player.setHealth(0);
+                wolf.getRandom().setSeed(seed);
+                int first = -1;
+                for (int t = 1; t <= 240; t++) {
+                    wolf.setPos(4.5, 80, 4.5);
+                    wolf.setDeltaMovement(Vec3.ZERO);
+                    // Keep the movement plots on the floor. A vertical reset
+                    // alone can delay the first route as if the wolf fell.
+                    if (!mode.equals("near")) wolf.setOnGround(true);
+                    world.tick(() -> true);
+                    if (wolf.getTarget() == prey) {
+                        first = t;
+                        break;
+                    }
+                }
+                int lost = -1;
+                double furthest = wolf.getX();
+                int hit = -1;
+                if (mode.equals("wall")) cmd(world, "fill 7 80 -8 7 83 18 stone");
+                if (mode.equals("leadclose")) prey.setPos(4.5, 80, 7.5);
+                if (mode.equals("edge")) prey.setPos(20.5, 80, 4.5);
+                if (mode.equals("far")) prey.setPos(20.6, 80, 4.5);
+                int duration = switch (mode) {
+                    case "near", "hidden" -> 0;
+                    case "wall" -> 800;
+                    case "chase" -> 110;
+                    default -> 40;
+                };
+                for (int t = 1; t <= duration; t++) {
+                    if (mode.equals("chase")) prey.setPos(wolf.getX() + 5, 80, 4.5);
+                    if (mode.equals("edge") || mode.equals("far")) {
+                        wolf.setPos(4.5, 80, 4.5);
+                        wolf.setDeltaMovement(Vec3.ZERO);
+                    }
+                    world.tick(() -> true);
+                    furthest = Math.max(furthest, wolf.getX());
+                    if (prey.getHealth() < 20 && hit < 0) hit = t;
+                    if (wolf.getTarget() != prey) {
+                        lost = t;
+                        break;
+                    }
+                }
+                dump.printf("hunt %s %d %d %d %d %.2f %d%n", mode, seed, wolf.getId() & 1, first, lost, furthest, hit);
+                wolf.discard();
+                prey.discard();
+                if (mode.equals("wall") || mode.equals("hidden")) cmd(world, "fill 7 80 -8 7 83 18 air");
+            }
+        }
+        server.getPlayerList().remove(player);
+    }
+
+    static void beeRoutes(ServerLevel world) throws Exception {
+        flatGround(world);
+        var server = world.getServer();
+        server.setDifficulty(Difficulty.NORMAL, true);
+        var player = new CombatClient().join(world, "Hitter");
+        player.setGameMode(GameType.SURVIVAL);
+        for (String surface : List.of("air", "white_carpet", "stone_slab", "moss_carpet", "pale_moss_carpet")) {
+            cmd(world, "setblock 8 80 8 " + surface);
+            double top = switch (surface) {
+                case "white_carpet", "moss_carpet", "pale_moss_carpet" -> 80.0625;
+                case "stone_slab" -> 80.5;
+                default -> 80;
+            };
+            player.teleportTo(8.5, top, 8.5);
+            for (double x : new double[]{10.5, 14.5}) for (double height : new double[]{80, 80.49, 80.51, 81.5, 83.25}) {
+                player.teleportTo(8.5, top, 8.5);
+                player.setDeltaMovement(Vec3.ZERO);
+                player.removeAllEffects();
+                player.setHealth(player.getMaxHealth());
+                for (int i = 0; i < 20; i++) player.doTick();
+                var bee = placeMob(world, EntityTypes.BEE.create(world, EntitySpawnReason.COMMAND), x, height, 8.5);
+                bee.getRandom().setSeed(7);
+                world.tick(() -> true);
+                player.attack(bee);
+                for (int t = 1; t <= 40; t++) {
+                    bee.setPos(x, height, 8.5);
+                    bee.setOnGround(height == 80);
+                    bee.setDeltaMovement(Vec3.ZERO);
+                    world.tick(() -> true);
+                    var path = bee.getNavigation().getPath();
+                    if (path == null || bee.getMoveControl().getSpeedModifier() < 1.3) continue;
+                    dump.printf("path %s %s %s %b", surface, x, height, path.canReach());
+                    for (int i = 0; i < path.getNodeCount(); i++) {
+                        dump.print(" " + path.getNodePos(i).toShortString().replace(" ", ""));
+                    }
+                    dump.println();
+                    dump.printf("push %s %s %s %.9f %.9f%n", surface, x, height, bee.getY() - height,
+                        Math.hypot(bee.getX() - x, bee.getZ() - 8.5));
+                    break;
+                }
+                bee.discard();
+            }
+            for (int seed = 0; seed < 40; seed++) {
+                player.teleportTo(8.5, top, 8.5);
+                player.setDeltaMovement(Vec3.ZERO);
+                player.removeAllEffects();
+                player.setHealth(player.getMaxHealth());
+                for (int t = 0; t < 20; t++) player.doTick();
+                var bee = EntityTypes.BEE.create(world, EntitySpawnReason.COMMAND);
+                bee.setPos(14.5, 80, 8.5);
+                world.addFreshEntity(bee);
+                bee.getRandom().setSeed(seed);
+                world.tick(() -> true);
+                player.attack(bee);
+                int sting = -1;
+                for (int t = 1; t <= 250; t++) {
+                    world.tick(() -> true);
+                    player.doTick();
+                    if (saveMob(world, bee).getBooleanOr("HasStung", false)) {
+                        sting = t;
+                        break;
+                    }
+                }
+                dump.printf("sting %s %d %d%n", surface, seed, sting);
+                bee.discard();
+            }
+        }
+        server.getPlayerList().remove(player);
+    }
+
+    // A player hits a bee and the probe follows it tick by tick until its
+    // sting lands. The bee is held in the air (`fly`) or on the grass
+    // (`rest`) until it has had a wander route for `seed % 20` ticks. The
+    // player stands still or strafes south at 0.1 blocks a tick. Each case
+    // runs with 40 seeds on the bee's random.
+    static void beeStings(ServerLevel world) throws Exception {
+        flatGround(world);
+        var server = world.getServer();
+        server.setDifficulty(Difficulty.NORMAL, true);
+        var player = new CombatClient().join(world, "Hitter");
+        player.setGameMode(GameType.SURVIVAL);
+        var area = new net.minecraft.world.phys.AABB(-48, -64, -48, 64, 320, 64);
+        // How soon a fresh bee held in place starts its first wander route.
+        for (int seed = 0; seed < 64; seed++) {
+            var bee = EntityTypes.BEE.create(world, EntitySpawnReason.COMMAND);
+            bee.setPos(14.5, 81.5, 8.5);
+            if (!world.addFreshEntity(bee)) throw new IllegalStateException("Could not add bee");
+            bee.getRandom().setSeed(seed);
+            int first = -1;
+            for (int t = 1; t <= 200 && first < 0; t++) {
+                bee.setPos(14.5, 81.5, 8.5);
+                bee.setDeltaMovement(Vec3.ZERO);
+                world.tick(() -> true);
+                if (bee.getNavigation().getPath() != null && !bee.getNavigation().isDone()) first = t;
+            }
+            dump.printf("bwander %d %d%n", seed, first);
+            bee.discard();
+        }
+        for (String start : List.of("fly", "rest")) for (String walk : List.of("still", "strafe"))
+        for (int d = 1; d <= 6; d++) for (int seed = 0; seed < 40; seed++) {
+            for (var e : world.getEntitiesOfClass(Entity.class, area)) if (!(e instanceof ServerPlayer)) e.discard();
+            player.removeAllEffects();
+            player.setHealth(player.getMaxHealth());
+            player.teleportTo(8.5, 80, 8.5);
+            player.setDeltaMovement(Vec3.ZERO);
+            // A full attack charge.
+            for (int i = 0; i < 20; i++) player.doTick();
+            double y = start.equals("rest") ? 80 : 81.5;
+            var bee = EntityTypes.BEE.create(world, EntitySpawnReason.COMMAND);
+            bee.setPos(8.5 + d, y, 8.5);
+            bee.setYRot(90);
+            bee.setYHeadRot(90);
+            // A held bee's head turns back to its body, which sets the way it wanders.
+            bee.setYBodyRot(90);
+            if (!world.addFreshEntity(bee)) throw new IllegalStateException("Could not add bee");
+            bee.getRandom().setSeed(seed * 31L + d);
+            int held = 0;
+            // Each seed waits a different number of ticks after the route
+            // appears, which spreads the hit over the bee's 20 tick cycle.
+            for (int extra = seed % 20; held < 200 && extra >= 0; held++) {
+                if (bee.getNavigation().getPath() != null && !bee.getNavigation().isDone()) extra--;
+                bee.setPos(8.5 + d, y, 8.5);
+                bee.setDeltaMovement(Vec3.ZERO);
+                world.tick(() -> true);
+            }
+            dump.printf(java.util.Locale.ROOT, "bstart %s %s %d %d %d %b %.5f %.5f %.5f %.3f%n", start, walk, d, seed, held,
+                bee.getNavigation().getPath() != null && !bee.getNavigation().isDone(),
+                bee.getX(), bee.getY(), bee.getZ(), player.getAttackStrengthScale(0.5f));
+            player.attack(bee);
+            int stung = -1;
+            for (int t = 0; t <= 300 && stung < 0; t++) {
+                if (t > 0) {
+                    if (walk.equals("strafe")) player.teleportTo(player.getX(), 80, player.getZ() + 0.1);
+                    world.tick(() -> true);
+                    player.doTick();
+                }
+                var saved = saveMob(world, bee);
+                var target = bee.getTarget();
+                var v = bee.getDeltaMovement();
+                var control = bee.getMoveControl();
+                dump.printf(java.util.Locale.ROOT,
+                    "btick %s %s %d %d %d %.5f %.5f %.5f %.5f %.5f %.5f %s %b %b %.5f %.3f %s %.5f %.5f %.5f %.4f%n",
+                    start, walk, d, seed, t, bee.getX(), bee.getY(), bee.getZ(), v.x, v.y, v.z,
+                    target == null ? "-" : target == player ? "player" : "other",
+                    bee.onGround(), saved.getBooleanOr("HasStung", false), player.getZ(), bee.getYRot(),
+                    bee.getNavigation().getTargetPos() == null ? "-" : bee.getNavigation().getTargetPos().toShortString().replace(" ", ""),
+                    control.getWantedX(), control.getWantedY(), control.getWantedZ(), control.getSpeedModifier());
+                if (saved.getBooleanOr("HasStung", false)) stung = t;
+            }
+            dump.printf(java.util.Locale.ROOT, "bsting %s %s %d %d %d%n", start, walk, d, seed, stung);
+        }
+        server.getPlayerList().remove(player);
+    }
+
     static void flatGround(ServerLevel world) throws Exception {
         var server = world.getServer();
         var rules = world.getGameRules();
@@ -2693,7 +4832,9 @@ public final class MobProbe {
         world.setBlockAndUpdate(new BlockPos(6,80,11), Blocks.AIR.defaultBlockState());
         world.setBlockAndUpdate(new BlockPos(8,80,9), Blocks.POPPY.defaultBlockState());
         // Start on the flower to compare hover durations without aligning path choices.
-        for (int seed = 0; seed < 64; ++seed) {
+        for (int seed = 0; seed < 66; ++seed) {
+            // The last two workers straddle the edge of the pollination area.
+            double offset = seed == 64 ? 0.999 : seed == 65 ? 1 : 0;
             var visitor = EntityTypes.BEE.create(world, EntitySpawnReason.COMMAND);
             var tag = new CompoundTag();
             tag.putIntArray("flower_pos", new int[]{8, 80, 9});
@@ -2701,11 +4842,12 @@ public final class MobProbe {
             placeMob(world, visitor, 8.5, 80.6, 9.5);
             visitor.getRandom().setSeed(seed);
             for (int tick = 1; tick <= 1200; ++tick) {
-                visitor.setPos(8.5, 80.6, 9.5);
+                visitor.setPos(8.5 + offset, 80.6, 9.5);
                 visitor.setDeltaMovement(Vec3.ZERO);
                 world.tickNonPassenger(visitor);
                 if (visitor.hasNectar() || tick == 1200) {
-                    dump.printf("hover %d %d%n", seed, tick);
+                    if (offset == 0) dump.printf("hover %d %d%n", seed, tick);
+                    else dump.printf("radius %s %b%n", offset, visitor.hasNectar());
                     break;
                 }
             }
@@ -3970,7 +6112,7 @@ public final class MobProbe {
     }
 
     // The orb accelerates towards the seat it sees on its own turn.
-    static void seatOrder(ServerLevel world, ServerPlayer player) {
+    static void seatOrder(ServerLevel world, ServerPlayer player, CombatClient client) {
         for (boolean first : List.of(true, false)) {
             var orb = first ? seatOrb(world) : null;
             var pig = fallingPig(world, player, 112);
@@ -3988,9 +6130,11 @@ public final class MobProbe {
         var pig = fallingPig(world, player, 100);
         pig.hurtServer(world, world.damageSources().generic(), 20);
         for (int tick = 0; tick < 20; tick++) {
+            client.events.clear();
             world.tick(() -> true);
             player.doTick();
-            dump.printf("corpse %d %s %s %s%n", tick, pig.isRemoved(), player.isPassenger(), vector(player.position()));
+            dump.printf("corpse %d %s %s %s %s%n", tick, pig.isRemoved(), player.isPassenger(),
+                vector(player.position()), client.events.contains("teleport"));
         }
     }
 
@@ -4090,9 +6234,17 @@ public final class MobProbe {
         server.getCommands().performPrefixedCommand(server.createCommandSourceStack().withSuppressedOutput(), "time set 18000");
         for (int x = 0; x < 16; x++) for (int z = 0; z < 16; z++)
             world.setBlockAndUpdate(new BlockPos(x, 99, z), Blocks.BEDROCK.defaultBlockState());
-        var player = new CombatClient().join(world, "Seat");
+        var client = new CombatClient() {
+            @Override public void send(net.minecraft.network.protocol.Packet<?> packet,
+                    io.netty.channel.ChannelFutureListener listener, boolean flush) {
+                if (packet instanceof net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket)
+                    events.add("teleport");
+                super.send(packet, listener, flush);
+            }
+        };
+        var player = client.join(world, "Seat");
         leadOrder(world, player);
-        seatOrder(world, player);
+        seatOrder(world, player, client);
         landings(world, player);
         server.getPlayerList().remove(player);
     }
@@ -5081,6 +7233,10 @@ public final class MobProbe {
             }
             pig.setPos(2.5, y, 8.5);
             pig.setDeltaMovement(Vec3.ZERO);
+            pig.setYRot(0);
+            pig.setYHeadRot(0);
+            pig.setYBodyRot(0);
+            pig.getRandom().setSeed(42);
             pig.setOnGround(true);
             var nav = pig.getNavigation();
             boolean moved = nav.moveTo(14.5, y, 8.5, 1.0);
@@ -5356,7 +7512,8 @@ public final class MobProbe {
 
     static List<net.minecraft.world.entity.EntityType<? extends Mob>> waterTypes() { return List.of(
         EntityTypes.COD, EntityTypes.SALMON, EntityTypes.TROPICAL_FISH, EntityTypes.PUFFERFISH,
-        EntityTypes.SQUID, EntityTypes.GLOW_SQUID, EntityTypes.AXOLOTL, EntityTypes.TADPOLE); }
+        EntityTypes.SQUID, EntityTypes.GLOW_SQUID, EntityTypes.AXOLOTL, EntityTypes.TADPOLE,
+        EntityTypes.DOLPHIN, EntityTypes.NAUTILUS); }
 
     static void school(ServerLevel world, ServerPlayer player, String scenario) {
         var at = new BlockPos(8, 80, 8);
@@ -5610,21 +7767,7 @@ public final class MobProbe {
         var server = world.getServer();
         world.getGameRules().set(GameRules.SPAWN_MOBS, false, server);
         forceArea(world, 0);
-        var client = new CombatClient() {
-            @Override public void send(net.minecraft.network.protocol.Packet<?> packet,
-                    io.netty.channel.ChannelFutureListener listener, boolean flush) {
-                if (packet instanceof net.minecraft.network.protocol.game.ClientboundGameEventPacket event) {
-                    var buffer = new RegistryFriendlyByteBuf(io.netty.buffer.Unpooled.buffer(), world.registryAccess());
-                    try {
-                        event.STREAM_CODEC.encode(buffer, event);
-                        events.add("game:" + io.netty.buffer.ByteBufUtil.hexDump(buffer));
-                    } finally {
-                        buffer.release();
-                    }
-                }
-                super.send(packet, listener, flush);
-            }
-        };
+        var client = eventClient(world);
         var player = client.join(world, "Swimmer");
         player.setNoGravity(true);
         player.setPos(8.5, 80, 8.5);
@@ -5801,6 +7944,688 @@ public final class MobProbe {
         netherBuckets(server.getLevel(Level.NETHER));
     }
 
+    static CombatClient eventClient(ServerLevel world) {
+        return new CombatClient() {
+            @Override public void send(net.minecraft.network.protocol.Packet<?> packet,
+                    io.netty.channel.ChannelFutureListener listener, boolean flush) {
+                if (packet instanceof net.minecraft.network.protocol.game.ClientboundGameEventPacket event) {
+                    var buffer = new RegistryFriendlyByteBuf(io.netty.buffer.Unpooled.buffer(), world.registryAccess());
+                    try {
+                        event.STREAM_CODEC.encode(buffer, event);
+                        events.add("game:" + io.netty.buffer.ByteBufUtil.hexDump(buffer));
+                    } finally {
+                        buffer.release();
+                    }
+                }
+                super.send(packet, listener, flush);
+            }
+        };
+    }
+
+    static void guardians(ServerLevel world) throws Exception {
+        var server = world.getServer();
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, server);
+        forceArea(world, 0);
+        var client = eventClient(world);
+        var player = client.join(world, "Diver");
+        player.setNoGravity(true);
+        player.setPos(12.5, 80, 8.5);
+        var source = server.createCommandSourceStack();
+        server.getCommands().performPrefixedCommand(source, "fill 0 77 0 15 77 15 stone");
+        server.getCommands().performPrefixedCommand(source, "fill 0 78 0 15 83 15 water");
+        server.getCommands().performPrefixedCommand(source, "fill 0 88 0 15 88 15 stone");
+        for (var type : List.of(EntityTypes.GUARDIAN, EntityTypes.ELDER_GUARDIAN)) {
+            var name = BuiltInRegistries.ENTITY_TYPE.getKey(type).getPath();
+            server.setDifficulty(Difficulty.NORMAL, true);
+            var mob = type.create(world, EntitySpawnReason.COMMAND);
+            mob.setPos(4.5, 80, 8.5);
+            mob.getRandom().setSeed(43);
+            world.addFreshEntity(mob);
+            dump.printf("type %s %s %s %s %s %s %s %s %b %d%n", name, mob.getBbWidth(), mob.getBbHeight(),
+                mob.getEyeHeight(), mob.getMaxHealth(), mob.getAttributeValue(Attributes.MOVEMENT_SPEED),
+                mob.getAttributeValue(Attributes.FOLLOW_RANGE), mob.getAttributeValue(Attributes.ATTACK_DAMAGE),
+                mob.isPersistenceRequired(), type.clientTrackingRange());
+            player.setHealth(20);
+            for (int i = 0; i < 21; i++) { player.tick(); player.doTick(); }
+            player.setPos(12.5, 80, 8.5);
+            mob.setTarget(player);
+            client.events.clear();
+            int firedTick = -1;
+            float lookYaw = 0, lookPitch = 0;
+            for (int tick = 1; tick <= 110; tick++) {
+                mob.tickCount = tick;
+                mob.tick();
+                var data = mob.getEntityData().getNonDefaultValues();
+                boolean beam = data != null && data.stream().anyMatch(v -> v.id() == 17);
+                boolean moving = data != null && data.stream().anyMatch(v -> v.id() == 16 && Boolean.TRUE.equals(v.value()));
+                if (tick == 50) {
+                    lookYaw = mob.getYHeadRot();
+                    lookPitch = mob.getXRot();
+                }
+                if (firedTick < 0) {
+                    dump.printf("beam %s %d %b %s %s%n", name, tick, beam, player.getHealth(), mob.position());
+                    if (player.getHealth() < 20) firedTick = tick;
+                } else if (tick <= firedTick + 5) {
+                    dump.printf("beam_after %s %d %b %b %b%n", name, tick - firedTick, beam, moving, mob.getTarget() != null);
+                }
+            }
+            dump.printf("beam_look %s %.1f %.1f%n", name, lookYaw, lookPitch);
+            mob.discard();
+
+            // Beam damage across difficulties, unarmoured and in full diamond armour.
+            for (var difficulty : List.of(Difficulty.EASY, Difficulty.NORMAL, Difficulty.HARD)) {
+                server.setDifficulty(difficulty, true);
+                for (boolean armoured : new boolean[]{false, true}) {
+                    player.setItemSlot(EquipmentSlot.HEAD, armoured ? new ItemStack(Items.DIAMOND_HELMET) : ItemStack.EMPTY);
+                    player.setItemSlot(EquipmentSlot.CHEST, armoured ? new ItemStack(Items.DIAMOND_CHESTPLATE) : ItemStack.EMPTY);
+                    player.setItemSlot(EquipmentSlot.LEGS, armoured ? new ItemStack(Items.DIAMOND_LEGGINGS) : ItemStack.EMPTY);
+                    player.setItemSlot(EquipmentSlot.FEET, armoured ? new ItemStack(Items.DIAMOND_BOOTS) : ItemStack.EMPTY);
+                    var shooter = type.create(world, EntitySpawnReason.COMMAND);
+                    shooter.setPos(4.5, 80, 8.5);
+                    shooter.getRandom().setSeed(43);
+                    world.addFreshEntity(shooter);
+                    player.setPos(12.5, 80, 8.5);
+                    player.setHealth(20);
+                    for (int i = 0; i < 21; i++) { player.tick(); player.doTick(); }
+                    shooter.setTarget(player);
+                    for (int tick = 1; tick <= 110; tick++) {
+                        shooter.tickCount = tick;
+                        shooter.tick();
+                        if (player.getHealth() < 20) break;
+                    }
+                    dump.printf("beam_diff %s %s %b %s%n", name, difficulty, armoured, 20.0f - player.getHealth());
+                    shooter.discard();
+                }
+            }
+            for (var slot : List.of(EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET)) {
+                player.setItemSlot(slot, ItemStack.EMPTY);
+            }
+            server.setDifficulty(Difficulty.NORMAL, true);
+
+            // Check whether a guardian or elder acquires a player within 3 blocks. It is put
+            // back after each tick, since a stroll would take it out of that range.
+            {
+                var closeMob = type.create(world, EntitySpawnReason.COMMAND);
+                closeMob.setPos(4.5, 80, 8.5);
+                closeMob.getRandom().setSeed(43);
+                world.addFreshEntity(closeMob);
+                player.setPos(6.5, 80, 8.5);
+                boolean acquired = false;
+                for (int tick = 1; tick <= 40; tick++) {
+                    closeMob.tickCount = tick;
+                    closeMob.tick();
+                    if (closeMob.getTarget() == player) {
+                        acquired = true;
+                        break;
+                    }
+                    closeMob.setPos(4.5, 80, 8.5);
+                }
+                dump.printf("acquire_close %s %b%n", name, acquired);
+                closeMob.discard();
+                player.setPos(12.5, 80, 8.5);
+            }
+
+            // Two-player check: skips the player within 3 blocks and acquires the farther one.
+            {
+                var farClient = eventClient(world);
+                var farPlayer = farClient.join(world, "FarDiver");
+                farPlayer.setNoGravity(true);
+                farPlayer.setPos(12.5, 80, 8.5);
+                player.setPos(6.5, 80, 8.5);
+                var twoMob = type.create(world, EntitySpawnReason.COMMAND);
+                twoMob.setPos(4.5, 80, 8.5);
+                twoMob.getRandom().setSeed(43);
+                world.addFreshEntity(twoMob);
+                String picked = "none";
+                for (int tick = 1; tick <= 40; tick++) {
+                    twoMob.tickCount = tick;
+                    twoMob.tick();
+                    if (twoMob.getTarget() != null) {
+                        picked = twoMob.getTarget() == farPlayer ? "far" : "near";
+                        break;
+                    }
+                    twoMob.setPos(4.5, 80, 8.5);
+                }
+                dump.printf("acquire_two %s %s%n", name, picked);
+                twoMob.discard();
+                server.getPlayerList().remove(farPlayer);
+                player.setPos(12.5, 80, 8.5);
+            }
+
+            // Line-of-sight break and close-range abort checks.
+            for (boolean close : new boolean[]{false, true}) {
+                var shooter = type.create(world, EntitySpawnReason.COMMAND);
+                shooter.setPos(4.5, 80, 8.5);
+                world.addFreshEntity(shooter);
+                player.setPos(12.5, 80, 8.5);
+                shooter.setTarget(player);
+                for (int tick = 1; tick <= 25; tick++) {
+                    shooter.tickCount = tick;
+                    shooter.tick();
+                }
+                // A stroll can carry it off before it takes aim.
+                shooter.setPos(4.5, 80, 8.5);
+                if (close) {
+                    player.setPos(6.5, 80, 8.5);
+                } else {
+                    server.getCommands().performPrefixedCommand(source, "fill 8 78 7 8 83 10 stone");
+                }
+                for (int tick = 26; tick <= 27; tick++) {
+                    shooter.tickCount = tick;
+                    shooter.tick();
+                    var data = shooter.getEntityData().getNonDefaultValues();
+                    boolean beam = data != null && data.stream().anyMatch(v -> v.id() == 17);
+                    dump.printf("beam_abort %s %s %d %b %b %d%n", name, close ? "close" : "los", tick - 25, beam, shooter.getTarget() != null, shooter.getId() % 2);
+                }
+                if (!close) {
+                    server.getCommands().performPrefixedCommand(source, "fill 8 78 7 8 83 10 water");
+                }
+                shooter.discard();
+            }
+            player.setPos(12.5, 80, 8.5);
+
+            // Spikes across difficulties, moving vs stationary, projectile and lethal blow.
+            for (var difficulty : List.of(Difficulty.EASY, Difficulty.NORMAL, Difficulty.HARD)) {
+                server.setDifficulty(difficulty, true);
+                for (int i = 0; i < 21; i++) { player.tick(); player.doTick(); }
+                player.setHealth(20);
+                var spiker = type.create(world, EntitySpawnReason.COMMAND);
+                spiker.setPos(4.5, 80, 8.5);
+                world.addFreshEntity(spiker);
+                spiker.hurtServer(world, world.damageSources().playerAttack(player), 1);
+                dump.printf("spikes_diff %s %s %s%n", name, difficulty, 20.0f - player.getHealth());
+                spiker.discard();
+            }
+            server.setDifficulty(Difficulty.NORMAL, true);
+            for (int i = 0; i < 21; i++) { player.tick(); player.doTick(); }
+            player.setHealth(20);
+            var spiker = type.create(world, EntitySpawnReason.COMMAND);
+            spiker.setPos(4.5, 80, 8.5);
+            world.addFreshEntity(spiker);
+            spiker.hurtServer(world, world.damageSources().playerAttack(player), 1);
+            dump.printf("spikes %s %s%n", name, 20.0f - player.getHealth());
+            spiker.discard();
+            // Arrow hit should not trigger spikes.
+            for (int i = 0; i < 21; i++) { player.tick(); player.doTick(); }
+            player.setHealth(20);
+            var arrowTarget = type.create(world, EntitySpawnReason.COMMAND);
+            arrowTarget.setPos(4.5, 80, 8.5);
+            world.addFreshEntity(arrowTarget);
+            var arrow = new net.minecraft.world.entity.projectile.arrow.Arrow(world, player, new ItemStack(Items.ARROW), null);
+            arrowTarget.hurtServer(world, world.damageSources().arrow(arrow, player), 1);
+            dump.printf("spikes_arrow %s %s%n", name, 20.0f - player.getHealth());
+            arrow.discard();
+            arrowTarget.discard();
+            // Moving guardian hit should not trigger spikes.
+            var swimmer = type.create(world, EntitySpawnReason.COMMAND);
+            swimmer.setPos(4.5, 80, 8.5);
+            swimmer.setTarget(null);
+            world.addFreshEntity(swimmer);
+            boolean sawMoving = false;
+            float movingSpikes = -1;
+            for (int t = 1; t <= 200; t++) {
+                swimmer.tickCount = t;
+                swimmer.tick();
+                var data = swimmer.getEntityData().getNonDefaultValues();
+                boolean moving = data != null && data.stream().anyMatch(v -> v.id() == 16 && Boolean.TRUE.equals(v.value()));
+                if (moving) {
+                    sawMoving = true;
+                    for (int i = 0; i < 21; i++) { player.tick(); player.doTick(); }
+                    player.setHealth(20);
+                    swimmer.hurtServer(world, world.damageSources().playerAttack(player), 1);
+                    movingSpikes = 20.0f - player.getHealth();
+                    break;
+                }
+            }
+            dump.printf("spikes_moving %s %b %s%n", name, sawMoving, movingSpikes);
+            swimmer.discard();
+
+            // Elder curse cases: normal, silent, range, existing effect thresholds, game modes.
+            var curser = type.create(world, EntitySpawnReason.COMMAND);
+            curser.setPos(4.5, 80, 8.5);
+            world.addFreshEntity(curser);
+            client.events.clear();
+            player.removeAllEffects();
+            curser.tickCount = 1200 - curser.getId() % 1200;
+            curser.tick();
+            var fatigue = player.getEffect(net.minecraft.world.effect.MobEffects.MINING_FATIGUE);
+            if (fatigue != null) dump.printf("curse %s %d %d %s%n", name, fatigue.getDuration(),
+                fatigue.getAmplifier(), client.events.stream().filter(e -> e.startsWith("game:")).toList());
+            if (type == EntityTypes.ELDER_GUARDIAN) {
+                for (String kind : List.of("silent", "near_49", "far_51", "existing_1199", "existing_1200", "existing_amp1", "creative", "adventure")) {
+                    client.events.clear();
+                    player.removeAllEffects();
+                    player.setGameMode(net.minecraft.world.level.GameType.SURVIVAL);
+                    curser.setSilent(false);
+                    curser.setPos(4.5, 80, 8.5);
+                    player.setPos(12.5, 80, 8.5);
+                    if (kind.equals("silent")) curser.setSilent(true);
+                    if (kind.equals("near_49")) player.setPos(53.5, 80, 8.5);
+                    if (kind.equals("far_51")) player.setPos(55.5, 80, 8.5);
+                    if (kind.equals("existing_1199")) player.addEffect(new net.minecraft.world.effect.MobEffectInstance(net.minecraft.world.effect.MobEffects.MINING_FATIGUE, 1199, 2));
+                    if (kind.equals("existing_1200")) player.addEffect(new net.minecraft.world.effect.MobEffectInstance(net.minecraft.world.effect.MobEffects.MINING_FATIGUE, 1200, 2));
+                    if (kind.equals("existing_amp1")) player.addEffect(new net.minecraft.world.effect.MobEffectInstance(net.minecraft.world.effect.MobEffects.MINING_FATIGUE, 5000, 1));
+                    if (kind.equals("creative")) player.setGameMode(net.minecraft.world.level.GameType.CREATIVE);
+                    if (kind.equals("adventure")) player.setGameMode(net.minecraft.world.level.GameType.ADVENTURE);
+                    curser.tickCount = 2400 - curser.getId() % 1200;
+                    curser.tick();
+                    var ef = player.getEffect(net.minecraft.world.effect.MobEffects.MINING_FATIGUE);
+                    dump.printf("curse_case %s %d %d %s%n", kind, ef == null ? -1 : ef.getDuration(),
+                        ef == null ? -1 : ef.getAmplifier(), client.events.stream().filter(e -> e.startsWith("game:")).toList());
+                }
+                player.setGameMode(net.minecraft.world.level.GameType.SURVIVAL);
+                curser.setSilent(false);
+                player.setPos(12.5, 80, 8.5);
+                player.removeAllEffects();
+            }
+            curser.discard();
+
+            // Land flopping and air supply on a fresh mob.
+            var lander = type.create(world, EntitySpawnReason.COMMAND);
+            lander.setPos(4.5, 89, 8.5);
+            lander.getRandom().setSeed(43);
+            lander.setDeltaMovement(net.minecraft.world.phys.Vec3.ZERO);
+            lander.setOnGround(true);
+            world.addFreshEntity(lander);
+            for (int tick = 0; tick < 12; tick++) {
+                lander.tickCount++;
+                lander.tick();
+                var data = lander.getEntityData().getNonDefaultValues();
+                boolean moving = data != null && data.stream().anyMatch(v -> v.id() == 16 && Boolean.TRUE.equals(v.value()));
+                dump.printf("land %s %d %s %s %d %b%n", name, tick, lander.getY(), lander.getDeltaMovement().y, lander.getAirSupply(), moving);
+            }
+            lander.discard();
+
+            // Lethal hit on a stationary guardian in water: check spikes, drops and XP.
+            var doomed = type.create(world, EntitySpawnReason.COMMAND);
+            doomed.setPos(4.5, 80, 8.5);
+            world.addFreshEntity(doomed);
+            for (int i = 0; i < 21; i++) { player.tick(); player.doTick(); }
+            player.setHealth(20);
+            doomed.hurtServer(world, world.damageSources().playerAttack(player), 1000);
+            dump.printf("spikes_lethal %s %s%n", name, 20.0f - player.getHealth());
+            for (int t = 0; t < 22; t++) { doomed.tickCount++; doomed.tick(); }
+            for (var drop : world.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, doomed.getBoundingBox().inflate(5))) {
+                dump.printf("drop %s %s%n", name, drop.getItem());
+                drop.discard();
+            }
+            int xp = 0;
+            for (var orb : world.getEntitiesOfClass(net.minecraft.world.entity.ExperienceOrb.class, doomed.getBoundingBox().inflate(5))) {
+                xp += orb.getValue();
+                orb.discard();
+            }
+            dump.printf("xp %s %d%n", name, xp);
+            doomed.discard();
+
+            // Peaceful despawn check.
+            var peacefulMob = type.create(world, EntitySpawnReason.COMMAND);
+            peacefulMob.setPos(4.5, 80, 8.5);
+            world.addFreshEntity(peacefulMob);
+            server.setDifficulty(Difficulty.PEACEFUL, true);
+            peacefulMob.checkDespawn();
+            dump.printf("peaceful_removed %s %b%n", name, peacefulMob.isRemoved());
+            peacefulMob.discard();
+            server.setDifficulty(Difficulty.NORMAL, true);
+        }
+        server.getPlayerList().remove(player);
+    }
+
+    static boolean flag16(net.minecraft.world.entity.Mob mob) {
+        var data = mob.getEntityData().getNonDefaultValues();
+        return data != null && data.stream().anyMatch(v -> v.id() == 16 && Boolean.TRUE.equals(v.value()));
+    }
+
+    static int beamId(net.minecraft.world.entity.Mob mob) {
+        var data = mob.getEntityData().getNonDefaultValues();
+        if (data == null) return 0;
+        return data.stream().filter(v -> v.id() == 17).map(v -> (Integer) v.value()).findFirst().orElse(0);
+    }
+
+    static net.minecraft.world.entity.Mob reviewMob(ServerLevel world, net.minecraft.world.entity.EntityType<? extends net.minecraft.world.entity.Mob> type, double x, double y, double z, long seed) {
+        var mob = type.create(world, EntitySpawnReason.COMMAND);
+        mob.setPos(x, y, z);
+        mob.getRandom().setSeed(seed);
+        world.addFreshEntity(mob);
+        return mob;
+    }
+
+    static void rest(ServerPlayer player) {
+        for (int i = 0; i < 21; i++) { player.tick(); player.doTick(); }
+        player.setHealth(20);
+    }
+
+    static void guardianBoxed(ServerLevel world) throws Exception {
+        var server = world.getServer();
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, server);
+        forceArea(world, 0);
+        var client = eventClient(world);
+        var player = client.join(world, "Diver");
+        player.setNoGravity(true);
+        player.setGameMode(net.minecraft.world.level.GameType.CREATIVE);
+        player.setPos(8.5, 95, 8.5);
+        server.setDifficulty(Difficulty.NORMAL, true);
+        var source = server.createCommandSourceStack().withSuppressedOutput();
+        java.util.function.Consumer<String> run = c -> server.getCommands().performPrefixedCommand(source, c);
+        run.accept("fill 0 77 0 15 77 15 stone");
+        run.accept("fill 0 88 0 15 88 15 stone");
+        for (var type : List.<net.minecraft.world.entity.EntityType<? extends net.minecraft.world.entity.Mob>>of(EntityTypes.GUARDIAN, EntityTypes.ELDER_GUARDIAN)) {
+            String kind = type == EntityTypes.GUARDIAN ? "guardian" : "elder_guardian";
+            for (int wait : new int[]{6, 40, 200}) {
+                for (boolean hit : new boolean[]{true, false}) {
+                    for (long seed = 0; seed < 100; seed++) {
+                        run.accept("fill 0 78 0 15 83 15 stone");
+                        run.accept("setblock 8 80 8 water");
+                        var mob = reviewMob(world, type, 8.5, 80, 8.5, seed);
+                        int t = 1;
+                        boolean early = false;
+                        for (; t <= 4 + wait; t++) {
+                            mob.tickCount = t;
+                            if (t == 4 && hit) mob.hurtServer(world, world.damageSources().playerAttack(player), 1);
+                            mob.tick();
+                            if (flag16(mob)) early = true;
+                        }
+                        run.accept("fill 0 78 0 15 83 15 water");
+                        int first = -1;
+                        for (int k = 0; k < 20; k++, t++) {
+                            mob.tickCount = t;
+                            mob.tick();
+                            if (first < 0 && flag16(mob)) first = k;
+                        }
+                        dump.printf("boxed %s %d %b %d %d %b %d%n", kind, wait, hit, seed, mob.getId() % 2, early, first);
+                        mob.discard();
+                    }
+                    dump.flush();
+                }
+            }
+        }
+        server.getPlayerList().remove(player);
+    }
+
+    static void guardianReview(ServerLevel world) throws Exception {
+        var server = world.getServer();
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, server);
+        forceArea(world, 0);
+        var client = eventClient(world);
+        var player = client.join(world, "Diver");
+        player.setNoGravity(true);
+        player.setPos(12.5, 80, 8.5);
+        var source = server.createCommandSourceStack();
+        server.getCommands().performPrefixedCommand(source, "fill 0 77 0 15 77 15 stone");
+        server.getCommands().performPrefixedCommand(source, "fill 0 78 0 15 83 15 water");
+        server.getCommands().performPrefixedCommand(source, "fill 0 88 0 15 88 15 stone");
+        server.setDifficulty(Difficulty.NORMAL, true);
+        var G = EntityTypes.GUARDIAN;
+
+        // 1. Swimming after a hit, against no hit, on 200 seeds per kind. The player is creative so nothing targets it.
+        player.setGameMode(net.minecraft.world.level.GameType.CREATIVE);
+        for (var type : List.of(G, EntityTypes.ELDER_GUARDIAN)) {
+            String kind = type == G ? "guardian" : "elder_guardian";
+            for (boolean hit : new boolean[]{false, true}) {
+                for (long seed = 0; seed < 200; seed++) {
+                    var mob = reviewMob(world, type, 4.5, 80, 8.5, seed);
+                    int first = -1;
+                    for (int t = 1; t <= 60; t++) {
+                        mob.tickCount = t;
+                        if (t == 4 && hit) mob.hurtServer(world, world.damageSources().playerAttack(player), 1);
+                        mob.tick();
+                        if (t >= 4 && first < 0 && flag16(mob)) first = t - 4;
+                    }
+                    dump.printf("rv stroll %s %b %d %d %d%n", kind, hit, seed, mob.getId() % 2, first);
+                    mob.discard();
+                }
+            }
+        }
+        player.setGameMode(net.minecraft.world.level.GameType.SURVIVAL);
+
+        // 2. Two guardians on one player, together and five ticks apart.
+        for (int lag : new int[]{0, 5}) {
+            rest(player);
+            player.setPos(12.5, 80, 8.5);
+            var a = reviewMob(world, G, 4.5, 80, 7.5, 43);
+            var b = reviewMob(world, G, 4.5, 80, 9.5, 44);
+            a.setTarget(player);
+            for (int t = 1; t <= 110; t++) {
+                if (t == 1 + lag) b.setTarget(player);
+                a.tickCount = t; a.tick();
+                b.tickCount = t; b.tick();
+                if (t >= 85) dump.printf("rv multi %d %d %s%n", lag, t, player.getHealth());
+            }
+            a.discard(); b.discard();
+        }
+
+        // 3. A strafing target, then a target that leaves follow range mid-charge.
+        rest(player);
+        {
+            var mob = reviewMob(world, G, 4.5, 80, 8.5, 43);
+            player.setPos(12.5, 80, 8.5);
+            mob.setTarget(player);
+            for (int t = 1; t <= 100; t++) {
+                player.setPos(12.5, 80, 8.5 + 3 * Math.sin(t * 0.3));
+                mob.tickCount = t; mob.tick();
+                dump.printf("rv strafe %d %b %b %s%n", t, beamId(mob) != 0, mob.getTarget() != null, player.getHealth());
+            }
+            mob.discard();
+        }
+        rest(player);
+        {
+            var mob = reviewMob(world, G, 4.5, 80, 8.5, 43);
+            player.setPos(12.5, 80, 8.5);
+            mob.setTarget(player);
+            for (int t = 1; t <= 40; t++) {
+                if (t == 30) player.setPos(24.5, 80, 8.5);
+                mob.tickCount = t; mob.tick();
+                if (t >= 28) dump.printf("rv away %d %b %b %s%n", t, beamId(mob) != 0, mob.getTarget() != null, player.getHealth());
+            }
+            mob.discard();
+            player.setPos(12.5, 80, 8.5);
+        }
+
+        // 4. A squid target held still with NoAI.
+        player.setGameMode(net.minecraft.world.level.GameType.CREATIVE);
+        {
+            var squid = reviewMob(world, EntityTypes.SQUID, 12.5, 80, 8.5, 1);
+            squid.setNoAi(true);
+            var mob = reviewMob(world, G, 4.5, 80, 8.5, 43);
+            mob.setTarget(squid);
+            for (int t = 1; t <= 100; t++) {
+                mob.tickCount = t; mob.tick();
+                dump.printf("rv squid %d %b %b %s%n", t, beamId(mob) == squid.getId(), mob.getTarget() == squid, squid.getHealth());
+            }
+            mob.discard(); squid.discard();
+        }
+        player.setGameMode(net.minecraft.world.level.GameType.SURVIVAL);
+
+        // 5. Elder curse against stronger fatigue and spectators.
+        var fatigueEffect = net.minecraft.world.effect.MobEffects.MINING_FATIGUE;
+        for (String kind : List.of("amp3_100", "amp3_5000", "amp2_inf", "spectator")) {
+            var elder = reviewMob(world, EntityTypes.ELDER_GUARDIAN, 4.5, 80, 8.5, 43);
+            client.events.clear();
+            player.removeAllEffects();
+            player.setPos(12.5, 80, 8.5);
+            switch (kind) {
+                case "amp3_100" -> player.addEffect(new net.minecraft.world.effect.MobEffectInstance(fatigueEffect, 100, 3));
+                case "amp3_5000" -> player.addEffect(new net.minecraft.world.effect.MobEffectInstance(fatigueEffect, 5000, 3));
+                case "amp2_inf" -> player.addEffect(new net.minecraft.world.effect.MobEffectInstance(fatigueEffect, -1, 2));
+                case "spectator" -> player.setGameMode(net.minecraft.world.level.GameType.SPECTATOR);
+            }
+            client.events.clear();
+            elder.tickCount = 2400 - elder.getId() % 1200;
+            elder.tick();
+            var ef = player.getEffect(fatigueEffect);
+            dump.printf("rv curse %s %d %d %s%n", kind, ef == null ? -9 : ef.getDuration(), ef == null ? -9 : ef.getAmplifier(),
+                client.events.stream().filter(e -> e.startsWith("game:0a")).toList());
+            player.setGameMode(net.minecraft.world.level.GameType.SURVIVAL);
+            player.removeAllEffects();
+            elder.discard();
+        }
+
+        // 6. Thorns X armour against the beam and against the spikes.
+        var enchantments = world.registryAccess().lookupOrThrow(Registries.ENCHANTMENT);
+        var chest = new ItemStack(Items.DIAMOND_CHESTPLATE);
+        chest.enchant(enchantments.getOrThrow(Enchantments.THORNS), 10);
+        player.setItemSlot(EquipmentSlot.CHEST, chest);
+        rest(player);
+        {
+            var mob = reviewMob(world, G, 4.5, 80, 8.5, 43);
+            player.setPos(12.5, 80, 8.5);
+            mob.setTarget(player);
+            for (int t = 1; t <= 100; t++) {
+                mob.tickCount = t; mob.tick();
+                if (player.getHealth() < 20) break;
+            }
+            dump.printf("rv thorns_beam %b %s%n", mob.getHealth() < 30, 20 - player.getHealth());
+            mob.discard();
+        }
+        rest(player);
+        {
+            var mob = reviewMob(world, G, 4.5, 80, 8.5, 43);
+            mob.hurtServer(world, world.damageSources().playerAttack(player), 1);
+            dump.printf("rv thorns_spikes %b %s%n", mob.getHealth() < 29, 20 - player.getHealth());
+            mob.discard();
+        }
+        player.setItemSlot(EquipmentSlot.CHEST, ItemStack.EMPTY);
+
+        // 7. Flopping on land in rain.
+        world.setRainLevel(1);
+        {
+            var lander = reviewMob(world, G, 4.5, 89, 8.5, 43);
+            lander.setDeltaMovement(Vec3.ZERO);
+            lander.setOnGround(true);
+            dump.printf("rv rain_at %b%n", world.isRainingAt(lander.blockPosition()));
+            for (int tick = 0; tick < 12; tick++) {
+                lander.tickCount++;
+                lander.tick();
+                dump.printf("rv rain %d %s %s %d %b%n", tick, lander.getY(), lander.getDeltaMovement().y, lander.getAirSupply(), flag16(lander));
+            }
+            lander.discard();
+        }
+        world.setRainLevel(0);
+
+        // 8. Two hits on a stationary guardian ten ticks apart: spikes on both?
+        for (int gap : new int[]{3, 12}) {
+            rest(player);
+            var mob = reviewMob(world, G, 4.5, 80, 8.5, 43);
+            player.setGameMode(net.minecraft.world.level.GameType.SURVIVAL);
+            mob.hurtServer(world, world.damageSources().playerAttack(player), 1);
+            float first = 20 - player.getHealth();
+            for (int t = 0; t < gap; t++) { mob.tickCount++; mob.tick(); player.tick(); player.doTick(); }
+            boolean moving = flag16(mob);
+            float before = player.getHealth();
+            mob.hurtServer(world, world.damageSources().playerAttack(player), 1);
+            dump.printf("rv rehit %d %s %b %s %s%n", gap, first, moving, before - player.getHealth(), mob.getHealth());
+            mob.discard();
+        }
+        server.getPlayerList().remove(player);
+
+        // 9. Sky through water with more blocks in the column.
+        var oceanView = (ServerLevelAccessor) Proxy.newProxyInstance(ServerLevelAccessor.class.getClassLoader(),
+            new Class<?>[] {ServerLevelAccessor.class}, (self, method, values) -> {
+                if (method.getName().equals("getSeaLevel")) return 63;
+                return method.isDefault()
+                    ? java.lang.reflect.InvocationHandler.invokeDefault(self, method, values)
+                    : method.invoke(world, values);
+            });
+        var cases = new java.util.LinkedHashMap<String, net.minecraft.world.level.block.state.BlockState>();
+        cases.put("bubble_55", Blocks.BUBBLE_COLUMN.defaultBlockState());
+        cases.put("seagrass_55", Blocks.SEAGRASS.defaultBlockState());
+        cases.put("kelp_top_55", Blocks.KELP.defaultBlockState());
+        cases.put("pickle_55", Blocks.SEA_PICKLE.defaultBlockState());
+        cases.put("packed_ice_62", Blocks.PACKED_ICE.defaultBlockState());
+        cases.put("blue_ice_62", Blocks.BLUE_ICE.defaultBlockState());
+        cases.put("frosted_ice_62", Blocks.FROSTED_ICE.defaultBlockState());
+        cases.put("leaves_55", Blocks.OAK_LEAVES.defaultBlockState().setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, true));
+        cases.put("prismarine_55", Blocks.PRISMARINE.defaultBlockState());
+        cases.put("glass_pane_55", Blocks.GLASS_PANE.defaultBlockState());
+        for (var entry : cases.entrySet()) {
+            for (int y = 48; y <= 90; y++) world.setBlock(new BlockPos(8, y, 8), Blocks.AIR.defaultBlockState(), 2);
+            for (int y = 49; y <= 62; y++) world.setBlock(new BlockPos(8, y, 8), Blocks.WATER.defaultBlockState(), 2);
+            int y = Integer.parseInt(entry.getKey().substring(entry.getKey().length() - 2));
+            world.setBlock(new BlockPos(8, y, 8), entry.getValue(), 2 | 16);
+            awaitRoofLight(world);
+            var actual = world.getBlockState(new BlockPos(8, y, 8));
+            dump.printf("rv sky %s %b %s%n", entry.getKey(), oceanView.canSeeSkyFromBelowWater(new BlockPos(8, 50, 8)), actual);
+        }
+    }
+
+    static void guardianSpawns(ServerLevel world) throws Exception {
+        var type = EntityTypes.GUARDIAN;
+        var category = type.getCategory();
+        dump.printf("cap %s %d %d%n", category, category.getMaxInstancesPerChunk(),
+            type.create(world, EntitySpawnReason.NATURAL).getMaxSpawnClusterSize());
+        var point = new BlockPos(8, 50, 8);
+        for (var difficulty : Difficulty.values()) {
+            for (boolean sky : new boolean[]{false, true}) {
+                for (String column : List.of("www", "wwa", "wws", "sww", "waw", "wpw", "pww", "wpp")) {
+                    var level = (ServerLevelAccessor) Proxy.newProxyInstance(ServerLevelAccessor.class.getClassLoader(),
+                        new Class<?>[] {ServerLevelAccessor.class}, (self, method, values) -> {
+                            return switch (method.getName()) {
+                                case "getBlockState", "getFluidState" -> {
+                                    int i = ((BlockPos)values[0]).getY() - point.getY() + 1;
+                                    var block = switch (i < 0 || i > 2 ? 'a' : column.charAt(i)) {
+                                        case 'w' -> Blocks.WATER;
+                                        case 's' -> Blocks.STONE;
+                                        case 'p' -> Blocks.SEAGRASS;
+                                        default -> Blocks.AIR;
+                                    };
+                                    var state = block.defaultBlockState();
+                                    yield method.getName().equals("getBlockState") ? state : state.getFluidState();
+                                }
+                                case "getDifficulty" -> difficulty;
+                                case "canSeeSky", "canSeeSkyFromBelowWater" -> sky;
+                                default -> method.isDefault()
+                                    ? java.lang.reflect.InvocationHandler.invokeDefault(self, method, values)
+                                    : method.invoke(world, values);
+                            };
+                        });
+                    int count = 0;
+                    if (SpawnPlacements.isSpawnPositionOk(type, level, point)) {
+                        for (int seed = 0; seed < 512; seed++)
+                            if (SpawnPlacements.checkSpawnRules(type, level, EntitySpawnReason.NATURAL, point,
+                                    new LegacyRandomSource(seed * 7919L))) count++;
+                    }
+                    dump.printf("placement %s %b %s %d%n", difficulty, sky, column, count);
+                }
+            }
+        }
+        // Real-world sky-from-below-water cases (with normal overworld sea level 63).
+        forceArea(world, 0);
+        var oceanView = (ServerLevelAccessor) Proxy.newProxyInstance(ServerLevelAccessor.class.getClassLoader(),
+            new Class<?>[] {ServerLevelAccessor.class}, (self, method, values) -> {
+                if (method.getName().equals("getSeaLevel")) return 63;
+                return method.isDefault()
+                    ? java.lang.reflect.InvocationHandler.invokeDefault(self, method, values)
+                    : method.invoke(world, values);
+            });
+        for (String scenario : List.of(
+            "open_50", "stone_55", "stone_62", "stone_63", "stone_70",
+            "glass_55", "ice_62", "kelp_55", "wslab_55", "above_sea_open", "above_sea_stone"
+        )) {
+            for (int y = 48; y <= 80; y++) world.setBlockAndUpdate(new BlockPos(8, y, 8), Blocks.AIR.defaultBlockState());
+            BlockPos sample;
+            if (scenario.startsWith("above_sea")) {
+                sample = new BlockPos(8, 70, 8);
+                for (int y = 69; y <= 71; y++) world.setBlockAndUpdate(new BlockPos(8, y, 8), Blocks.WATER.defaultBlockState());
+                if (scenario.equals("above_sea_stone")) world.setBlockAndUpdate(new BlockPos(8, 75, 8), Blocks.STONE.defaultBlockState());
+            } else {
+                sample = new BlockPos(8, 50, 8);
+                for (int y = 49; y <= 62; y++) world.setBlockAndUpdate(new BlockPos(8, y, 8), Blocks.WATER.defaultBlockState());
+                switch (scenario) {
+                    case "stone_55" -> world.setBlockAndUpdate(new BlockPos(8, 55, 8), Blocks.STONE.defaultBlockState());
+                    case "stone_62" -> world.setBlockAndUpdate(new BlockPos(8, 62, 8), Blocks.STONE.defaultBlockState());
+                    case "stone_63" -> world.setBlockAndUpdate(new BlockPos(8, 63, 8), Blocks.STONE.defaultBlockState());
+                    case "stone_70" -> world.setBlockAndUpdate(new BlockPos(8, 70, 8), Blocks.STONE.defaultBlockState());
+                    case "glass_55" -> world.setBlockAndUpdate(new BlockPos(8, 55, 8), Blocks.GLASS.defaultBlockState());
+                    case "ice_62" -> world.setBlockAndUpdate(new BlockPos(8, 62, 8), Blocks.ICE.defaultBlockState());
+                    case "kelp_55" -> world.setBlockAndUpdate(new BlockPos(8, 55, 8), Blocks.KELP_PLANT.defaultBlockState());
+                    case "wslab_55" -> world.setBlockAndUpdate(new BlockPos(8, 55, 8), Blocks.OAK_SLAB.defaultBlockState()
+                        .setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, true));
+                }
+            }
+            awaitRoofLight(world);
+            dump.printf("sky_water %s %b%n", scenario, oceanView.canSeeSkyFromBelowWater(sample));
+        }
+    }
+
     static void waterSpawns(ServerLevel world) {
         var attribute = net.minecraft.world.attribute.EnvironmentAttributes.NATURAL_MOB_SPAWNS;
         var biomes = world.registryAccess().lookupOrThrow(Registries.BIOME);
@@ -5827,7 +8652,7 @@ public final class MobProbe {
         for (String biome : List.of("ocean", "lush_caves")) {
             var key = ResourceKey.create(Registries.BIOME, Identifier.parse(biome));
             var holder = biomes.getOrThrow(key);
-            for (int y : new int[] {-40, 29, 30, 31, 32, 33, 34, 48, 49, 50, 51, 52, 53, 61, 62, 63, 64, 65, 100}) {
+            for (int y : new int[] {-40, 29, 30, 31, 32, 33, 34, 36, 37, 38, 39, 40, 44, 48, 49, 50, 51, 52, 53, 61, 62, 63, 64, 65, 100}) {
                 var point = new BlockPos(8, y, 8);
                 for (int light : new int[] {0, 1, 7, 15}) {
                     // Four blocks from two below the spawn to one above.
@@ -5871,6 +8696,43 @@ public final class MobProbe {
                     }
                 }
             }
+        }
+        for (var type : List.<net.minecraft.world.entity.EntityType<? extends Mob>>of(EntityTypes.FROG, EntityTypes.TURTLE)) {
+            for (int y : new int[] {40, 58, 62, 63, 64, 65, 66, 67, 68, 80}) for (int light : new int[] {0, 7, 8, 9, 15}) {
+                var point = new BlockPos(8, y, 8);
+                for (var ground : List.of(Blocks.GRASS_BLOCK, Blocks.MUD, Blocks.SAND, Blocks.RED_SAND, Blocks.MANGROVE_ROOTS, Blocks.MUDDY_MANGROVE_ROOTS, Blocks.CLAY, Blocks.STONE)) {
+                    var level = (ServerLevelAccessor) Proxy.newProxyInstance(ServerLevelAccessor.class.getClassLoader(),
+                        new Class<?>[] {ServerLevelAccessor.class}, (self, method, values) -> switch (method.getName()) {
+                            case "getBlockState", "getFluidState" -> {
+                                var state = (((BlockPos)values[0]).getY() < y ? ground : Blocks.AIR).defaultBlockState();
+                                yield method.getName().equals("getBlockState") ? state : state.getFluidState();
+                            }
+                            case "getSeaLevel" -> 63;
+                            case "getRawBrightness", "getBrightness", "getMaxLocalRawBrightness" -> light;
+                            default -> method.isDefault()
+                                ? java.lang.reflect.InvocationHandler.invokeDefault(self, method, values)
+                                : method.invoke(world, values);
+                        });
+                    int count = 0;
+                    if (SpawnPlacements.isSpawnPositionOk(type, level, point))
+                        for (int seed = 0; seed < 128; seed++)
+                            if (SpawnPlacements.checkSpawnRules(type, level, EntitySpawnReason.NATURAL, point, new LegacyRandomSource(seed * 7919L))) count++;
+                    dump.printf("land %s %d %d %s %d%n", BuiltInRegistries.ENTITY_TYPE.getKey(type), y, light, BuiltInRegistries.BLOCK.getKey(ground), count);
+                }
+            }
+            int young = 0;
+            for (int seed = 0; seed < 512; seed++) {
+                net.minecraft.world.entity.SpawnGroupData group = null;
+                for (int i = 0; i < 5; i++) {
+                    var mob = type.create(world, EntitySpawnReason.NATURAL);
+                    mob.setPos(8.5, 64, 8.5);
+                    mob.getRandom().setSeed(seed * 7919L + i * 17);
+                    group = mob.finalizeSpawn(world, world.getCurrentDifficultyAt(new BlockPos(8, 64, 8)), EntitySpawnReason.NATURAL, group);
+                    if (mob.isBaby()) young++;
+                    if (seed == 0 && i == 0) dump.printf("first %s %s%n", BuiltInRegistries.ENTITY_TYPE.getKey(type), saveMob(world, mob));
+                }
+            }
+            dump.printf("young %s %d%n", BuiltInRegistries.ENTITY_TYPE.getKey(type), young);
         }
         var at = new BlockPos(8, 50, 8);
         for (var type : waterTypes()) {
@@ -5982,24 +8844,67 @@ public final class MobProbe {
         batCase(world, "y0-roof7-grass", new BlockPos(200, 0, 8));
     }
 
-    static void rabbitSpawns(ServerLevel world) throws Exception {
+    static void wildlifeSpawns(ServerLevel world) throws Exception {
+        var floors = List.of(Blocks.GRASS_BLOCK, Blocks.SNOW, Blocks.SNOW_BLOCK, Blocks.POWDER_SNOW, Blocks.STONE, Blocks.PACKED_ICE, Blocks.GRAVEL,
+            Blocks.PODZOL, Blocks.COARSE_DIRT, Blocks.DIRT, Blocks.MYCELIUM, Blocks.MOSS_BLOCK, Blocks.SAND, Blocks.RED_SAND, Blocks.TERRACOTTA, Blocks.ICE, Blocks.BLUE_ICE);
+        for (var type : List.of(EntityTypes.GOAT, EntityTypes.FOX, EntityTypes.ARMADILLO, EntityTypes.PANDA, EntityTypes.POLAR_BEAR)) {
+            dump.printf("mob %s%n", BuiltInRegistries.ENTITY_TYPE.getKey(type));
+            var point = new BlockPos(8, 80, 8);
+            world.setBlock(point.below(), Blocks.GRASS_BLOCK.defaultBlockState(), 2);
+            for (int up = 0; up < 2; up++)
+                for (var block : List.of(Blocks.AIR, Blocks.SNOW, Blocks.SHORT_GRASS, Blocks.SWEET_BERRY_BUSH, Blocks.FIRE, Blocks.WITHER_ROSE, Blocks.WATER,
+                        Blocks.POWDER_SNOW, Blocks.REDSTONE_WIRE, Blocks.RAIL, Blocks.LEVER, Blocks.OAK_LEAVES, Blocks.STONE_SLAB, Blocks.STONE)) {
+                    world.setBlock(point.above(up), block.defaultBlockState(), 18);
+                    // Some go out as soon as they are placed without support.
+                    if (world.getBlockState(point.above(up)).is(block))
+                        dump.printf("cell %s %d %b%n", BuiltInRegistries.BLOCK.getKey(block), up, SpawnPlacements.isSpawnPositionOk(type, world, point));
+                    world.setBlock(point.above(up), Blocks.AIR.defaultBlockState(), 18);
+                }
+            groups(world, type, floors, tag -> type == EntityTypes.GOAT ? "" + tag.getBooleanOr("IsScreamingGoat", false)
+                : type == EntityTypes.PANDA ? tag.getStringOr("MainGene", "-") + ":" + tag.getStringOr("HiddenGene", "-") + ":" + tag.getFloatOr("Health", 0)
+                    + ":" + bases(tag)
+                : tag.getStringOr("Type", "-") + ":" + tag.getCompoundOrEmpty("equipment").getCompoundOrEmpty("mainhand").getStringOr("id", ""));
+        }
+    }
+
+    /** The attribute bases a mob saves, in the order it saves them. */
+    static String bases(CompoundTag tag) {
+        var bases = new StringBuilder();
+        for (var entry : tag.getListOrEmpty("attributes"))
+            bases.append(((CompoundTag) entry).getStringOr("id", "").replace("minecraft:", "")).append('=')
+                .append(((CompoundTag) entry).getDoubleOr("base", 0)).append(';');
+        return bases.toString();
+    }
+
+    /** Where a mob may spawn, its packs in every biome and 32 of its largest groups in each. */
+    static void groups(ServerLevel world, net.minecraft.world.entity.EntityType<? extends Mob> type, List<net.minecraft.world.level.block.Block> floors,
+            java.util.function.Function<CompoundTag, String> traits) throws Exception {
         var point = new BlockPos(8, 80, 8);
         var field = Level.class.getDeclaredField("random");
         field.setAccessible(true);
         var rng = new LegacyRandomSource(0);
         field.set(world, rng);
         world.getChunk(0, 0);
-        for (var floor : List.of(Blocks.SAND, Blocks.GRASS_BLOCK, Blocks.SNOW_BLOCK, Blocks.STONE)) {
-            world.setBlockAndUpdate(point.below(), floor.defaultBlockState());
-            for (int light : new int[]{0, 8, 9, 15}) {
-                var level = (ServerLevelAccessor) Proxy.newProxyInstance(ServerLevelAccessor.class.getClassLoader(),
-                    new Class<?>[]{ServerLevelAccessor.class}, (self, method, args) -> switch (method.getName()) {
-                        case "getRawBrightness", "getMaxLocalRawBrightness", "getBrightness" -> light;
-                        default -> method.invoke(world, args);
-                    });
-                dump.printf("floor %s %d %b%n", BuiltInRegistries.BLOCK.getKey(floor), light,
-                    SpawnPlacements.isSpawnPositionOk(EntityTypes.RABBIT, level, point)
-                    && SpawnPlacements.checkSpawnRules(EntityTypes.RABBIT, level, EntitySpawnReason.NATURAL, point, RandomSource.create(42)));
+        java.util.function.IntPredicate allowed = light -> {
+            var level = (ServerLevelAccessor) Proxy.newProxyInstance(ServerLevelAccessor.class.getClassLoader(),
+                new Class<?>[]{ServerLevelAccessor.class}, (self, method, args) -> switch (method.getName()) {
+                    case "getRawBrightness", "getMaxLocalRawBrightness", "getBrightness" -> light;
+                    default -> method.invoke(world, args);
+                });
+            return SpawnPlacements.isSpawnPositionOk(type, level, point)
+                && SpawnPlacements.checkSpawnRules(type, level, EntitySpawnReason.NATURAL, point, RandomSource.create(42));
+        };
+        // Bears take ice for ground in some biomes.
+        for (String biome : type == EntityTypes.POLAR_BEAR ? List.of("snowy_plains", "ice_spikes", "frozen_ocean", "deep_frozen_ocean") : List.of("")) {
+            if (!biome.isEmpty()) {
+                world.getServer().getCommands().performPrefixedCommand(world.getServer().createCommandSourceStack().withSuppressedOutput(),
+                    "fillbiome 0 76 0 15 83 15 " + biome);
+                dump.printf("in minecraft:%s%n", biome);
+            }
+            for (var floor : floors) {
+                world.setBlockAndUpdate(point.below(), floor.defaultBlockState());
+                for (int light : new int[]{0, 8, 9, 15})
+                    dump.printf("floor %s %d %b%n", BuiltInRegistries.BLOCK.getKey(floor), light, allowed.test(light));
             }
         }
         for (var biome : world.registryAccess().lookupOrThrow(Registries.BIOME).listElements().toList()) {
@@ -6009,7 +8914,7 @@ public final class MobProbe {
             dump.printf("biome %s%n", biome.getRegisteredName());
             for (var row : packs.getMobsToSpawn(MobCategory.CREATURE).unwrap()) {
                 var pack = row.value();
-                if (pack.type() != EntityTypes.RABBIT) continue;
+                if (pack.type() != type) continue;
                 dump.printf("pack %d %d %d%n", row.weight(), pack.count().minInclusive(), pack.count().maxInclusive());
                 world.getServer().getCommands().performPrefixedCommand(world.getServer().createCommandSourceStack().withSuppressedOutput(),
                     "fillbiome 0 76 0 15 83 15 " + biome.getRegisteredName());
@@ -6017,12 +8922,12 @@ public final class MobProbe {
                     net.minecraft.world.entity.SpawnGroupData group = null;
                     rng.setSeed(seed * 7919L);
                     for (int member = 0; member < pack.count().maxInclusive(); member++) {
-                        var mob = EntityTypes.RABBIT.create(world, EntitySpawnReason.NATURAL);
+                        var mob = type.create(world, EntitySpawnReason.NATURAL);
                         mob.setPos(Vec3.atBottomCenterOf(point));
                         mob.getRandom().setSeed(seed * 179L + member);
                         group = mob.finalizeSpawn(world, world.getCurrentDifficultyAt(point), EntitySpawnReason.NATURAL, group);
                         var tag = saveMob(world, mob);
-                        dump.printf("member %d %d %d %d %b %s %d%n", seed * 7919, member, mob.getAge(), tag.getIntOr("RabbitType", -1),
+                        dump.printf("member %d %d %d %s %b %s %d%n", seed * 7919, member, ((net.minecraft.world.entity.AgeableMob) mob).getAge(), traits.apply(tag),
                             mob.isLeftHanded(), mob.getAttributeValue(Attributes.FOLLOW_RANGE), rng.nextInt());
                     }
                 }
@@ -6669,6 +9574,10 @@ public final class MobProbe {
             passes(world, new BlockPos(70, y, 7));
             return;
         }
+        if (scenario.equals("aborts")) {
+            aborts(world);
+            return;
+        }
         if (scenario.equals("caps")) {
             capLayouts(world, spacing);
             return;
@@ -6775,13 +9684,11 @@ public final class MobProbe {
         species.addAll(List.of(EntityTypes.PILLAGER, EntityTypes.BLAZE, EntityTypes.WITHER_SKELETON));
         boolean regional = System.getenv("GLOWBERRY_REGIONAL_SETUP") != null;
         if (regional) {
-            species.addAll(List.of(EntityTypes.SKELETON_HORSE, EntityTypes.CAMEL_HUSK, EntityTypes.ZOMBIE_NAUTILUS,
-                EntityTypes.ZOGLIN, EntityTypes.PIGLIN_BRUTE, EntityTypes.VILLAGER, EntityTypes.PHANTOM,
-                EntityTypes.CREAKING, EntityTypes.SILVERFISH, EntityTypes.CAVE_SPIDER, EntityTypes.ENDERMITE,
-                EntityTypes.COPPER_GOLEM, EntityTypes.BEE, EntityTypes.IRON_GOLEM, EntityTypes.SNOW_GOLEM,
-                EntityTypes.VINDICATOR, EntityTypes.EVOKER, EntityTypes.RAVAGER, EntityTypes.VEX, EntityTypes.GIANT,
-                EntityTypes.ILLUSIONER, EntityTypes.TADPOLE, EntityTypes.CAT, EntityTypes.WANDERING_TRADER,
-                EntityTypes.MULE, EntityTypes.TRADER_LLAMA, EntityTypes.FROSTBITE));
+            for (var type : BuiltInRegistries.ENTITY_TYPE) {
+                var entity = type.create(world, EntitySpawnReason.NATURAL);
+                if (entity instanceof Mob) species.add(type);
+                if (entity != null) entity.discard();
+            }
         }
         for (int plot = 0; plot < (regional ? 11 : 1); plot++) {
             int setupSeeds = !regional ? 8 : plot == 1 ? 150 : 32;
@@ -6841,7 +9748,88 @@ public final class MobProbe {
         }
         field.set(world, rng);
         if (regional) return;
+        for (var biome : List.of("plains", "birch_forest", "soul_sand_valley", "warped_forest", "river", "lush_caves")) {
+            paintBiome(world, biome);
+            if (biome.equals("river")) {
+                var src = world.getServer().createCommandSourceStack().withSuppressedOutput();
+                world.getServer().getCommands().performPrefixedCommand(src, "fill 16 -61 -48 127 -61 63 clay");
+                world.getServer().getCommands().performPrefixedCommand(src, "fill 16 -60 -48 127 -59 63 water");
+            }
+            dump.printf("plot %s%n", world.getBiome(point).getRegisteredName());
+            for (var category : MobCategory.values()) {
+                if (category == MobCategory.MISC) continue;
+                spawnPasses(world, category, rng, category == MobCategory.MONSTER && !biome.equals("river") && !biome.equals("lush_caves") ? 400 : 64);
+            }
+        }
+    }
+
+    static void paintBiome(ServerLevel world, String biome) {
         var src = world.getServer().createCommandSourceStack().withSuppressedOutput();
+        for (int cx = 1; cx <= 7; cx++) for (int cz = -3; cz <= 3; cz++)
+            world.getServer().getCommands().performPrefixedCommand(src, "fillbiome " + (cx * 16) + " -64 " + (cz * 16)
+                + " " + (cx * 16 + 15) + " -33 " + (cz * 16 + 15) + " " + biome);
+    }
+
+    /** Every pack of every biome over ground that changes from one block to the next, so most of them fail part way. */
+    static void aborts(ServerLevel world) throws Exception {
+        var field = Level.class.getDeclaredField("random");
+        field.setAccessible(true);
+        var rng = new LegacyRandomSource(0);
+        field.set(world, rng);
+        for (int x = 16; x < 128; x++) for (int z = -48; z < 64; z++) {
+            var at = new BlockPos(x, -61, z);
+            switch (Math.floorMod(x * 3 + z * 5, 7)) {
+                case 0, 1 -> {
+                    world.setBlock(at, Blocks.WATER.defaultBlockState(), 2);
+                    world.setBlock(at.above(), Blocks.WATER.defaultBlockState(), 2);
+                }
+                case 2 -> world.setBlock(at.above(), Blocks.GLASS.defaultBlockState(), 2);
+                case 3 -> world.setBlock(at, Blocks.SAND.defaultBlockState(), 2);
+                default -> {}
+            }
+        }
+        for (var biome : world.registryAccess().lookupOrThrow(Registries.BIOME).listElements().toList()) {
+            var settings = biome.value().getAttributes().get(net.minecraft.world.attribute.EnvironmentAttributes.NATURAL_MOB_SPAWNS);
+            if (settings == null) continue;
+            var lists = settings.applyModifier(net.minecraft.world.level.biome.MobSpawnSettings.EMPTY);
+            paintBiome(world, biome.getRegisteredName());
+            dump.printf("plot %s mosaic%n", biome.getRegisteredName());
+            for (var category : MobCategory.values())
+                if (category != MobCategory.MISC && !lists.getMobsToSpawn(category).isEmpty()) spawnPasses(world, category, rng, 48);
+        }
+        footing(world, rng);
+    }
+
+    /** Mobs on each floor they may stand on, as the sky goes dark. */
+    static void footing(ServerLevel world, RandomSource rng) throws Exception {
+        var source = world.getServer().createCommandSourceStack().withSuppressedOutput();
+        for (var plot : new String[] {"desert sand", "snowy_plains snow_block", "snowy_slopes stone", "snowy_slopes grass_block",
+                "grove coarse_dirt", "taiga podzol", "swamp grass_block", "mangrove_swamp mud", "mushroom_fields mycelium",
+                "windswept_hills gravel", "beach sand", "sparse_jungle oak_leaves", "sparse_jungle oak_log", "frozen_ocean ice",
+                "nether_wastes netherrack", "crimson_forest crimson_nylium"}) {
+            var f = plot.split(" ");
+            var floor = BuiltInRegistries.BLOCK.getValue(net.minecraft.resources.Identifier.withDefaultNamespace(f[1])).defaultBlockState();
+            for (int x = 16; x < 128; x++) for (int z = -48; z < 64; z++) {
+                world.setBlock(new BlockPos(x, -60, z), Blocks.AIR.defaultBlockState(), 2);
+                world.setBlock(new BlockPos(x, -61, z), floor, 2);
+            }
+            paintBiome(world, "minecraft:" + f[0]);
+            int last = -1;
+            for (int time = 11800; time < 14000; time += 20) {
+                world.getServer().getCommands().performPrefixedCommand(source, "time set " + time);
+                world.updateSkyBrightness();
+                int shade = world.getSkyDarken();
+                if (shade == last) continue;
+                last = shade;
+                dump.printf("plot minecraft:%s footing %s %d%n", f[0], f[1], shade);
+                var nether = f[0].startsWith("nether") || f[0].startsWith("crimson");
+                spawnPasses(world, nether ? MobCategory.MONSTER : MobCategory.CREATURE, rng, 12);
+            }
+        }
+    }
+
+    /** What one chunk's attempts at a category look at and place, and the draw that comes after them. */
+    static void spawnPasses(ServerLevel world, MobCategory category, RandomSource rng, int trials) throws Exception {
         var chunk = world.getChunk(4, 0);
         var stateClass = Class.forName("net.minecraft.world.level.NaturalSpawner$SpawnState");
         var can = stateClass.getDeclaredMethod("canSpawn", net.minecraft.world.entity.EntityType.class, Level.class, BlockPos.class,
@@ -6853,40 +9841,26 @@ public final class MobProbe {
             var c = world.getChunkSource().getChunkNow(ChunkPos.getX(pos), ChunkPos.getZ(pos));
             if (c != null) consume.accept(c);
         };
-        for (var biome : List.of("plains", "birch_forest", "soul_sand_valley", "warped_forest", "river", "lush_caves")) {
-            for (int cx = 1; cx <= 7; cx++) for (int cz = -3; cz <= 3; cz++)
-                world.getServer().getCommands().performPrefixedCommand(src, "fillbiome " + (cx * 16) + " -64 " + (cz * 16)
-                    + " " + (cx * 16 + 15) + " -33 " + (cz * 16 + 15) + " " + biome);
-            if (biome.equals("river")) {
-                world.getServer().getCommands().performPrefixedCommand(src, "fill 16 -61 -48 127 -61 63 clay");
-                world.getServer().getCommands().performPrefixedCommand(src, "fill 16 -60 -48 127 -59 63 water");
-            }
-            dump.printf("plot %s%n", world.getBiome(point).getRegisteredName());
-            for (var category : MobCategory.values()) {
-                if (category == MobCategory.MISC) continue;
-                int trials = category == MobCategory.MONSTER && !biome.equals("river") && !biome.equals("lush_caves") ? 400 : 64;
-                for (int seed = 0; seed < trials; seed++) {
-                    discardPlotEntities(world);
-                    var state = NaturalSpawner.createState(289, world, all,
-                        new LocalMobCapCalculator(world.getChunkSource().chunkMap));
-                    rng.setSeed(seed);
-                    dump.printf("pass %d %d%n", category.ordinal(), seed);
-                    NaturalSpawner.spawnCategoryForChunk(category, world, chunk,
-                        (type, level, pos, c) -> {
-                            try {
-                                boolean ok = (boolean) can.invoke(state, type, level, pos, c);
-                                dump.printf("candidate %s %d %d %d %s%n", BuiltInRegistries.ENTITY_TYPE.getKey(type),
-                                    pos.getX(), pos.getY(), pos.getZ(), ok);
-                                return ok;
-                            } catch (Exception ex) { throw new RuntimeException(ex); }
-                        }, (spawned, c) -> {
-                            try { after.invoke(state, spawned, c); } catch (Exception ex) { throw new RuntimeException(ex); }
-                            dump.printf("placed %s %s %s %s%n", BuiltInRegistries.ENTITY_TYPE.getKey(spawned.getType()),
-                                spawned.getX(), spawned.getY(), spawned.getZ());
-                        });
-                    dump.printf("next %d%n", rng.nextInt());
-                }
-            }
+        for (int seed = 0; seed < trials; seed++) {
+            discardPlotEntities(world);
+            var state = NaturalSpawner.createState(289, world, all,
+                new LocalMobCapCalculator(world.getChunkSource().chunkMap));
+            rng.setSeed(seed);
+            dump.printf("pass %d %d%n", category.ordinal(), seed);
+            NaturalSpawner.spawnCategoryForChunk(category, world, chunk,
+                (type, level, pos, c) -> {
+                    try {
+                        boolean ok = (boolean) can.invoke(state, type, level, pos, c);
+                        dump.printf("candidate %s %d %d %d %s%n", BuiltInRegistries.ENTITY_TYPE.getKey(type),
+                            pos.getX(), pos.getY(), pos.getZ(), ok);
+                        return ok;
+                    } catch (Exception ex) { throw new RuntimeException(ex); }
+                }, (spawned, c) -> {
+                    try { after.invoke(state, spawned, c); } catch (Exception ex) { throw new RuntimeException(ex); }
+                    dump.printf("placed %s %s %s %s%n", BuiltInRegistries.ENTITY_TYPE.getKey(spawned.getType()),
+                        spawned.getX(), spawned.getY(), spawned.getZ());
+                });
+            dump.printf("next %d%n", rng.nextInt());
         }
     }
 
@@ -8159,6 +11133,88 @@ public final class MobProbe {
         for (var at : BlockPos.betweenClosed(x0, y, z0, x1, y, z1)) world.setBlock(at, Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
     }
 
+    static void swimming(ServerLevel world) throws Exception {
+        var server = world.getServer();
+        server.setDifficulty(Difficulty.NORMAL, true);
+        world.getGameRules().set(GameRules.SPAWN_MOBS, false, server);
+        forceArea(world, 3);
+        var source = server.createCommandSourceStack().withSuppressedOutput();
+        var player = new CombatClient().join(world, "Target");
+        player.setGameMode(GameType.SPECTATOR);
+        platform(world, -24, -24, 24, 24, 59);
+        for (var at : BlockPos.betweenClosed(-24, 60, -24, 24, 70, 24)) {
+            var block = at.getY() >= 63 ? Blocks.AIR : at.getX() < 0 ? Blocks.STONE : Blocks.WATER;
+            world.setBlock(at, block.defaultBlockState(), Block.UPDATE_CLIENTS);
+        }
+        var walker = EntityTypes.DROWNED.create(world, EntitySpawnReason.COMMAND);
+        walker.setPos(-8.5, 63, 0.5);
+        world.tickNonPassenger(walker);
+        dump.printf("land %b%n", walker.onGround());
+        player.teleportTo(-3.5, 63, 0.5);
+        for (int depth : new int[]{3, 1}) {
+            if (depth == 1) platform(world, 0, -24, 24, 24, 61);
+            for (String sky : List.of("day", "night", "storm")) {
+                server.getCommands().performPrefixedCommand(source, "time set " + (sky.equals("night") ? "midnight" : "noon"));
+                server.getCommands().performPrefixedCommand(source, "weather " + (sky.equals("storm") ? "thunder" : "clear"));
+                for (int w = 0; w < 400; w++) world.tick(() -> true);
+                world.environmentAttributes().invalidateTickCache();
+                for (boolean chase : new boolean[]{false, true}) {
+                    player.setGameMode(chase ? GameType.SURVIVAL : GameType.SPECTATOR);
+                    for (double x : new double[]{3.5, 9.5}) {
+                        var ticks = new ArrayList<Integer>();
+                        for (int i = 0; i < 64; i++) {
+                            var mob = EntityTypes.DROWNED.create(world, EntitySpawnReason.COMMAND);
+                            mob.setPos(x, 62, 0.5);
+                            mob.getRandom().setSeed(i * 123L);
+                            for (int t = 1; t <= 400; t++) {
+                                world.tickNonPassenger(mob);
+                                if (mob.getX() < 0) { ticks.add(t); break; }
+                            }
+                        }
+                        java.util.Collections.sort(ticks);
+                        dump.printf("bank %d %s %b %.1f %d %d%n", depth, sky, chase, x, ticks.size(),
+                            ticks.isEmpty() ? 0 : ticks.get(ticks.size() / 2));
+                        dump.flush();
+                    }
+                }
+            }
+        }
+        server.getPlayerList().remove(player);
+        platform(world, -2, -2, 4, 2, 99);
+        world.setBlock(new BlockPos(1, 100, 0), Blocks.STONE_SLAB.defaultBlockState(), Block.UPDATE_CLIENTS);
+        world.setBlock(new BlockPos(2, 100, 0), Blocks.STONE.defaultBlockState(), Block.UPDATE_CLIENTS);
+        var horse = EntityTypes.HORSE.create(world, EntitySpawnReason.COMMAND);
+        horse.setPos(0.25, 100, 0.5);
+        horse.setOnGround(true);
+        horse.move(net.minecraft.world.entity.MoverType.SELF, new Vec3(1.5, -0.08, 0));
+        dump.printf("step %s%n", vector(horse.position()));
+        for (var at : BlockPos.betweenClosed(-12, 110, -12, 12, 130, 12)) {
+            world.setBlock(at, Blocks.WATER.defaultBlockState(), Block.UPDATE_CLIENTS);
+        }
+        for (var type : List.of(EntityTypes.COD, EntityTypes.TADPOLE, EntityTypes.AXOLOTL)) {
+            for (int i = 0; i < 256; i++) {
+                var mob = type.create(world, EntitySpawnReason.COMMAND);
+                mob.setPos(0.5, 120, 0.5);
+                mob.getRandom().setSeed(i * 123L);
+                for (int t = 1; t <= 400; t++) {
+                    world.tickNonPassenger(mob);
+                    var path = mob.getNavigation().getPath();
+                    if (path == null) continue;
+                    int diagonal = 0;
+                    for (int j = 1; j < path.getNodeCount(); j++) {
+                        var delta = path.getNodePos(j).subtract(path.getNodePos(j - 1));
+                        if (delta.getX() != 0 && delta.getZ() != 0) diagonal++;
+                    }
+                    int gap = path.getNodePos(path.getNodeCount() - 1).distManhattan(path.getTarget());
+                    var to = path.getTarget().subtract(path.getNodePos(0));
+                    dump.printf("idle %s %d %d %d %d %d %d %d%n", BuiltInRegistries.ENTITY_TYPE.getKey(type).getPath(),
+                        t, path.getNodeCount() - 1, diagonal, gap, to.getX(), to.getY(), to.getZ());
+                    break;
+                }
+            }
+        }
+    }
+
     static void variantGroups(ServerLevel world) throws Exception {
         var server = world.getServer();
         server.setDifficulty(Difficulty.NORMAL, true);
@@ -8394,10 +11450,16 @@ public final class MobProbe {
             player.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
             player.setPos(26.5, 80, 8.5);
             // Record the first arrival, before an idle stroll can move the animal away.
+            boolean leapt = false;
             for (int i = 0; i < 200 && !mob.isRemoved() && mob.distanceTo(player) >= 6; i++) {
+                var from = mob.position();
                 world.tickNonPassenger(mob);
+                leapt |= mob.position().distanceTo(from) > 2;
             }
-            dump.printf("near %s %s%n", name, mob.distanceTo(player) < 6 || mob.isRemoved());
+            // An ocelot has no owner to follow. A stroll can end anywhere, so record
+            // that it never teleports instead.
+            if (type == EntityTypes.OCELOT) dump.printf("teleports %s %s%n", name, leapt);
+            else dump.printf("near %s %s%n", name, mob.distanceTo(player) < 6 || mob.isRemoved());
             if (type == EntityTypes.PARROT) {
                 player.teleportTo(26.5, 80, 8.5);
                 for (int i = 0; i < 400 && !mob.isRemoved(); i++) {
@@ -8487,16 +11549,20 @@ public final class MobProbe {
         player.setGameMode(GameType.CREATIVE);
         player.teleportTo(30.5, 80, 25.5);
         for (String prey : List.of("skeleton", "stray", "bogged", "wither_skeleton", "parched")) {
-            clearMobs(world);
-            cmd(world, "summon wolf 4.5 80 4.5 {Tags:[\"a\"]}");
-            cmd(world, "summon " + prey + " 9.5 80 4.5 {Tags:[\"b\"],PersistenceRequired:1b,NoAI:1b}");
-            Mob a = only(world, EntityTypes.WOLF, "a");
-            String target = "none";
-            for (int i = 0; i < 600 && target.equals("none"); i++) {
-                world.tick(() -> true);
-                if (a.getTarget() != null) target = BuiltInRegistries.ENTITY_TYPE.getKey(a.getTarget().getType()).toString();
+            for (boolean owned : List.of(false, true)) {
+                clearMobs(world);
+                player.teleportTo(4.5, 80, 9.5);
+                String owner = owned ? ownerNbt(player) + "," : "";
+                cmd(world, "summon wolf 4.5 80 4.5 {" + owner + "Tags:[\"a\"]}");
+                cmd(world, "summon " + prey + " 9.5 80 4.5 {Tags:[\"b\"],PersistenceRequired:1b,NoAI:1b}");
+                Mob a = only(world, EntityTypes.WOLF, "a");
+                String target = "none";
+                for (int i = 0; i < 600 && target.equals("none"); i++) {
+                    world.tick(() -> true);
+                    if (a.getTarget() != null) target = BuiltInRegistries.ENTITY_TYPE.getKey(a.getTarget().getType()).toString();
+                }
+                dump.printf("hunt wolf owned %b prey %s target %s%n", owned, prey, target);
             }
-            dump.printf("family hunt %s target %s%n", prey, target);
             clearMobs(world);
             cmd(world, "summon wolf 4.5 80 4.5 {NoAI:1b,Tags:[\"a\"]}");
             cmd(world, "summon " + prey + " 7.5 80 4.5 {Tags:[\"b\"],PersistenceRequired:1b}");
@@ -8525,6 +11591,9 @@ public final class MobProbe {
         String own = ownerNbt(player);
         for (int trial = 0; trial < 3; trial++) {
             clearMobs(world);
+            // Keep the attacker alive and in range for each independent pack.
+            other.setHealth(other.getMaxHealth());
+            other.teleportTo(10.5, 80, 8.5);
             cmd(world, "summon wolf 6.5 80 8.5 {" + own + ",Tags:[\"a\"]}");
             cmd(world, "summon wolf 4.5 80 8.5 {" + own + ",Tags:[\"b\"]}");
             cmd(world, "summon wolf 2.5 80 8.5 {Tags:[\"c\"]}");
@@ -8542,6 +11611,8 @@ public final class MobProbe {
             dump.println("tamepack sibling " + tb + " wild " + tc + " angerB " + saveMob(world, b).getLongOr("anger_end_time", -1));
             // A stranger hits the wild wolf: does a tame wolf join?
             clearMobs(world);
+            other.setHealth(other.getMaxHealth());
+            other.teleportTo(10.5, 80, 8.5);
             cmd(world, "summon wolf 6.5 80 8.5 {Tags:[\"c\"]}");
             cmd(world, "summon wolf 4.5 80 8.5 {" + own + ",Tags:[\"b\"]}");
             cmd(world, "summon wolf 2.5 80 8.5 {Tags:[\"d\"]}");
@@ -8738,9 +11809,11 @@ public final class MobProbe {
         String[][] hunts = {{"wolf", "", "sheep"}, {"wolf", "", "skeleton"}, {"wolf", own, "skeleton"}, {"wolf", own, "sheep"}, {"ocelot", "", "chicken"}, {"cat", "", "chicken"}};
         for (var h : hunts) {
             clearMobs(world);
-            player.teleportTo(30.5, 80, 25.5);
+            // A distant owner can take the wolf out of the plot before it looks for prey.
+            if (h[1].isEmpty()) player.teleportTo(30.5, 80, 25.5);
+            else player.teleportTo(4.5, 80, 9.5);
             cmd(world, "summon " + h[0] + " 4.5 80 4.5 {" + h[1] + (h[1].isEmpty() ? "" : ",") + "Tags:[\"a\"]}");
-            cmd(world, "summon " + h[2] + " 9.5 80 4.5 {Tags:[\"b\"],PersistenceRequired:1b}");
+            cmd(world, "summon " + h[2] + " 9.5 80 4.5 {Tags:[\"b\"],PersistenceRequired:1b,NoAI:1b}");
             var type = (net.minecraft.world.entity.EntityType<Mob>) BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(h[0]));
             Mob a = only(world, type, "a");
             String target = "none";
@@ -9046,10 +12119,15 @@ public final class MobProbe {
         server.getCommands().performPrefixedCommand(source, "time set noon");
         world.environmentAttributes().invalidateTickCache();
         for (var type : List.of(EntityTypes.HUSK, EntityTypes.DROWNED, EntityTypes.BOGGED, EntityTypes.PARCHED)) {
-            var mob = placeMob(world, type.create(world, EntitySpawnReason.COMMAND), 8.5, 110, 8.5);
-            for (int t = 0; t < 80 && !mob.isOnFire(); t++) world.tickNonPassenger(mob);
-            dump.printf("sun %s %s%n", BuiltInRegistries.ENTITY_TYPE.getKey(type), mob.isOnFire());
-            mob.discard();
+            // A short spell in sunlight can end before the first ignition roll succeeds.
+            boolean burns = false;
+            for (int trial = 0; trial < 8 && !burns; trial++) {
+                var mob = placeMob(world, type.create(world, EntitySpawnReason.COMMAND), 8.5, 110, 8.5);
+                for (int t = 0; t < 80 && !mob.isOnFire(); t++) world.tickNonPassenger(mob);
+                burns = mob.isOnFire();
+                mob.discard();
+            }
+            dump.printf("sun %s %s%n", BuiltInRegistries.ENTITY_TYPE.getKey(type), burns);
         }
     }
 
@@ -9443,6 +12521,942 @@ public final class MobProbe {
                 break;
             }
             dump.printf("groups %s %d%n", enabled, groups);
+        }
+    }
+
+    static class ProbeObserver extends Farmer {
+        @Override public void send(net.minecraft.network.protocol.Packet<?> packet,
+                io.netty.channel.ChannelFutureListener listener, boolean flush) {
+            if (packet instanceof ClientboundBundlePacket bundle) {
+                bundle.subPackets().forEach(this::send);
+            } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundBlockDestructionPacket p) {
+                events.add("crack:" + p.getId() + ":" + p.getPos().getX() + "," + p.getPos().getY() + "," + p.getPos().getZ() + ":" + p.getProgress());
+            } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundLevelEventPacket e) {
+                events.add("level:" + e.getType() + ":" + e.getData() + ":" + e.getPos().getX() + "," + e.getPos().getY() + "," + e.getPos().getZ());
+            } else if (packet instanceof ClientboundSoundPacket p) {
+                events.add(String.format(java.util.Locale.ROOT, "sound:%s:%s:%.2f:%.2f",
+                    p.getSound().value().location().getPath(), p.getSource().getName(), p.getVolume(), p.getPitch()));
+            } else if (packet instanceof ClientboundAnimatePacket p) {
+                events.add("anim:" + p.getId() + ":" + p.getAction());
+            } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundTakeItemEntityPacket p) {
+                events.add("take:" + p.itemId() + ":" + p.playerId() + ":" + p.amount());
+            } else if (packet instanceof ClientboundSetEquipmentPacket p) {
+                var parts = new ArrayList<String>();
+                for (var slot : p.getSlots()) {
+                    parts.add(slot.getFirst().getSerializedName() + "=" + BuiltInRegistries.ITEM.getKey(slot.getSecond().getItem()).getPath() + "x" + slot.getSecond().getCount());
+                }
+                events.add("equip:" + p.getEntity() + ":" + String.join(",", parts));
+            } else {
+                super.send(packet, listener, flush);
+            }
+        }
+    }
+
+    static void buildDoorRoom(ServerLevel world, Block doorBlock, boolean open) {
+        for (int x = 5; x <= 15; x++) {
+            for (int z = 5; z <= 11; z++) {
+                world.setBlockAndUpdate(new BlockPos(x, 79, z), Blocks.STONE.defaultBlockState());
+                for (int y = 80; y <= 83; y++) {
+                    boolean wall = (x == 10 && z >= 6 && z <= 10)
+                        || (x >= 10 && x <= 14 && (z == 6 || z == 10))
+                        || (x == 14 && z >= 6 && z <= 10)
+                        || (y == 83 && x >= 10 && x <= 14 && z >= 6 && z <= 10);
+                    // Eye-level glass beside the door lets mobs acquire the target inside.
+                    Block block = !wall ? Blocks.AIR
+                        : (x == 10 && y == 81 && (z == 7 || z == 9)) ? Blocks.GLASS
+                        : Blocks.STONE;
+                    world.setBlockAndUpdate(new BlockPos(x, y, z), block.defaultBlockState());
+                }
+            }
+        }
+        var lower = doorBlock.defaultBlockState()
+            .setValue(BlockStateProperties.HORIZONTAL_FACING, net.minecraft.core.Direction.EAST)
+            .setValue(BlockStateProperties.OPEN, open)
+            .setValue(BlockStateProperties.DOUBLE_BLOCK_HALF, net.minecraft.world.level.block.state.properties.DoubleBlockHalf.LOWER);
+        var upper = lower.setValue(BlockStateProperties.DOUBLE_BLOCK_HALF, net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER);
+        world.setBlockAndUpdate(new BlockPos(10, 80, 8), lower);
+        world.setBlockAndUpdate(new BlockPos(10, 81, 8), upper);
+    }
+
+    static void clearArenaEntities(ServerLevel world, ServerPlayer observer) {
+        for (var entity : com.google.common.collect.ImmutableList.copyOf(world.getAllEntities())) {
+            if (!(entity instanceof ServerPlayer)) entity.discard();
+        }
+    }
+
+    static void zombieDoors(ServerLevel world) throws Exception {
+        forceArea(world, 0);
+        var server = world.getServer();
+        var cmds = server.getCommands();
+        var src = server.createCommandSourceStack();
+        cmds.performPrefixedCommand(src, "time set midnight");
+        cmds.performPrefixedCommand(src, "gamerule spawn_mobs false");
+        cmds.performPrefixedCommand(src, "gamerule mob_griefing true");
+        cmds.performPrefixedCommand(src, "difficulty hard");
+        var witness = new ProbeObserver();
+        var observer = witness.watch(world);
+        observer.setPos(8.5, 84, 13.5);
+        world.getChunkSource().move(observer);
+        for (int i = 0; i < 5; i++) world.tick(() -> true);
+
+        // 1. Detailed tick-by-tick trace across 3 seeds on Hard for adult zombie with CanBreakDoors:1b.
+        for (int seed : new int[]{42, 7, 1337}) {
+            clearArenaEntities(world, observer);
+            buildDoorRoom(world, Blocks.OAK_DOOR, false);
+            cmds.performPrefixedCommand(src, "difficulty hard");
+            cmds.performPrefixedCommand(src, "gamerule mob_griefing true");
+            cmds.performPrefixedCommand(src, "summon villager 12.5 80 8.5 {NoAI:1b}");
+            cmds.performPrefixedCommand(src, "summon zombie 9.2 80 8.5 {CanBreakDoors:1b}");
+            Mob zombie = null, villager = null;
+            for (var e : world.getAllEntities()) {
+                if (e.getType() == EntityTypes.ZOMBIE) zombie = (Mob) e;
+                if (e.getType() == EntityTypes.VILLAGER) villager = (Mob) e;
+            }
+            zombie.getRandom().setSeed(seed);
+            zombie.setTarget(villager);
+            witness.events.clear();
+            for (int tick = 1; tick <= 280; tick++) {
+                world.tick(() -> true);
+                var evs = witness.drain();
+                var lower = BuiltInRegistries.BLOCK.getKey(world.getBlockState(new BlockPos(10, 80, 8)).getBlock()).getPath();
+                var upper = BuiltInRegistries.BLOCK.getKey(world.getBlockState(new BlockPos(10, 81, 8)).getBlock()).getPath();
+                if (!evs.equals("-") || !lower.equals("oak_door")) {
+                    dump.printf("trace seed=%d tick=%d pos=%.2f,%.2f,%.2f door=%s/%s events=%s%n",
+                        seed, tick, zombie.getX(), zombie.getY(), zombie.getZ(), lower, upper, evs);
+                }
+                if (lower.equals("air")) {
+                    long items = world.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class,
+                        new net.minecraft.world.phys.AABB(new BlockPos(10, 80, 8)).inflate(4)).size();
+                    dump.printf("broken seed=%d id=%d tick=%d items=%d%n", seed, zombie.getId(), tick, items);
+                    break;
+                }
+            }
+        }
+
+        // 2. Difficulties, mob_griefing, mid-break interruptions, door types, starting distance, no target.
+        record Scenario(String name, String difficulty, boolean griefing, Block door, boolean open, double startX, boolean hasTarget, String midAction, int midTick) {}
+        var scenarios = List.of(
+            new Scenario("easy", "easy", true, Blocks.OAK_DOOR, false, 9.2, true, "", 0),
+            new Scenario("normal", "normal", true, Blocks.OAK_DOOR, false, 9.2, true, "", 0),
+            new Scenario("hard_far", "hard", true, Blocks.OAK_DOOR, false, 6.5, true, "", 0),
+            new Scenario("hard_no_target", "hard", true, Blocks.OAK_DOOR, false, 9.2, false, "", 0),
+            new Scenario("hard_no_target_moveto", "hard", true, Blocks.OAK_DOOR, false, 9.2, false, "moveto", 1),
+            new Scenario("no_grief", "hard", false, Blocks.OAK_DOOR, false, 9.2, true, "", 0),
+            new Scenario("grief_off_mid", "hard", true, Blocks.OAK_DOOR, false, 9.2, true, "grief_off", 120),
+            new Scenario("open_mid", "hard", true, Blocks.OAK_DOOR, false, 9.2, true, "open", 120),
+            new Scenario("remove_mid", "hard", true, Blocks.OAK_DOOR, false, 9.2, true, "remove", 120),
+            new Scenario("kill_mid", "hard", true, Blocks.OAK_DOOR, false, 9.2, true, "kill", 120),
+            new Scenario("push_far_mid", "hard", true, Blocks.OAK_DOOR, false, 9.2, true, "push", 120),
+            new Scenario("lower_diff_mid", "hard", true, Blocks.OAK_DOOR, false, 9.2, true, "normal", 120),
+            new Scenario("spruce_door", "hard", true, Blocks.SPRUCE_DOOR, false, 9.2, true, "", 0),
+            new Scenario("crimson_door", "hard", true, Blocks.CRIMSON_DOOR, false, 9.2, true, "", 0),
+            new Scenario("bamboo_door", "hard", true, Blocks.BAMBOO_DOOR, false, 9.2, true, "", 0),
+            new Scenario("copper_door", "hard", true, BuiltInRegistries.BLOCK.getValue(Identifier.parse("copper_door")), false, 9.2, true, "", 0),
+            new Scenario("iron_door", "hard", true, Blocks.IRON_DOOR, false, 9.2, true, "", 0),
+            new Scenario("already_open", "hard", true, Blocks.OAK_DOOR, true, 9.2, true, "", 0)
+        );
+        for (var s : scenarios) {
+            clearArenaEntities(world, observer);
+            buildDoorRoom(world, s.door, s.open);
+            cmds.performPrefixedCommand(src, "difficulty " + s.difficulty);
+            cmds.performPrefixedCommand(src, "gamerule mob_griefing " + s.griefing);
+            if (s.hasTarget) cmds.performPrefixedCommand(src, "summon villager 12.5 80 8.5 {NoAI:1b}");
+            cmds.performPrefixedCommand(src, String.format(java.util.Locale.ROOT, "summon zombie %.2f 80 8.5 {CanBreakDoors:1b}", s.startX));
+            Mob zombie = null, villager = null;
+            for (var e : world.getAllEntities()) {
+                if (e.getType() == EntityTypes.ZOMBIE) zombie = (Mob) e;
+                if (e.getType() == EntityTypes.VILLAGER) villager = (Mob) e;
+            }
+            zombie.getRandom().setSeed(42);
+            if (villager != null) zombie.setTarget(villager);
+            witness.events.clear();
+            int firstCrack = -1, breakTick = -1, lastCrackProgress = -99, clearTick = -1;
+            String midEvents = "-";
+            for (int tick = 1; tick <= 320; tick++) {
+                if (s.midAction.equals("moveto") && tick % 10 == 1) {
+                    zombie.getNavigation().moveTo(12.5, 80, 8.5, 1.0);
+                } else if (tick == s.midTick) {
+                    switch (s.midAction) {
+                        case "grief_off" -> cmds.performPrefixedCommand(src, "gamerule mob_griefing false");
+                        case "open" -> {
+                            var st = world.getBlockState(new BlockPos(10, 80, 8));
+                            world.setBlockAndUpdate(new BlockPos(10, 80, 8), st.setValue(BlockStateProperties.OPEN, true));
+                        }
+                        case "remove" -> world.setBlockAndUpdate(new BlockPos(10, 80, 8), Blocks.AIR.defaultBlockState());
+                        case "kill" -> zombie.kill(world);
+                        case "push" -> zombie.setPos(5.5, 80, 8.5);
+                        case "normal" -> cmds.performPrefixedCommand(src, "difficulty normal");
+                    }
+                }
+                world.tick(() -> true);
+                var evs = new ArrayList<>(witness.events);
+                witness.events.clear();
+                for (var ev : evs) {
+                    if (ev.startsWith("crack:")) {
+                        int prog = Integer.parseInt(ev.substring(ev.lastIndexOf(':') + 1));
+                        if (firstCrack < 0 && prog >= 0) firstCrack = tick;
+                        lastCrackProgress = prog;
+                        if (prog == -1) clearTick = tick;
+                    }
+                }
+                if (s.midTick > 0 && tick >= s.midTick && tick <= s.midTick + 5 && !evs.isEmpty()) {
+                    midEvents = (midEvents.equals("-") ? "" : midEvents + ";") + "t" + tick + "=" + String.join("/", evs);
+                }
+                if (world.getBlockState(new BlockPos(10, 80, 8)).isAir() && !s.midAction.equals("remove")) {
+                    if (breakTick < 0) breakTick = tick;
+                    if (clearTick >= breakTick) break;
+                }
+            }
+            dump.printf("scenario %s id=%d firstCrack=%d breakTick=%d lastCrack=%d clearTick=%d finalDoor=%s mid=%s%n",
+                s.name, zombie.getId(), firstCrack, breakTick, lastCrackProgress, clearTick,
+                BuiltInRegistries.BLOCK.getKey(world.getBlockState(new BlockPos(10, 80, 8)).getBlock()).getPath(), midEvents);
+        }
+
+        // 3. Variants & babies (summoned with CanBreakDoors:1b vs 0b).
+        cmds.performPrefixedCommand(src, "difficulty hard");
+        cmds.performPrefixedCommand(src, "gamerule mob_griefing true");
+        var baitClient = new ProbeObserver();
+        var bait = baitClient.join(world, "Bait");
+        bait.setGameMode(GameType.SURVIVAL);
+        bait.setPos(12.5, 80, 8.5);
+        for (int i = 0; i < 3; i++) world.tick(() -> true);
+        for (String kind : List.of("zombie", "husk", "drowned", "zombie_villager", "zombified_piglin", "frostbite", "vindicator")) {
+            for (boolean baby : new boolean[]{false, true}) {
+                if (kind.equals("vindicator") && baby) continue;
+                for (boolean flag : new boolean[]{false, true}) {
+                    if (kind.equals("vindicator") && !flag) continue;
+                    clearArenaEntities(world, observer);
+                    // keep bait alive; clearArenaEntities removes non-observer entities unless guarded
+                    buildDoorRoom(world, Blocks.OAK_DOOR, false);
+                    bait.setPos(12.5, 80, 8.5);
+                    String nbt = "{CanBreakDoors:" + (flag ? "1b" : "0b") + (baby ? ",IsBaby:1b" : "") + "}";
+                    cmds.performPrefixedCommand(src, "summon " + kind + " 9.2 80 8.5 " + nbt);
+                    Mob mob = null;
+                    for (var e : world.getAllEntities()) {
+                        if (e instanceof Mob m) mob = m;
+                    }
+                    var saved = saveMob(world, mob);
+                    boolean savedFlag = saved.getBooleanOr("CanBreakDoors", false);
+                    mob.getRandom().setSeed(42);
+                    mob.setTarget(bait);
+                    witness.events.clear();
+                    int breakTick = -1, firstCrack = -1;
+                    for (int tick = 1; tick <= 280; tick++) {
+                        world.tick(() -> true);
+                        for (var ev : witness.events) {
+                            if (ev.startsWith("crack:") && firstCrack < 0) firstCrack = tick;
+                        }
+                        witness.events.clear();
+                        if (world.getBlockState(new BlockPos(10, 80, 8)).isAir()) {
+                            breakTick = tick;
+                            break;
+                        }
+                    }
+                    dump.printf("variant %s baby=%b req=%b saved=%b id=%d firstCrack=%d breakTick=%d%n",
+                        kind, baby, flag, savedFlag, mob.getId(), firstCrack, breakTick);
+                }
+            }
+        }
+        world.getServer().getPlayerList().remove(bait);
+
+        // 4. Distance abort threshold: hold zombie at exact X positions relative to door at x=10.
+        for (double x : new double[]{9.2, 8.8, 8.6, 8.5, 8.4, 8.2, 7.9}) {
+            clearArenaEntities(world, observer);
+            buildDoorRoom(world, Blocks.OAK_DOOR, false);
+            cmds.performPrefixedCommand(src, "summon villager 12.5 80 8.5 {NoAI:1b}");
+            cmds.performPrefixedCommand(src, "summon zombie 9.2 80 8.5 {CanBreakDoors:1b}");
+            Mob zombie = null, villager = null;
+            for (var e : world.getAllEntities()) {
+                if (e.getType() == EntityTypes.ZOMBIE) zombie = (Mob) e;
+                if (e.getType() == EntityTypes.VILLAGER) villager = (Mob) e;
+            }
+            zombie.getRandom().setSeed(42);
+            zombie.setTarget(villager);
+            for (int t = 1; t <= 50; t++) world.tick(() -> true);
+            zombie.setPos(x, 80, 8.5);
+            zombie.getAttribute(Attributes.MOVEMENT_SPEED).setBaseValue(0);
+            witness.events.clear();
+            int lastProg = -99;
+            for (int t = 1; t <= 30; t++) {
+                world.tick(() -> true);
+                for (var ev : witness.events) {
+                    if (ev.startsWith("crack:")) lastProg = Integer.parseInt(ev.substring(ev.lastIndexOf(':') + 1));
+                }
+                witness.events.clear();
+            }
+            dump.printf("hold x=%.2f distToCentre=%.3f id=%d lastProg=%d%n", x, Math.abs(10.5 - x), zombie.getId(), lastProg);
+        }
+
+        world.getServer().getPlayerList().remove(observer);
+    }
+
+    static void mobPickup(ServerLevel world) throws Exception {
+        forceArea(world, 0);
+        var server = world.getServer();
+        var cmds = server.getCommands();
+        var src = server.createCommandSourceStack();
+        cmds.performPrefixedCommand(src, "time set midnight");
+        cmds.performPrefixedCommand(src, "gamerule spawn_mobs false");
+        cmds.performPrefixedCommand(src, "gamerule mob_griefing true");
+        cmds.performPrefixedCommand(src, "difficulty normal");
+        for (int x = 0; x <= 20; x++) for (int z = 0; z <= 20; z++) {
+            world.setBlockAndUpdate(new BlockPos(x, 79, z), Blocks.STONE.defaultBlockState());
+            for (int y = 80; y <= 84; y++) world.setBlockAndUpdate(new BlockPos(x, y, z), Blocks.AIR.defaultBlockState());
+        }
+        var witness = new ProbeObserver();
+        var observer = witness.watch(world);
+        observer.setPos(8.5, 81, 11.5);
+        world.getChunkSource().move(observer);
+        for (int i = 0; i < 5; i++) world.tick(() -> true);
+
+        // 1. Which mobs pick up an iron_sword / diamond_helmet when CanPickUpLoot:1b is set?
+        for (String kind : List.of("zombie", "husk", "drowned", "zombie_villager", "zombified_piglin", "frostbite",
+                "skeleton", "stray", "bogged", "parched", "wither_skeleton",
+                "piglin", "piglin_brute", "pillager", "vindicator", "creeper", "spider", "pig")) {
+            clearArenaEntities(world, observer);
+            cmds.performPrefixedCommand(src, "summon " + kind + " 8.5 80 8.5 {CanPickUpLoot:1b,equipment:{}}");
+            Mob mob = null;
+            for (var e : world.getAllEntities()) if (e instanceof Mob m) mob = m;
+            var defMob = BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(kind)).create(world, EntitySpawnReason.COMMAND);
+            var defSaved = saveMob(world, (Mob) defMob);
+            boolean defaultPickup = defSaved.getBooleanOr("CanPickUpLoot", false);
+            cmds.performPrefixedCommand(src, "summon item 8.5 80 8.5 {Item:{id:\"minecraft:diamond_helmet\",count:1}}");
+            cmds.performPrefixedCommand(src, "summon item 8.5 80 8.5 {Item:{id:\"minecraft:iron_sword\",count:1}}");
+            witness.events.clear();
+            for (int t = 0; t < 3; t++) world.tick(() -> true);
+            var saved = saveMob(world, mob);
+            dump.printf("species %s defaultPickup=%b main=%s head=%s persist=%b dropChances=%s events=%s%n",
+                kind, defaultPickup,
+                BuiltInRegistries.ITEM.getKey(mob.getMainHandItem().getItem()).getPath(),
+                BuiltInRegistries.ITEM.getKey(mob.getItemBySlot(EquipmentSlot.HEAD).getItem()).getPath(),
+                mob.isPersistenceRequired(),
+                saved.getCompoundOrEmpty("drop_chances"),
+                witness.drain());
+        }
+
+        // 2. Equipment comparison matrix via live tick pickup.
+        var enchants = world.registryAccess().lookupOrThrow(Registries.ENCHANTMENT);
+        var sharpness = enchants.getOrThrow(Enchantments.SHARPNESS);
+        var unbreaking = enchants.getOrThrow(Enchantments.UNBREAKING);
+        var protection = enchants.getOrThrow(Enchantments.PROTECTION);
+        var binding = enchants.getOrThrow(Enchantments.BINDING_CURSE);
+        var vanishing = enchants.getOrThrow(Enchantments.VANISHING_CURSE);
+        var power = enchants.getOrThrow(Enchantments.POWER);
+
+        java.util.function.Function<String, ItemStack> mk = spec -> {
+            return switch (spec) {
+                case "empty" -> ItemStack.EMPTY;
+                case "dirt" -> new ItemStack(Items.DIRT);
+                case "dirt5" -> new ItemStack(Items.DIRT, 5);
+                case "stone" -> new ItemStack(Items.STONE);
+                case "stick" -> new ItemStack(Items.STICK);
+                case "wood_sword" -> new ItemStack(Items.WOODEN_SWORD);
+                case "stone_sword" -> new ItemStack(Items.STONE_SWORD);
+                case "iron_sword" -> new ItemStack(Items.IRON_SWORD);
+                case "gold_sword" -> new ItemStack(Items.GOLDEN_SWORD);
+                case "diamond_sword" -> new ItemStack(Items.DIAMOND_SWORD);
+                case "netherite_sword" -> new ItemStack(Items.NETHERITE_SWORD);
+                case "iron_axe" -> new ItemStack(Items.IRON_AXE);
+                case "diamond_axe" -> new ItemStack(Items.DIAMOND_AXE);
+                case "iron_shovel" -> new ItemStack(Items.IRON_SHOVEL);
+                case "iron_spear" -> new ItemStack(Items.IRON_SPEAR);
+                case "gold_spear" -> new ItemStack(Items.GOLDEN_SPEAR);
+                case "bow" -> new ItemStack(Items.BOW);
+                case "crossbow" -> new ItemStack(Items.CROSSBOW);
+                case "trident" -> new ItemStack(Items.TRIDENT);
+                case "fishing_rod" -> new ItemStack(Items.FISHING_ROD);
+                case "ice_ball4" -> new ItemStack(Items.ICE_BALL, 4);
+                case "shield" -> new ItemStack(Items.SHIELD);
+                case "totem" -> new ItemStack(Items.TOTEM_OF_UNDYING);
+                case "shell" -> new ItemStack(Items.NAUTILUS_SHELL);
+                case "shell5" -> new ItemStack(Items.NAUTILUS_SHELL, 5);
+                case "pumpkin" -> new ItemStack(Items.CARVED_PUMPKIN);
+                case "pumpkin5" -> new ItemStack(Items.CARVED_PUMPKIN, 5);
+                case "zombie_head" -> new ItemStack(Items.ZOMBIE_HEAD);
+                case "leather_helm" -> new ItemStack(Items.LEATHER_HELMET);
+                case "copper_helm" -> new ItemStack(Items.COPPER_HELMET);
+                case "gold_helm" -> new ItemStack(Items.GOLDEN_HELMET);
+                case "chain_helm" -> new ItemStack(Items.CHAINMAIL_HELMET);
+                case "iron_helm" -> new ItemStack(Items.IRON_HELMET);
+                case "diamond_helm" -> new ItemStack(Items.DIAMOND_HELMET);
+                case "netherite_helm" -> new ItemStack(Items.NETHERITE_HELMET);
+                case "turtle_helm" -> new ItemStack(Items.TURTLE_HELMET);
+                case "leather_chest" -> new ItemStack(Items.LEATHER_CHESTPLATE);
+                case "iron_chest" -> new ItemStack(Items.IRON_CHESTPLATE);
+                case "diamond_chest" -> new ItemStack(Items.DIAMOND_CHESTPLATE);
+                case "netherite_chest" -> new ItemStack(Items.NETHERITE_CHESTPLATE);
+                case "elytra" -> new ItemStack(Items.ELYTRA);
+                case "diamond_sword_dmg500" -> { var s = new ItemStack(Items.DIAMOND_SWORD); s.setDamageValue(500); yield s; }
+                case "diamond_sword_dmg100" -> { var s = new ItemStack(Items.DIAMOND_SWORD); s.setDamageValue(100); yield s; }
+                case "gold_ingot" -> new ItemStack(Items.GOLD_INGOT);
+                case "gold_nugget" -> new ItemStack(Items.GOLD_NUGGET);
+                case "gold_block" -> new ItemStack(Items.GOLD_BLOCK);
+                case "diamond_sword_unb" -> { var s = new ItemStack(Items.DIAMOND_SWORD); s.enchant(unbreaking, 1); yield s; }
+                case "diamond_sword_dmg500_sharp1" -> { var s = new ItemStack(Items.DIAMOND_SWORD); s.setDamageValue(500); s.enchant(sharpness, 1); yield s; }
+                case "diamond_sword_named" -> { var s = new ItemStack(Items.DIAMOND_SWORD); s.set(DataComponents.CUSTOM_NAME, Component.literal("Blade")); yield s; }
+                case "iron_sword_sharp5" -> { var s = new ItemStack(Items.IRON_SWORD); s.enchant(sharpness, 5); yield s; }
+                case "iron_sword_sharp1" -> { var s = new ItemStack(Items.IRON_SWORD); s.enchant(sharpness, 1); yield s; }
+                case "iron_sword_unb1" -> { var s = new ItemStack(Items.IRON_SWORD); s.enchant(unbreaking, 1); yield s; }
+                case "iron_sword_vanish" -> { var s = new ItemStack(Items.IRON_SWORD); s.enchant(vanishing, 1); yield s; }
+                case "iron_helm_prot4" -> { var s = new ItemStack(Items.IRON_HELMET); s.enchant(protection, 4); yield s; }
+                case "iron_helm_unb1" -> { var s = new ItemStack(Items.IRON_HELMET); s.enchant(unbreaking, 1); yield s; }
+                case "iron_helm_binding" -> { var s = new ItemStack(Items.IRON_HELMET); s.enchant(binding, 1); yield s; }
+                case "iron_helm_dmg50" -> { var s = new ItemStack(Items.IRON_HELMET); s.setDamageValue(50); yield s; }
+                case "diamond_helm_dmg50" -> { var s = new ItemStack(Items.DIAMOND_HELMET); s.setDamageValue(50); yield s; }
+                case "diamond_helm_dmg50_unb1" -> { var s = new ItemStack(Items.DIAMOND_HELMET); s.setDamageValue(50); s.enchant(unbreaking, 1); yield s; }
+                case "bow_power2" -> { var s = new ItemStack(Items.BOW); s.enchant(power, 2); yield s; }
+                case "bow_dmg50" -> { var s = new ItemStack(Items.BOW); s.setDamageValue(50); yield s; }
+                case "shield_dmg50" -> { var s = new ItemStack(Items.SHIELD); s.setDamageValue(50); yield s; }
+                case "shield_unb1" -> { var s = new ItemStack(Items.SHIELD); s.enchant(unbreaking, 1); yield s; }
+                default -> throw new IllegalArgumentException(spec);
+            };
+        };
+
+        record Cmp(String mob, EquipmentSlot slot, String held, String cand) {}
+        var cases = List.of(
+            // Basic zombie mainhand & offhand & head
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "empty", "dirt5"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "dirt", "stone"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "dirt", "iron_sword"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "iron_sword", "dirt"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "wood_sword", "stone_sword"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "iron_sword", "diamond_sword"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "diamond_sword", "iron_sword"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "iron_sword", "iron_axe"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "diamond_sword", "iron_axe"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "iron_axe", "diamond_sword"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "iron_sword", "iron_spear"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "diamond_sword", "netherite_sword"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "diamond_sword_dmg500", "diamond_sword_dmg100"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "diamond_sword_dmg100", "diamond_sword_dmg500"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "diamond_sword", "diamond_sword"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "diamond_sword", "diamond_sword_unb"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "diamond_sword_unb", "diamond_sword"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "diamond_sword", "diamond_sword_named"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "diamond_sword", "diamond_sword_dmg500_sharp1"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "diamond_sword_dmg500_sharp1", "diamond_sword"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "iron_sword_sharp5", "diamond_sword"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "diamond_sword", "iron_sword_sharp5"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "iron_sword", "iron_sword_sharp1"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "iron_sword", "iron_sword_unb1"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "iron_sword_unb1", "iron_sword_sharp1"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "empty", "bow"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "bow", "iron_sword"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "iron_sword", "bow"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "empty", "shield"),
+            new Cmp("zombie", EquipmentSlot.OFFHAND, "empty", "shield"),
+            new Cmp("zombie", EquipmentSlot.OFFHAND, "shield_dmg50", "shield"),
+            new Cmp("zombie", EquipmentSlot.OFFHAND, "shield", "shield_unb1"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "empty", "totem"),
+            new Cmp("zombie", EquipmentSlot.MAINHAND, "empty", "shell5"),
+            // Armour & head
+            new Cmp("zombie", EquipmentSlot.HEAD, "empty", "pumpkin5"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "pumpkin", "leather_helm"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "leather_helm", "pumpkin"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "empty", "zombie_head"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "zombie_head", "leather_helm"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "leather_helm", "copper_helm"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "copper_helm", "gold_helm"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "gold_helm", "chain_helm"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "chain_helm", "iron_helm"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "iron_helm", "diamond_helm"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "diamond_helm", "netherite_helm"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "iron_helm", "turtle_helm"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "iron_helm_prot4", "diamond_helm"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "diamond_helm", "iron_helm_prot4"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "iron_helm_binding", "diamond_helm"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "iron_helm", "iron_helm_unb1"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "iron_helm_dmg50", "iron_helm"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "diamond_helm", "diamond_helm_dmg50_unb1"),
+            new Cmp("zombie", EquipmentSlot.HEAD, "diamond_helm_dmg50_unb1", "diamond_helm"),
+            new Cmp("zombie", EquipmentSlot.CHEST, "diamond_chest", "netherite_chest"),
+            new Cmp("zombie", EquipmentSlot.CHEST, "empty", "elytra"),
+            new Cmp("zombie", EquipmentSlot.CHEST, "elytra", "leather_chest"),
+            new Cmp("zombie", EquipmentSlot.CHEST, "leather_chest", "elytra"),
+            // Skeleton preferred weapons
+            new Cmp("skeleton", EquipmentSlot.MAINHAND, "bow", "diamond_sword"),
+            new Cmp("skeleton", EquipmentSlot.MAINHAND, "diamond_sword", "bow"),
+            new Cmp("skeleton", EquipmentSlot.MAINHAND, "bow", "bow_power2"),
+            new Cmp("skeleton", EquipmentSlot.MAINHAND, "bow_dmg50", "bow"),
+            new Cmp("skeleton", EquipmentSlot.MAINHAND, "bow", "crossbow"),
+            new Cmp("stray", EquipmentSlot.MAINHAND, "diamond_sword", "bow"),
+            new Cmp("bogged", EquipmentSlot.MAINHAND, "diamond_sword", "bow"),
+            new Cmp("parched", EquipmentSlot.MAINHAND, "diamond_sword", "bow"),
+            // Wither skeleton disliked weapons
+            new Cmp("wither_skeleton", EquipmentSlot.MAINHAND, "empty", "bow"),
+            new Cmp("wither_skeleton", EquipmentSlot.MAINHAND, "empty", "crossbow"),
+            new Cmp("wither_skeleton", EquipmentSlot.MAINHAND, "stone_sword", "bow"),
+            new Cmp("wither_skeleton", EquipmentSlot.MAINHAND, "stone_sword", "diamond_sword"),
+            // Drowned preferred & offhand shell
+            new Cmp("drowned", EquipmentSlot.MAINHAND, "fishing_rod", "trident"),
+            new Cmp("drowned", EquipmentSlot.MAINHAND, "diamond_sword", "trident"),
+            new Cmp("drowned", EquipmentSlot.MAINHAND, "trident", "diamond_sword"),
+            new Cmp("drowned", EquipmentSlot.OFFHAND, "empty", "shell5"),
+            new Cmp("drowned", EquipmentSlot.MAINHAND, "empty", "shell5"),
+            new Cmp("drowned", EquipmentSlot.OFFHAND, "shell", "shield"),
+            // Frostbite
+            new Cmp("frostbite", EquipmentSlot.MAINHAND, "iron_sword", "ice_ball4"),
+            new Cmp("frostbite", EquipmentSlot.MAINHAND, "ice_ball4", "diamond_sword"),
+            // Piglin
+            new Cmp("piglin", EquipmentSlot.MAINHAND, "gold_sword", "iron_sword"),
+            new Cmp("piglin", EquipmentSlot.MAINHAND, "gold_sword", "diamond_sword"),
+            new Cmp("piglin", EquipmentSlot.MAINHAND, "diamond_sword", "gold_spear"),
+            new Cmp("piglin", EquipmentSlot.MAINHAND, "diamond_sword", "crossbow"),
+            new Cmp("piglin", EquipmentSlot.HEAD, "gold_helm", "diamond_helm"),
+            new Cmp("piglin", EquipmentSlot.OFFHAND, "empty", "gold_ingot"),
+            new Cmp("piglin", EquipmentSlot.OFFHAND, "empty", "gold_nugget"),
+            new Cmp("piglin", EquipmentSlot.OFFHAND, "empty", "gold_block")
+        );
+        for (var c : cases) {
+            clearArenaEntities(world, observer);
+            var mob = (Mob) BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(c.mob)).create(world, EntitySpawnReason.COMMAND);
+            mob.setPos(8.5, 80, 8.5);
+            mob.setCanPickUpLoot(true);
+            for (var s : EquipmentSlot.values()) mob.setItemSlot(s, ItemStack.EMPTY);
+            if (!c.held.equals("empty")) mob.setItemSlot(c.slot, mk.apply(c.held));
+            world.addFreshEntity(mob);
+            var item = new net.minecraft.world.entity.item.ItemEntity(world, 8.5, 80, 8.5, mk.apply(c.cand));
+            item.setNoPickUpDelay();
+            world.addFreshEntity(item);
+            witness.events.clear();
+            world.tick(() -> true);
+            var nowMain = mob.getMainHandItem();
+            var nowOff = mob.getOffhandItem();
+            var nowSlot = mob.getItemBySlot(c.slot);
+            boolean picked = item.isRemoved() || item.getItem().getCount() < mk.apply(c.cand).getCount();
+            int rem = item.isRemoved() ? 0 : item.getItem().getCount();
+            dump.printf("cmp %s %s %s->%s picked=%b rem=%d slot=%sx%d main=%sx%d off=%sx%d persist=%b%n",
+                c.mob, c.slot.getSerializedName(), c.held, c.cand, picked, rem,
+                BuiltInRegistries.ITEM.getKey(nowSlot.getItem()).getPath(), nowSlot.getCount(),
+                BuiltInRegistries.ITEM.getKey(nowMain.getItem()).getPath(), nowMain.getCount(),
+                BuiltInRegistries.ITEM.getKey(nowOff.getItem()).getPath(), nowOff.getCount(),
+                mob.isPersistenceRequired());
+        }
+
+        // 3. Pickup reach geometry (offsets from zombie at 8.5, 80, 8.5; width 0.6 -> half 0.3).
+        for (double[] off : new double[][]{
+            {1.30, 0.0, 0.0}, {1.42, 0.0, 0.0}, {1.43, 0.0, 0.0}, {1.45, 0.0, 0.0},
+            {0.0, 1.94, 0.0}, {0.0, 1.96, 0.0}, {0.0, 2.0, 0.0}, {0.0, -0.1, 0.0}, {0.0, -0.3, 0.0}
+        }) {
+            clearArenaEntities(world, observer);
+            cmds.performPrefixedCommand(src, "summon zombie 8.5 80 8.5 {CanPickUpLoot:1b,NoGravity:1b,equipment:{}}");
+            Mob mob = null;
+            for (var e : world.getAllEntities()) if (e instanceof Mob m) mob = m;
+            var item = new net.minecraft.world.entity.item.ItemEntity(world, 8.5 + off[0], 80 + off[1], 8.5 + off[2], new ItemStack(Items.IRON_SWORD));
+            item.setNoGravity(true);
+            item.setDeltaMovement(Vec3.ZERO);
+            item.setNoPickUpDelay();
+            world.addFreshEntity(item);
+            world.tickNonPassenger(mob);
+            dump.printf("reach %.2f,%.2f,%.2f picked=%b%n", off[0], off[1], off[2], !mob.getMainHandItem().isEmpty());
+        }
+
+        // 4. Replaced item drop rate, durability & vanishing over 200 trials per drop chance.
+        for (float chance : new float[]{0.0f, 0.085f, 0.5f, 1.0f, 2.0f}) {
+            int dropped = 0;
+            int minDmg = 99999, maxDmg = -1;
+            for (int trial = 0; trial < 200; trial++) {
+                clearArenaEntities(world, observer);
+                var mob = EntityTypes.ZOMBIE.create(world, EntitySpawnReason.COMMAND);
+                mob.setPos(8.5, 80, 8.5);
+                mob.setCanPickUpLoot(true);
+                mob.getRandom().setSeed(1000 + trial);
+                var old = new ItemStack(Items.IRON_SWORD);
+                old.setDamageValue(10);
+                mob.setItemSlot(EquipmentSlot.MAINHAND, old);
+                mob.setDropChance(EquipmentSlot.MAINHAND, chance);
+                world.addFreshEntity(mob);
+                var cand = new net.minecraft.world.entity.item.ItemEntity(world, 8.5, 80, 8.5, new ItemStack(Items.DIAMOND_SWORD));
+                cand.setNoPickUpDelay();
+                world.addFreshEntity(cand);
+                world.tickNonPassenger(mob);
+                for (var ie : world.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, mob.getBoundingBox().inflate(3))) {
+                    if (ie.getItem().is(Items.IRON_SWORD)) {
+                        dropped++;
+                        int d = ie.getItem().getDamageValue();
+                        minDmg = Math.min(minDmg, d);
+                        maxDmg = Math.max(maxDmg, d);
+                    }
+                }
+            }
+            dump.printf("replace-drop chance=%.3f dropped=%d/200 dmg=%d..%d%n", chance, dropped, minDmg, maxDmg);
+        }
+
+        // Vanishing curse on replaced item with guaranteed drop (2.0).
+        clearArenaEntities(world, observer);
+        {
+            var mob = EntityTypes.ZOMBIE.create(world, EntitySpawnReason.COMMAND);
+            mob.setPos(8.5, 80, 8.5);
+            mob.setCanPickUpLoot(true);
+            mob.setItemSlot(EquipmentSlot.MAINHAND, mk.apply("iron_sword_vanish"));
+            mob.setDropChance(EquipmentSlot.MAINHAND, 2.0f);
+            world.addFreshEntity(mob);
+            var cand = new net.minecraft.world.entity.item.ItemEntity(world, 8.5, 80, 8.5, new ItemStack(Items.DIAMOND_SWORD));
+            cand.setNoPickUpDelay();
+            world.addFreshEntity(cand);
+            world.tickNonPassenger(mob);
+            long dropped = world.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, mob.getBoundingBox().inflate(3))
+                .stream().filter(ie -> ie.getItem().is(Items.IRON_SWORD)).count();
+            dump.printf("replace-vanish dropped=%d%n", dropped);
+        }
+
+        // 5. Despawn effect after pickup: far (>128) in Normal vs Peaceful.
+        clearArenaEntities(world, observer);
+        observer.setGameMode(GameType.SURVIVAL);
+        observer.setPos(8.5, 80, 8.5);
+        var z1 = EntityTypes.ZOMBIE.create(world, EntitySpawnReason.COMMAND);
+        z1.setPos(8.5, 80, 8.5);
+        z1.setCanPickUpLoot(true);
+        world.addFreshEntity(z1);
+        var z2 = EntityTypes.ZOMBIE.create(world, EntitySpawnReason.COMMAND);
+        z2.setPos(8.5, 80, 8.5);
+        z2.setCanPickUpLoot(false);
+        world.addFreshEntity(z2);
+        var sw = new net.minecraft.world.entity.item.ItemEntity(world, 8.5, 80, 8.5, new ItemStack(Items.IRON_SWORD));
+        sw.setNoPickUpDelay();
+        world.addFreshEntity(sw);
+        world.tickNonPassenger(z1);
+        // Move observer 140 blocks away and check despawn.
+        observer.setPos(148.5, 80, 8.5);
+        z1.checkDespawn();
+        z2.checkDespawn();
+        dump.printf("despawn-normal pickedAlive=%b plainAlive=%b pickedPersist=%b%n",
+            !z1.isRemoved(), !z2.isRemoved(), z1.isPersistenceRequired());
+        cmds.performPrefixedCommand(src, "difficulty peaceful");
+        z1.checkDespawn();
+        dump.printf("despawn-peaceful pickedAlive=%b%n", !z1.isRemoved());
+        cmds.performPrefixedCommand(src, "difficulty normal");
+
+        // 6. Follow-up pickup edge cases: mainhand occupied during armour comparison, named vs dmg/enchant,
+        // gates (mob_griefing, NoAI, CanPickUpLoot:0b, pickup_delay, dead, passenger), equip sounds, packet trace.
+        for (String[] pair : new String[][]{
+            {"leather_helm", "copper_helm"},
+            {"copper_helm", "gold_helm"},
+            {"gold_helm", "chain_helm"},
+            {"chain_helm", "iron_helm"},
+            {"iron_helm", "turtle_helm"},
+            {"iron_helm_binding", "diamond_helm"},
+            {"leather_helm", "pumpkin"},
+            {"leather_chest", "elytra"},
+            {"diamond_helm", "diamond_helm_dmg50_unb1"},
+            {"diamond_helm_dmg50_unb1", "diamond_helm"},
+            {"diamond_helm", "iron_helm_prot4"},
+        }) {
+            clearArenaEntities(world, observer);
+            var mob = EntityTypes.ZOMBIE.create(world, EntitySpawnReason.COMMAND);
+            mob.setPos(8.5, 80, 8.5);
+            mob.setCanPickUpLoot(true);
+            mob.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.NETHERITE_SWORD));
+            var slot = pair[0].contains("chest") ? EquipmentSlot.CHEST : EquipmentSlot.HEAD;
+            mob.setItemSlot(slot, mk.apply(pair[0]));
+            world.addFreshEntity(mob);
+            var item = new net.minecraft.world.entity.item.ItemEntity(world, 8.5, 80, 8.5, mk.apply(pair[1]));
+            item.setNoPickUpDelay();
+            world.addFreshEntity(item);
+            world.tickNonPassenger(mob);
+            var nowSlot = mob.getItemBySlot(slot);
+            dump.printf("armour-fullhand %s->%s picked=%b slot=%s%n", pair[0], pair[1], item.isRemoved(),
+                BuiltInRegistries.ITEM.getKey(nowSlot.getItem()).getPath());
+        }
+
+        // Tiebreakers: named vs damaged, named vs enchanted, pickaxe vs sword, dirt vs named dirt, custom attrs.
+        var namedDmgSword = new ItemStack(Items.DIAMOND_SWORD);
+        namedDmgSword.setDamageValue(500);
+        namedDmgSword.set(DataComponents.CUSTOM_NAME, Component.literal("Worn"));
+        var namedDirt = new ItemStack(Items.DIRT);
+        namedDirt.set(DataComponents.CUSTOM_NAME, Component.literal("Special"));
+        var customStick = new ItemStack(Items.STICK);
+        customStick.set(DataComponents.ATTRIBUTE_MODIFIERS,
+            net.minecraft.world.item.component.ItemAttributeModifiers.builder()
+                .add(Attributes.ATTACK_DAMAGE,
+                    new net.minecraft.world.entity.ai.attributes.AttributeModifier(
+                        Identifier.parse("test:bonk"), 20.0,
+                        net.minecraft.world.entity.ai.attributes.AttributeModifier.Operation.ADD_VALUE),
+                    net.minecraft.world.entity.EquipmentSlotGroup.MAINHAND)
+                .build());
+        var extraPairs = List.of(
+            new Object[]{"undmg->named_dmg", new ItemStack(Items.DIAMOND_SWORD), namedDmgSword},
+            new Object[]{"named_dmg->undmg", namedDmgSword.copy(), new ItemStack(Items.DIAMOND_SWORD)},
+            new Object[]{"unb->named", mk.apply("diamond_sword_unb"), mk.apply("diamond_sword_named")},
+            new Object[]{"named->unb", mk.apply("diamond_sword_named"), mk.apply("diamond_sword_unb")},
+            new Object[]{"dirt->named_dirt", new ItemStack(Items.DIRT), namedDirt},
+            new Object[]{"netherite->custom_stick", new ItemStack(Items.NETHERITE_SWORD), customStick},
+            new Object[]{"iron_sword->diamond_pickaxe", new ItemStack(Items.IRON_SWORD), new ItemStack(Items.DIAMOND_PICKAXE)},
+            new Object[]{"diamond_pickaxe->iron_sword", new ItemStack(Items.DIAMOND_PICKAXE), new ItemStack(Items.IRON_SWORD)},
+            new Object[]{"iron_sword->mace", new ItemStack(Items.IRON_SWORD), new ItemStack(Items.MACE)},
+            new Object[]{"netherite_boots->diamond_boots", new ItemStack(Items.NETHERITE_BOOTS), new ItemStack(Items.DIAMOND_BOOTS)},
+            new Object[]{"diamond_boots->netherite_boots", new ItemStack(Items.DIAMOND_BOOTS), new ItemStack(Items.NETHERITE_BOOTS)}
+        );
+        for (var ep : extraPairs) {
+            clearArenaEntities(world, observer);
+            var mob = EntityTypes.ZOMBIE.create(world, EntitySpawnReason.COMMAND);
+            mob.setPos(8.5, 80, 8.5);
+            mob.setCanPickUpLoot(true);
+            var h = ((ItemStack) ep[1]).copy();
+            var c = ((ItemStack) ep[2]).copy();
+            var slot = ((String) ep[0]).contains("boots") ? EquipmentSlot.FEET : EquipmentSlot.MAINHAND;
+            mob.setItemSlot(slot, h);
+            if (slot != EquipmentSlot.MAINHAND) mob.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.NETHERITE_SWORD));
+            world.addFreshEntity(mob);
+            var item = new net.minecraft.world.entity.item.ItemEntity(world, 8.5, 80, 8.5, c);
+            item.setNoPickUpDelay();
+            world.addFreshEntity(item);
+            world.tickNonPassenger(mob);
+            dump.printf("tie %s picked=%b%n", ep[0], item.isRemoved());
+        }
+
+        // Gates & packets (observer close by and tracking).
+        observer.setGameMode(GameType.CREATIVE);
+        observer.setPos(8.5, 81, 10.5);
+        for (String gate : List.of("normal", "no_grief", "no_ai", "flag_false", "delay_1", "baby_zombie", "sound_sword", "sound_pumpkin", "sound_iron_helm", "sound_shield")) {
+            clearArenaEntities(world, observer);
+            cmds.performPrefixedCommand(src, "gamerule mob_griefing " + !gate.equals("no_grief"));
+            var mob = EntityTypes.ZOMBIE.create(world, EntitySpawnReason.COMMAND);
+            mob.setPos(8.5, 80, 8.5);
+            mob.setCanPickUpLoot(!gate.equals("flag_false"));
+            mob.setNoAi(gate.equals("no_ai"));
+            mob.setBaby(gate.equals("baby_zombie"));
+            world.addFreshEntity(mob);
+            world.tick(() -> true); // ensure observer tracks mob
+            var stack = switch (gate) {
+                case "sound_pumpkin" -> new ItemStack(Items.CARVED_PUMPKIN);
+                case "sound_iron_helm" -> new ItemStack(Items.IRON_HELMET);
+                case "sound_shield" -> new ItemStack(Items.SHIELD);
+                default -> new ItemStack(Items.IRON_SWORD);
+            };
+            var item = new net.minecraft.world.entity.item.ItemEntity(world, 8.5, 80, 8.5, stack);
+            if (gate.equals("delay_1")) item.setPickUpDelay(2); else item.setNoPickUpDelay();
+            world.addFreshEntity(item);
+            witness.events.clear();
+            world.tick(() -> true);
+            dump.printf("gate %s picked=%b events=%s%n", gate, item.isRemoved(), witness.drain());
+        }
+        // 6b. Extra micro-checks: dirt in mainhand + worse helm, custom armor, knockback resistance,
+        // non-name component (lore / unbreakable), dead mob, passenger mob.
+        var loreSword = new ItemStack(Items.DIAMOND_SWORD);
+        loreSword.set(DataComponents.LORE, new net.minecraft.world.item.component.ItemLore(List.of(Component.literal("Lore"))));
+        var unbreakSword = new ItemStack(Items.DIAMOND_SWORD);
+        unbreakSword.set(DataComponents.UNBREAKABLE, net.minecraft.util.Unit.INSTANCE);
+        var customHelm = new ItemStack(Items.LEATHER_HELMET);
+        customHelm.set(DataComponents.ATTRIBUTE_MODIFIERS,
+            net.minecraft.world.item.component.ItemAttributeModifiers.builder()
+                .add(Attributes.ARMOR,
+                    new net.minecraft.world.entity.ai.attributes.AttributeModifier(
+                        Identifier.parse("test:helm"), 10.0,
+                        net.minecraft.world.entity.ai.attributes.AttributeModifier.Operation.ADD_VALUE),
+                    net.minecraft.world.entity.EquipmentSlotGroup.HEAD)
+                .build());
+        var kbChest = new ItemStack(Items.DIAMOND_CHESTPLATE);
+        kbChest.set(DataComponents.ATTRIBUTE_MODIFIERS,
+            net.minecraft.world.item.component.ItemAttributeModifiers.builder()
+                .add(Attributes.ARMOR,
+                    new net.minecraft.world.entity.ai.attributes.AttributeModifier(
+                        Identifier.parse("test:a"), 8.0,
+                        net.minecraft.world.entity.ai.attributes.AttributeModifier.Operation.ADD_VALUE),
+                    net.minecraft.world.entity.EquipmentSlotGroup.CHEST)
+                .add(Attributes.ARMOR_TOUGHNESS,
+                    new net.minecraft.world.entity.ai.attributes.AttributeModifier(
+                        Identifier.parse("test:t"), 2.0,
+                        net.minecraft.world.entity.ai.attributes.AttributeModifier.Operation.ADD_VALUE),
+                    net.minecraft.world.entity.EquipmentSlotGroup.CHEST)
+                .add(Attributes.KNOCKBACK_RESISTANCE,
+                    new net.minecraft.world.entity.ai.attributes.AttributeModifier(
+                        Identifier.parse("test:k"), 0.5,
+                        net.minecraft.world.entity.ai.attributes.AttributeModifier.Operation.ADD_VALUE),
+                    net.minecraft.world.entity.EquipmentSlotGroup.CHEST)
+                .build());
+        for (var ep : List.of(
+            new Object[]{"sword->lore_sword", EquipmentSlot.MAINHAND, new ItemStack(Items.DIAMOND_SWORD), loreSword},
+            new Object[]{"sword->unbreak_sword", EquipmentSlot.MAINHAND, new ItemStack(Items.DIAMOND_SWORD), unbreakSword},
+            new Object[]{"iron_helm->custom_helm", EquipmentSlot.HEAD, new ItemStack(Items.IRON_HELMET), customHelm},
+            new Object[]{"diamond_chest->kb_chest", EquipmentSlot.CHEST, new ItemStack(Items.DIAMOND_CHESTPLATE), kbChest}
+        )) {
+            clearArenaEntities(world, observer);
+            var mob = EntityTypes.ZOMBIE.create(world, EntitySpawnReason.COMMAND);
+            mob.setPos(8.5, 80, 8.5);
+            mob.setCanPickUpLoot(true);
+            var slot = (EquipmentSlot) ep[1];
+            mob.setItemSlot(slot, ((ItemStack) ep[2]).copy());
+            if (slot != EquipmentSlot.MAINHAND) mob.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.NETHERITE_SWORD));
+            world.addFreshEntity(mob);
+            var item = new net.minecraft.world.entity.item.ItemEntity(world, 8.5, 80, 8.5, ((ItemStack) ep[3]).copy());
+            item.setNoPickUpDelay();
+            world.addFreshEntity(item);
+            world.tickNonPassenger(mob);
+            dump.printf("micro %s picked=%b%n", ep[0], item.isRemoved());
+        }
+        {
+            clearArenaEntities(world, observer);
+            var mob = EntityTypes.ZOMBIE.create(world, EntitySpawnReason.COMMAND);
+            mob.setPos(8.5, 80, 8.5);
+            mob.setCanPickUpLoot(true);
+            mob.setItemSlot(EquipmentSlot.MAINHAND, new ItemStack(Items.DIRT));
+            mob.setItemSlot(EquipmentSlot.HEAD, new ItemStack(Items.IRON_HELMET));
+            world.addFreshEntity(mob);
+            var item = new net.minecraft.world.entity.item.ItemEntity(world, 8.5, 80, 8.5, new ItemStack(Items.GOLDEN_HELMET));
+            item.setNoPickUpDelay();
+            world.addFreshEntity(item);
+            world.tickNonPassenger(mob);
+            dump.printf("micro dirt_plus_helm->gold_helm picked=%b main=%s head=%s%n",
+                item.isRemoved(),
+                BuiltInRegistries.ITEM.getKey(mob.getMainHandItem().getItem()).getPath(),
+                BuiltInRegistries.ITEM.getKey(mob.getItemBySlot(EquipmentSlot.HEAD).getItem()).getPath());
+        }
+        {
+            clearArenaEntities(world, observer);
+            var mob = EntityTypes.ZOMBIE.create(world, EntitySpawnReason.COMMAND);
+            mob.setPos(8.5, 80, 8.5);
+            mob.setCanPickUpLoot(true);
+            world.addFreshEntity(mob);
+            mob.kill(world);
+            var item = new net.minecraft.world.entity.item.ItemEntity(world, 8.5, 80, 8.5, new ItemStack(Items.IRON_SWORD));
+            item.setNoPickUpDelay();
+            world.addFreshEntity(item);
+            world.tickNonPassenger(mob);
+            dump.printf("micro dead picked=%b%n", item.isRemoved());
+        }
+        {
+            clearArenaEntities(world, observer);
+            var chicken = EntityTypes.CHICKEN.create(world, EntitySpawnReason.COMMAND);
+            chicken.setPos(8.5, 80, 8.5);
+            world.addFreshEntity(chicken);
+            var mob = EntityTypes.ZOMBIE.create(world, EntitySpawnReason.COMMAND);
+            mob.setBaby(true);
+            mob.setPos(8.5, 80, 8.5);
+            mob.setCanPickUpLoot(true);
+            world.addFreshEntity(mob);
+            mob.startRiding(chicken);
+            var item = new net.minecraft.world.entity.item.ItemEntity(world, 8.5, 80, 8.5, new ItemStack(Items.IRON_SWORD));
+            item.setNoPickUpDelay();
+            world.addFreshEntity(item);
+            world.tick(() -> true);
+            dump.printf("micro passenger picked=%b%n", item.isRemoved());
+        }
+        for (String kind : List.of("witch", "evoker", "illusioner", "villager", "iron_golem", "snow_golem")) {
+            clearArenaEntities(world, observer);
+            var mob = (Mob) BuiltInRegistries.ENTITY_TYPE.getValue(Identifier.parse(kind)).create(world, EntitySpawnReason.COMMAND);
+            mob.setPos(8.5, 80, 8.5);
+            mob.setCanPickUpLoot(true);
+            world.addFreshEntity(mob);
+            var item = new net.minecraft.world.entity.item.ItemEntity(world, 8.5, 80, 8.5, new ItemStack(Items.IRON_SWORD));
+            item.setNoPickUpDelay();
+            world.addFreshEntity(item);
+            world.tickNonPassenger(mob);
+            dump.printf("micro species_%s picked=%b main=%s%n", kind, item.isRemoved(),
+                BuiltInRegistries.ITEM.getKey(mob.getMainHandItem().getItem()).getPath());
+        }
+        cmds.performPrefixedCommand(src, "gamerule mob_griefing true");
+
+        world.getServer().getPlayerList().remove(observer);
+    }
+
+    static void creeperDrops(ServerLevel world) throws Exception {
+        forceArea(world, 0);
+        var server = world.getServer();
+        var cmds = server.getCommands();
+        var src = server.createCommandSourceStack();
+        cmds.performPrefixedCommand(src, "time set midnight");
+        cmds.performPrefixedCommand(src, "gamerule spawn_mobs false");
+        cmds.performPrefixedCommand(src, "gamerule mob_drops true");
+        cmds.performPrefixedCommand(src, "gamerule mob_griefing true");
+        cmds.performPrefixedCommand(src, "difficulty normal");
+        for (int x = 0; x <= 20; x++) for (int z = 0; z <= 20; z++) {
+            world.setBlockAndUpdate(new BlockPos(x, 79, z), Blocks.STONE.defaultBlockState());
+            for (int y = 80; y <= 84; y++) world.setBlockAndUpdate(new BlockPos(x, y, z), Blocks.AIR.defaultBlockState());
+        }
+
+        // 1. Skeleton / stray / bogged / parched / wither_skeleton / pillager / player kills of creeper.
+        for (String mode : List.of("skeleton-arrow", "stray-arrow", "bogged-arrow", "parched-arrow",
+                "wither-melee", "skeleton-melee", "pillager-arrow", "charged-skeleton-arrow",
+                "skeleton-dead-arrow", "skeleton-mob-drops-off")) {
+            clearArenaEntities(world, null);
+            cmds.performPrefixedCommand(src, "gamerule mob_drops " + !mode.equals("skeleton-mob-drops-off"));
+            var creeper = EntityTypes.CREEPER.create(world, EntitySpawnReason.COMMAND);
+            creeper.setPos(8.5, 80, 8.5);
+            creeper.setNoAi(true);
+            creeper.setHealth(1.0f);
+            if (mode.equals("charged-skeleton-arrow")) {
+                var tag = saveMob(world, creeper);
+                tag.putBoolean("powered", true);
+                creeper.load(TagValueInput.create(ProblemReporter.DISCARDING, world.registryAccess(), tag));
+            }
+            world.addFreshEntity(creeper);
+            Mob killer = switch (mode) {
+                case "stray-arrow" -> EntityTypes.STRAY.create(world, EntitySpawnReason.COMMAND);
+                case "bogged-arrow" -> EntityTypes.BOGGED.create(world, EntitySpawnReason.COMMAND);
+                case "parched-arrow" -> EntityTypes.PARCHED.create(world, EntitySpawnReason.COMMAND);
+                case "wither-melee" -> EntityTypes.WITHER_SKELETON.create(world, EntitySpawnReason.COMMAND);
+                case "pillager-arrow" -> EntityTypes.PILLAGER.create(world, EntitySpawnReason.COMMAND);
+                default -> EntityTypes.SKELETON.create(world, EntitySpawnReason.COMMAND);
+            };
+            killer.setPos(5.5, 80, 8.5);
+            killer.setNoAi(true);
+            world.addFreshEntity(killer);
+            if (mode.endsWith("-melee")) {
+                creeper.hurtServer(world, world.damageSources().mobAttack(killer), 10.0f);
+            } else {
+                var arrow = new net.minecraft.world.entity.projectile.arrow.Arrow(world, killer, new ItemStack(Items.ARROW), new ItemStack(Items.BOW));
+                arrow.setPos(7.5, 80.5, 8.5);
+                arrow.setDeltaMovement(2.0, 0.0, 0.0);
+                world.addFreshEntity(arrow);
+                if (mode.equals("skeleton-dead-arrow")) killer.discard();
+                for (int t = 0; t < 5 && creeper.isAlive(); t++) world.tick(() -> true);
+            }
+            var drops = world.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class, creeper.getBoundingBox().inflate(4))
+                .stream().map(ie -> BuiltInRegistries.ITEM.getKey(ie.getItem().getItem()).getPath() + "x" + ie.getItem().getCount())
+                .sorted().toList();
+            dump.printf("disc %s alive=%b drops=%s%n", mode, creeper.isAlive(), drops);
+        }
+
+        // 2. Charged creeper head drops: single victim per species.
+        cmds.performPrefixedCommand(src, "gamerule mob_drops true");
+        for (String victimKind : List.of("zombie", "skeleton", "wither_skeleton", "creeper", "piglin",
+                "husk", "drowned", "zombie_villager", "frostbite", "stray", "bogged", "parched",
+                "zombified_piglin", "pig", "villager")) {
+            clearArenaEntities(world, null);
+            for (int x = 5; x <= 12; x++) for (int z = 5; z <= 12; z++)
+                world.setBlockAndUpdate(new BlockPos(x, 79, z), Blocks.BEDROCK.defaultBlockState());
+            cmds.performPrefixedCommand(src, "summon " + victimKind + " 9.0 80 8.5 {NoAI:1b,Health:1.0f}");
+            cmds.performPrefixedCommand(src, "summon creeper 8.5 80 8.5 {powered:1b,ignited:1b,Fuse:1s}");
+            for (int t = 0; t < 3; t++) world.tick(() -> true);
+            var drops = world.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class,
+                    new net.minecraft.world.phys.AABB(new BlockPos(8, 80, 8)).inflate(6))
+                .stream().map(ie -> BuiltInRegistries.ITEM.getKey(ie.getItem().getItem()).getPath() + "x" + ie.getItem().getCount())
+                .sorted().toList();
+            dump.printf("head-single %s drops=%s%n", victimKind, drops);
+        }
+
+        // 3. Multi-victim, non-charged, mob_griefing=false, mob_drops=false, pig+zombie+skeleton, totem+skeleton.
+        for (String test : List.of("three-zombies", "pig-zombie-skeleton", "totem-zombie-skeleton",
+                "uncharged-zombie", "griefing-false", "mob-drops-false")) {
+            clearArenaEntities(world, null);
+            cmds.performPrefixedCommand(src, "gamerule mob_griefing " + !test.equals("griefing-false"));
+            cmds.performPrefixedCommand(src, "gamerule mob_drops " + !test.equals("mob-drops-false"));
+            switch (test) {
+                case "three-zombies" -> {
+                    for (int i = 0; i < 3; i++)
+                        cmds.performPrefixedCommand(src, "summon zombie " + (9.0 + i * 0.2) + " 80 8.5 {NoAI:1b,Health:1.0f}");
+                }
+                case "pig-zombie-skeleton" -> {
+                    cmds.performPrefixedCommand(src, "summon pig 9.0 80 8.5 {NoAI:1b,Health:1.0f}");
+                    cmds.performPrefixedCommand(src, "summon zombie 9.2 80 8.5 {NoAI:1b,Health:1.0f}");
+                    cmds.performPrefixedCommand(src, "summon skeleton 9.4 80 8.5 {NoAI:1b,Health:1.0f}");
+                }
+                case "totem-zombie-skeleton" -> {
+                    cmds.performPrefixedCommand(src, "summon zombie 9.0 80 8.5 {NoAI:1b,Health:1.0f,equipment:{offhand:{id:\"minecraft:totem_of_undying\",count:1}}}");
+                    cmds.performPrefixedCommand(src, "summon skeleton 9.2 80 8.5 {NoAI:1b,Health:1.0f}");
+                }
+                default -> cmds.performPrefixedCommand(src, "summon zombie 9.0 80 8.5 {NoAI:1b,Health:1.0f}");
+            }
+            String powered = test.equals("uncharged-zombie") ? "0b" : "1b";
+            cmds.performPrefixedCommand(src, "summon creeper 8.5 80 8.5 {powered:" + powered + ",ignited:1b,Fuse:1s}");
+            for (int t = 0; t < 3; t++) world.tick(() -> true);
+            var drops = world.getEntitiesOfClass(net.minecraft.world.entity.item.ItemEntity.class,
+                    new net.minecraft.world.phys.AABB(new BlockPos(8, 80, 8)).inflate(6))
+                .stream().map(ie -> BuiltInRegistries.ITEM.getKey(ie.getItem().getItem()).getPath() + "x" + ie.getItem().getCount())
+                .sorted().toList();
+            long heads = drops.stream().filter(d -> d.contains("head") || d.contains("skull")).count();
+            dump.printf("head-case %s heads=%d drops=%s%n", test, heads, drops);
         }
     }
 

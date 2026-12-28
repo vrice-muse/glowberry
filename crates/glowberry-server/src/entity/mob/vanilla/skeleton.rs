@@ -26,6 +26,7 @@ const HOSTILE: Hostile = Hostile {
         search_interval: 5,
         unseen_updates: 30,
         disguise: Some("minecraft:skeleton_skull"),
+        min_range: 0.,
     },
     despawn: Despawn::MONSTER,
     melee: Some(Melee {
@@ -37,7 +38,6 @@ const HOSTILE: Hostile = Hostile {
     }),
     ranged: Some(BOW),
     burns_in_daylight: true,
-    water_breathing: false,
     baby: None,
     armour: 0.0,
     experience: 5,
@@ -52,7 +52,7 @@ pub(super) const SKELETON: MobType = MobType {
     height: 1.99_f32 as f64,
     eye_height: 1.74_f32 as f64,
     speed: 0.25,
-    navigation: &navigation::FARM_GROUND,
+    navigation: &navigation::HEAVY_GROUND,
     follow_range: 16.0,
     panic_speed: 0.0,
     tempt_speed: 0.0,
@@ -62,15 +62,17 @@ pub(super) const SKELETON: MobType = MobType {
     food: None,
     tempt_item: None,
     tracking_range: 128.0,
-    fall_damage: true,
     descent_scale: None,
     appearance: None,
     voice: None,
     initial_state: [0; 5],
     sounds: &sounds!("skeleton"),
     hooks: MobHooks {
-        avoids: Some((6., &[companions::Companion::Wolf])),
-        summoned: Some(equip_bow),
+        avoids: Some((6., |mob| {
+            mob.ty.hooks.companion() == Some(companions::Companion::Wolf)
+        })),
+        preferred_weapons: Some(tags::item::SKELETON_PREFERRED_WEAPONS),
+        spawn_gear: Some(|mob, _| equip_default_bow(mob)),
         generated: Some(|mob, _, _, _| equip_default_bow(mob)),
         ..MobHooks::DEFAULT
     },
@@ -163,12 +165,6 @@ pub(super) static STRAY: MobType = MobType {
     sounds: &sounds!("stray"),
     ..SKELETON
 };
-
-fn equip_bow(mob: &mut Mob, nbt: &Compound, _: &mut Rng) {
-    if !nbt.contains("equipment") {
-        equip_default_bow(mob);
-    }
-}
 
 fn equip_default_bow(mob: &mut Mob) {
     static DEFAULT: OnceLock<Arc<Compound>> = OnceLock::new();

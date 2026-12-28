@@ -14,6 +14,7 @@ const HOSTILE: Hostile = Hostile {
         search_interval: 5,
         unseen_updates: 30,
         disguise: None,
+        min_range: 0.,
     },
     despawn: Despawn::MONSTER,
     melee: Some(Melee {
@@ -25,7 +26,6 @@ const HOSTILE: Hostile = Hostile {
     }),
     ranged: None,
     burns_in_daylight: false,
-    water_breathing: false,
     baby: None,
     armour: 0.0,
     experience: 5,
@@ -36,6 +36,9 @@ const HOOKS: MobHooks = MobHooks {
     metadata: Some(|mob, values| {
         values.push((16, EntityData::Byte(u8::from(mob.flags.climbing()))));
     }),
+    avoids: Some((6., |mob| {
+        mob.type_id.name() == armadillo::NAME && armadillo::shell(mob) == armadillo::Shell::Open
+    })),
     climbs_walls: true,
     ignores_webs: true,
     shy_in_light: true,
@@ -56,7 +59,7 @@ pub(super) const SPIDER: MobType = MobType {
     height: 0.9_f32 as f64,
     eye_height: 0.65_f32 as f64,
     speed: 0.3_f32 as f64,
-    navigation: &navigation::FARM_GROUND,
+    navigation: &navigation::WILD_GROUND,
     follow_range: 16.0,
     panic_speed: 0.0,
     tempt_speed: 0.0,
@@ -66,7 +69,6 @@ pub(super) const SPIDER: MobType = MobType {
     food: None,
     tempt_item: None,
     tracking_range: 128.0,
-    fall_damage: true,
     descent_scale: None,
     appearance: None,
     voice: None,
@@ -94,6 +96,7 @@ pub(super) const CAVE_SPIDER: MobType = MobType {
             glowberry_anvil::Difficulty::Hard => Some((POISON, 15 * 20)),
             _ => None,
         }),
+        spawn_traits: false,
         generated: Some(|mob, _, _, _| mob.follow_bonus = f64::NAN),
         ..HOOKS
     },

@@ -30,7 +30,19 @@ pub(super) static STRIDER: MobType = MobType {
     height: 1.7_f32 as f64,
     eye_height: (1.7_f32 * 0.85) as f64,
     speed: SPEED,
-    navigation: &navigation::FARM_GROUND,
+    navigation: &navigation::Ground {
+        costs: navigation::Costs::USUAL
+            .with(&[navigation::Surface::Water], -1)
+            .with(
+                &[
+                    navigation::Surface::Lava,
+                    navigation::Surface::FireEdge,
+                    navigation::Surface::Burning,
+                ],
+                0,
+            ),
+        ..navigation::HEAVY_GROUND
+    },
     follow_range: 16.0,
     panic_speed: 1.65,
     tempt_speed: 1.4,
@@ -47,13 +59,24 @@ pub(super) static STRIDER: MobType = MobType {
     food: Some(tags::item::STRIDER_FOOD),
     tempt_item: Some("minecraft:warped_fungus_on_a_stick"),
     tracking_range: 160.0,
-    fall_damage: true,
     descent_scale: None,
     appearance: None,
     voice: None,
     initial_state: [0; 5],
-    sounds: &sounds!("strider"),
+    sounds: &MobSounds {
+        footstep: Footstep::Varied(|_, _, under| {
+            let on_lava = under?.feet.block() == glowberry_data::block::LAVA.block();
+            let name = if on_lava {
+                "minecraft:entity.strider.step_lava"
+            } else {
+                "minecraft:entity.strider.step"
+            };
+            Some((name, 1.))
+        }),
+        ..sounds!("strider")
+    },
     hooks: MobHooks {
+        comfort: Some(Comfort::Anywhere),
         lava_walker: true,
         fire_immune: true,
         water_sensitive: true,
@@ -65,13 +88,7 @@ pub(super) static STRIDER: MobType = MobType {
             }
         }),
         metadata: Some(|mob, values| values.push((19, EntityData::Bool(cold(mob))))),
-        sound: Some(|mob, action| {
-            if matches!(action, MobSound::Step) && !cold(mob) {
-                "minecraft:entity.strider.step_lava"
-            } else {
-                mob.ty.sounds.get(action)
-            }
-        }),
+        stride: Some(0.6),
         ..MobHooks::DEFAULT
     },
 };
@@ -157,7 +174,7 @@ mod tests {
         assert!(
             crate::loot::mob_equipment_drops(&warm, 0.0, &mut rng)
                 .iter()
-                .any(|stack| stack.item().name() == "minecraft:saddle")
+                .any(|(_, stack)| stack.item().name() == "minecraft:saddle")
         );
     }
 }

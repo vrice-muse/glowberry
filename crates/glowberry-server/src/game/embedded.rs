@@ -63,6 +63,10 @@ pub struct Settings {
     pub autosave: bool,
     pub seed: i64,
     pub level_type: LevelType,
+    /// Superflat generator-settings JSON. Empty selects classic flat.
+    pub generator_settings: String,
+    /// Give a new world a chest of supplies at spawn, except in debug worlds.
+    pub bonus_chest: bool,
     pub generate_structures: bool,
     pub difficulty: Difficulty,
     pub game_mode: GameMode,
@@ -100,6 +104,8 @@ impl Settings {
             entropy_seed,
             clock: Box::new(clock),
             level_type: LevelType::Normal,
+            generator_settings: String::new(),
+            bonus_chest: false,
             generate_structures: true,
             difficulty: Difficulty::Easy,
             game_mode: GameMode::Survival,
@@ -115,7 +121,7 @@ impl Settings {
         }
     }
 
-    fn config(&self) -> Result<(Config, GameRules), String> {
+    fn config(&mut self) -> Result<(Config, GameRules), String> {
         if !(2..=32).contains(&self.view_distance) || !(2..=32).contains(&self.simulation_distance)
         {
             return Err("view and simulation distances must be 2 to 32".into());
@@ -135,12 +141,14 @@ impl Settings {
             seed: Some(self.seed),
             max_world_size: self.max_world_size.clamp(1, crate::world::border::LIMIT),
             level_type: self.level_type,
+            generator_settings: std::mem::take(&mut self.generator_settings),
+            bonus_chest: self.bonus_chest,
             generate_structures: self.generate_structures,
-            view_distance: self.view_distance,
-            simulation_distance: self.simulation_distance,
+            view_distance: self.view_distance.into(),
+            simulation_distance: self.simulation_distance.into(),
             game_mode: self.game_mode,
-            max_players: usize::from(self.max_players),
-            spawn_protection: self.spawn_protection,
+            max_players: usize::from(self.max_players).into(),
+            spawn_protection: self.spawn_protection.into(),
             difficulty: self.difficulty,
             online_mode: false,
             whitelist_enabled: false,
@@ -155,6 +163,10 @@ impl Shared {
         Arc::new(Self {
             config,
             online: 0.into(),
+            #[cfg(not(target_arch = "wasm32"))]
+            listed: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            icon: None,
             #[cfg(not(target_arch = "wasm32"))]
             session_id: uuid::Uuid::nil(),
             admin: AdminLists::default().into(),
@@ -277,12 +289,15 @@ impl Embedded {
 
     /// Reopen the bytes from [Self::snapshot] or [Self::finish]. An existing
     /// world supplies its own seed, generator, difficulty and game rules.
-    pub fn restore(_: Content, settings: Settings, files: WorldFiles) -> Result<Self, String> {
-        let (config, rules) = settings.config()?;
+    pub fn restore(_: Content, mut settings: Settings, files: WorldFiles) -> Result<Self, String> {
+        let (mut config, rules) = settings.config()?;
+        let base = settings
+            .external_worldgen
+            .then(|| reply_base(settings.entropy_seed, (settings.clock)()));
         let host = Host::new(settings.clock, settings.entropy_seed);
         let files = Files::with_paging(
             files,
-            settings.external_worldgen.then_some(settings.entropy_seed),
+            base,
             crate::world::embedded::Paging {
                 persisted: settings.paged_region_files.into_iter().collect(),
                 loader: settings.region_loader,
@@ -291,8 +306,10 @@ impl Embedded {
         );
         let game = host.run(|| {
             let world = World::embedded(&config, files.clone(), rules)?;
+            config.generator_settings = String::new();
             let mut game = Game::new(Shared::local(config), world);
             game.autosave = settings.autosave;
+            super::commands::functions::load(&mut game);
             Ok::<_, String>(game)
         })?;
         let (send, events) = mpsc::channel();
@@ -325,14 +342,14 @@ impl Embedded {
             {
                 let mut admin = game.shared.admin.write().expect("admin lock");
                 admin.check_login_as(uuid, ip, operator)?;
-                if game.online() >= game.shared.config.max_players {
+                if game.online() >= game.shared.config.max_players.get() {
                     return Err("multiplayer.disconnect.server_full".into());
                 }
                 if operator {
                     admin.grant(
                         uuid,
                         name.to_owned(),
-                        game.shared.config.op_permission_level,
+                        game.shared.config.op_permission_level.get(),
                     );
                 } else {
                     admin.deop(uuid);
@@ -348,7 +365,7 @@ impl Embedded {
                 name: name.to_owned(),
                 properties: Vec::new(),
                 client: ClientInformation {
-                    view_distance: game.shared.config.view_distance,
+                    view_distance: game.shared.config.view_distance.get(),
                     ..Default::default()
                 },
                 out,
@@ -419,6 +436,12 @@ impl Embedded {
         });
     }
 
+    /// How long to leave between the starts of two ticks, which `/tick`
+    /// changes. Zero during a sprint.
+    pub fn tick_interval(&self) -> Duration {
+        self.game.pace.interval()
+    }
+
     /// Process queued events and run one complete tick. False means a stop
     /// command has requested shutdown. Call [Self::finish] to retain the save.
     pub fn tick(&mut self) -> bool {
@@ -429,7 +452,7 @@ impl Embedded {
             let start = crate::host::Instant::now();
             self.game.handle_queued(&self.events);
             self.game.tick();
-            self.game.record_tick(start.elapsed());
+            self.game.record_tick(start.elapsed(), Duration::ZERO);
             !self.host.stopped()
         })
     }
@@ -534,5 +557,17 @@ impl Embedded {
     }
 }
 
-#[cfg(test)]
+/// Per-server reply identity derived from the entropy seed, an instance counter,
+/// the host clock and process randomness (where the target provides it).
+fn reply_base(entropy_seed: u64, now: Duration) -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static INSTANCE: AtomicU64 = AtomicU64::new(1);
+    let instance = INSTANCE.fetch_add(1, Ordering::Relaxed);
+    RandomState::new().hash_one((entropy_seed, instance, now.as_nanos()))
+}
+
+#[cfg(all(test, feature = "embedded"))]
 mod tests;

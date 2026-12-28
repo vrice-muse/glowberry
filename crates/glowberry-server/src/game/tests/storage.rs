@@ -1,3 +1,4 @@
+use crate::world::wait::Wait;
 use bytes::BytesMut;
 use glowberry_data::{BlockId, ItemId, block, property::FACING, tags};
 use glowberry_protocol::{
@@ -55,6 +56,72 @@ fn second_player(game: &mut Game) -> OutboundReceiver {
 fn only_drop(game: &Game) -> &ItemStack {
     assert_eq!(game.entities.len(), 1);
     &game.entities.item(game.entities.at(0)).stack
+}
+
+#[test]
+fn container_drops_match_vanilla() {
+    use crate::game::explosion::{Explosion, Interaction};
+    let trace = std::env::var_os("GLOWBERRY_CONTAINER_DROPS")
+        .map(|path| std::fs::read_to_string(path).unwrap());
+    let sample = "tnt chest{Items:[{Slot:0b,id:diamond,count:3}]} {minecraft:diamond=3}
+mine barrel{Items:[{Slot:0b,id:diamond,count:3}]} {minecraft:diamond=3}
+tnt shulker_box{Items:[{Slot:0b,id:diamond,count:3}]} {}";
+    let (_dir, mut game, _packets) = plot();
+    commands::console(&mut game, "gamerule block_drops false");
+    let rows = trace.as_deref().unwrap_or(sample).lines();
+    assert_eq!(rows.clone().count(), if trace.is_some() { 84 } else { 3 });
+    for row in rows {
+        let mut parts = row.splitn(3, ' ');
+        let mode = parts.next().unwrap();
+        let block = parts.next().unwrap();
+        let expected = parts.next().unwrap();
+        commands::console(&mut game, &format!("setblock 4 140 4 {block}"));
+        assert!(game.world.block_entity(POS).is_some(), "{row}");
+        match mode {
+            "mine" | "creative" => {
+                game.set_game_mode(
+                    0,
+                    if mode == "mine" {
+                        GameMode::Survival
+                    } else {
+                        GameMode::Creative
+                    },
+                );
+                game.players[0]
+                    .inventory
+                    .set_slot(36, stack("diamond_pickaxe", 1));
+                assert!(game.destroy_block(0, POS), "{row}");
+            }
+            "tnt" | "mob" => {
+                game.set_game_mode(0, GameMode::Creative);
+                game.explode(Explosion {
+                    centre: [4.5, 140.5, 4.5],
+                    power: 4.,
+                    fire: false,
+                    interaction: if mode == "tnt" {
+                        Interaction::Tnt
+                    } else {
+                        Interaction::Mob
+                    },
+                    source: None,
+                });
+            }
+            _ => panic!("{row}"),
+        }
+        assert_eq!(game.world.block(POS), block::AIR, "{row}");
+        let mut drops = std::collections::BTreeMap::new();
+        for slot in game.entities.slots() {
+            let stack = &game.entities.item(slot).stack;
+            *drops.entry(stack.item().name()).or_insert(0) += stack.count();
+        }
+        let items = drops
+            .iter()
+            .map(|(id, count)| format!("{id}={count}"))
+            .collect::<Vec<_>>();
+        assert_eq!(format!("{{{}}}", items.join(", ")), expected, "{row}");
+        game.entities.remove_where(|_, _| true);
+    }
+    game.world.shutdown();
 }
 
 #[test]
@@ -345,9 +412,14 @@ fn crafter_signal_counts_disabled_slots_and_each_stack_once() {
     game.world.set_block(POS, block::CRAFTER);
     game.world
         .set_block_entity(POS, BlockEntityData::from_nbt(Box::new(tag)));
-    let level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+    let level = blocks!(game);
     assert_eq!(
-        (level.behaviour(block::CRAFTER).comparator_output)(&level, POS, block::CRAFTER),
+        (level.behaviour(block::CRAFTER).comparator_output)(
+            &level,
+            POS,
+            block::CRAFTER,
+            Direction::North
+        ),
         5
     );
 }
@@ -974,7 +1046,7 @@ fn map_crafter() -> (TestWorld, Game, OutboundReceiver, i32, BlockPos) {
         .survey("minecraft:overworld", POS)
         .unwrap();
     let output = relative(POS, Direction::East);
-    let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+    let mut level = blocks!(game);
     level.set_block(
         POS,
         block::CRAFTER
@@ -1000,7 +1072,7 @@ fn map_crafter() -> (TestWorld, Game, OutboundReceiver, i32, BlockPos) {
 }
 
 fn power_crafter(game: &mut Game, power: glowberry_data::BlockState) {
-    let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+    let mut level = blocks!(game);
     level.set_block(
         relative(POS, Direction::North),
         power,
@@ -1036,10 +1108,9 @@ fn crafter_requests_a_late_map_and_retries_on_the_next_pulse() {
     assert!(game.world.storage_slot(output, 0).is_empty());
     power_crafter(&mut game, block::AIR);
     // Only poll the cache here. A lookup that requests the map would mask a missed request.
-    let start = std::time::Instant::now();
+    let mut wait = Wait::new("the map's header");
     while game.world.cached_map_extension(source).is_none() {
-        assert!(start.elapsed().as_secs() < 5, "map header never arrived");
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        wait.on_world(&game.world);
         game.world.tick();
     }
     power_crafter(&mut game, block::REDSTONE_BLOCK);
@@ -1126,7 +1197,7 @@ fn crafter_menu_matches_vanilla() {
             .carried
             .is_empty()
     );
-    let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+    let mut level = blocks!(game);
     level.set_block(
         relative(POS, Direction::East),
         block::REDSTONE_BLOCK,

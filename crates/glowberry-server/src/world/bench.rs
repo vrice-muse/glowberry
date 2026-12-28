@@ -355,7 +355,8 @@ fn run_single(
             }
         }
         decorated.remove(&at);
-        let chunk = partials.remove(&at).expect("requested terrain generated");
+        let mut chunk = partials.remove(&at).expect("requested terrain generated");
+        chunk.remember_support(at, |other| partials.get(&other).map(Box::as_ref));
         promote_chunk(world, at, chunk, &mut stages);
         if index + 1 == first_count {
             first_ms = started.elapsed().as_secs_f64() * 1e3;
@@ -410,17 +411,24 @@ fn run_multi(
             for &pos in &order_vec {
                 pipeline.want(pos, Stored::Absent);
             }
-            for item in pipeline.pump(&mut |pos| {
-                if finished_set.contains(&pos) {
-                    Stored::Full
-                } else {
-                    Stored::Absent
+            loop {
+                let ready = pipeline.pump(&mut |pos| {
+                    if finished_set.contains(&pos) {
+                        Stored::Full
+                    } else {
+                        Stored::Absent
+                    }
+                });
+                if ready.is_empty() {
+                    break;
                 }
-            }) {
-                finished_set.insert(item.0);
-                pipeline.full_saved(item.0);
-                sent += 1;
-                let _ = ready_tx.send(item);
+                for (pos, region, _) in ready {
+                    let chunk = pipeline.return_prelight(pos, *region, None);
+                    finished_set.insert(pos);
+                    pipeline.released(pos);
+                    sent += 1;
+                    let _ = ready_tx.send((pos, chunk));
+                }
             }
             max_slots = max_slots.max(pipeline.slots_len());
             coord_ns += t0.elapsed().as_nanos() as u64;
@@ -458,21 +466,27 @@ fn run_multi(
                     }
                     _ => {}
                 }
-                let ready = pipeline.pump(&mut |pos| {
-                    if finished_set.contains(&pos) {
-                        Stored::Full
-                    } else {
-                        Stored::Absent
+                loop {
+                    let ready = pipeline.pump(&mut |pos| {
+                        if finished_set.contains(&pos) {
+                            Stored::Full
+                        } else {
+                            Stored::Absent
+                        }
+                    });
+                    if ready.is_empty() {
+                        break;
                     }
-                });
+                    for (pos, region, _) in ready {
+                        let chunk = pipeline.return_prelight(pos, *region, None);
+                        finished_set.insert(pos);
+                        pipeline.released(pos);
+                        sent += 1;
+                        let _ = ready_tx.send((pos, chunk));
+                    }
+                }
                 let _ = pipeline.sweep();
                 max_slots = max_slots.max(pipeline.slots_len());
-                for item in ready {
-                    finished_set.insert(item.0);
-                    pipeline.full_saved(item.0);
-                    sent += 1;
-                    let _ = ready_tx.send(item);
-                }
                 coord_ns += t.elapsed().as_nanos() as u64;
             }
             let metrics = pipeline.pool_metrics();

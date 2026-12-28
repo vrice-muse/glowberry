@@ -4,7 +4,8 @@ use glowberry_data::Aabb;
 use glowberry_protocol::{item::ItemStack, packets::block::BlockPos};
 
 use super::{
-    physics::{self, BubbleContact, BubbleSurfaces, Terrain},
+    current::{Immersion, Soaked},
+    physics::{self, BlockContact, BubbleSurfaces, Terrain},
     saved::SavedFields,
 };
 use crate::{rng::Rng, world::chunk::MIN_Y};
@@ -12,6 +13,8 @@ use crate::{rng::Rng, world::chunk::MIN_Y};
 /// Half the width of an item's box; it is 0.25 wide and 0.25 tall.
 pub const HALF_WIDTH: f64 = 0.125;
 pub const HEIGHT: f64 = 0.25;
+/// An item floats once its base is this far under a fluid's surface.
+const FLOAT_DEPTH: f64 = 0.1;
 /// Five minutes, after which an item despawns.
 pub const LIFETIME: i16 = 6000;
 /// A pickup delay that never runs out.
@@ -37,6 +40,11 @@ pub struct DroppedItem {
     pub age: i16,
     pub pickup_delay: i16,
     pub on_ground: bool,
+    pub fall: f64,
+    /// It came down on its last move. It stays so while it lies too still to
+    /// move, and vanilla sends its landing again on each of those ticks.
+    pub settling: bool,
+    pub soaked: Soaked,
     /// Ticks since it was added to the world, as vanilla counts them.
     pub ticks: u32,
     pub thrower: Option<u128>,
@@ -55,7 +63,8 @@ pub struct SyncState {
     pub base: [f64; 3],
     pub velocity: [f64; 3],
     pub on_ground: bool,
-    /// Ticks since tracking began, for vanilla's update interval.
+    /// Ticks since tracking began, for vanilla's update interval. The first
+    /// has gone by before an entity moves.
     pub ticks: u32,
     /// Moves sent since the last absolute position.
     pub since_teleport: u32,
@@ -64,6 +73,16 @@ pub struct SyncState {
     pub urgent: bool,
     /// The stack changed, so viewers need its entity data.
     pub stack_changed: bool,
+}
+
+/// What a tick of movement did to an item.
+#[derive(Default)]
+pub struct Drift {
+    /// It is over another block.
+    pub moved: bool,
+    pub bubbles: BubbleSurfaces,
+    pub splashed: bool,
+    pub landed: bool,
 }
 
 impl DroppedItem {
@@ -86,6 +105,9 @@ impl DroppedItem {
             age: 0,
             pickup_delay: 0,
             on_ground: false,
+            fall: 0.,
+            settling: false,
+            soaked: Soaked::default(),
             ticks: 0,
             thrower: None,
             owner: None,
@@ -93,6 +115,7 @@ impl DroppedItem {
             sync: SyncState {
                 base: pos,
                 velocity: vel,
+                ticks: 1,
                 ..SyncState::default()
             },
             saved: SavedFields::default(),
@@ -119,43 +142,36 @@ impl DroppedItem {
 
     /// Moves the item before block contacts, merging and ageing.
     /// Changing block positions makes the item look for stacks to merge with sooner.
-    pub(super) fn move_for_tick(
-        &mut self,
-        terrain: &dyn Terrain,
-        rng: &mut Rng,
-    ) -> (bool, BubbleSurfaces) {
+    pub(super) fn move_for_tick(&mut self, terrain: &dyn Terrain, rng: &mut Rng) -> Drift {
         self.ticks += 1;
         if self.stack.is_empty() || self.pos[1] < f64::from(MIN_Y - 64) {
             self.removed = true;
-            return (false, BubbleSurfaces::new());
+            return Drift::default();
         }
         if self.pickup_delay > 0 && self.pickup_delay != NEVER_PICK_UP {
             self.pickup_delay -= 1;
         }
         let old_pos = self.pos;
+        let old_bbox = self.bbox();
         let old_vel = self.vel;
 
-        match fluid_effect(terrain, self) {
-            Some(effect) => {
-                // Local patch (mc-gonyo): vanilla pushes every entity
-                // with the fluid current (normalised flow * 0.014 in
-                // water) on both sides. Items had drag and buoyancy
-                // only, so the client predicted downstream drift while
-                // the server kept the item still and each tracker sync
-                // rolled it back.
-                for axis in 0..3 {
-                    self.vel[axis] += effect.flow[axis] * 0.014;
-                }
-                self.vel[0] *= effect.drag;
-                self.vel[2] *= effect.drag;
-                if effect.buoyant {
-                    if self.vel[1] < f64::from(0.06f32) {
-                        self.vel[1] += f64::from(5.0e-4f32);
-                    }
-                } else if !self.saved.no_gravity {
-                    // Too shallow to float, but the current still pushes:
-                    // the 0.1 depth gate is buoyancy's, not the push's.
-                    self.vel[1] -= 0.04;
+        let afloat = Immersion::of(terrain, old_bbox);
+        if self.ticks == 1 {
+            // One that starts in water makes no splash.
+            self.soaked.enters(afloat.water().is_some());
+        }
+        afloat.carry(&mut self.vel);
+        let drag = match (afloat.water(), afloat.lava()) {
+            (Some(depth), _) if depth > FLOAT_DEPTH => Some(f64::from(0.99f32)),
+            (_, Some(depth)) if depth > FLOAT_DEPTH => Some(f64::from(0.95f32)),
+            _ => None,
+        };
+        match drag {
+            Some(drag) => {
+                self.vel[0] *= drag;
+                self.vel[2] *= drag;
+                if self.vel[1] < f64::from(0.06f32) {
+                    self.vel[1] += f64::from(5.0e-4f32);
                 }
             }
             None if !self.saved.no_gravity => self.vel[1] -= 0.04,
@@ -179,21 +195,38 @@ impl DroppedItem {
             && self.vel[0] * self.vel[0] + self.vel[2] * self.vel[2] <= f64::from(1.0e-5f32)
             && (self.ticks as i64 + i64::from(self.id)) % 4 != 0;
         let bubbles = if resting && !stuck {
-            BubbleContact::apply(terrain, self.bbox(), [0.0; 3], &mut self.vel[1]).surfaces
+            BlockContact::apply(terrain, self.bbox(), [[0.0; 3]; 2], true, &mut self.vel).surfaces
         } else if !resting {
             self.step(terrain, stuck)
         } else {
             BubbleSurfaces::new()
         };
 
+        // The current takes hold again wherever the item ends up.
+        let afloat = if self.pos == old_pos {
+            afloat
+        } else {
+            afloat.after(terrain, self.bbox())
+        };
+        afloat.carry(&mut self.vel);
+        self.fall = physics::fall_after(
+            self.fall,
+            self.pos[1] - old_pos[1],
+            self.on_ground || afloat.water().is_some(),
+        );
+        // Viewers hear of every bob, but nothing once it lies still.
+        self.sync.urgent |= afloat.water().is_some() || afloat.lava().is_some();
+
         let change: f64 = (0..3).map(|i| (self.vel[i] - old_vel[i]).powi(2)).sum();
         if change > 0.01 {
             self.sync.urgent = true;
         }
-        (
-            (0..3).any(|i| old_pos[i].floor() != self.pos[i].floor()),
+        Drift {
+            moved: old_pos.map(physics::cell) != self.pos.map(physics::cell),
             bubbles,
-        )
+            splashed: self.soaked.enters(afloat.water().is_some()),
+            landed: self.settling && afloat.water().is_none(),
+        }
     }
 
     pub(super) fn age_after_tick(&mut self) {
@@ -220,40 +253,59 @@ impl DroppedItem {
         } else {
             physics::collide(terrain, &self.bbox(), wanted)
         };
-        for i in 0..3 {
-            self.pos[i] += moved.delta[i];
-        }
+        moved.apply_to(&mut self.pos, wanted);
         self.on_ground = moved.landed(wanted[1]);
+        self.settling = self.on_ground && moved.delta[1] < 0.;
         if moved.collided[0] {
             self.vel[0] = 0.0;
         }
         if moved.collided[2] {
             self.vel[2] = 0.0;
         }
-        if moved.collided[1] {
-            // Slime and beds bounce; everything else stops the fall.
+        if self.on_ground {
+            let falls = [0.04, f64::from(0.98_f32)];
+            let bounds = self.bbox();
+            physics::touch_down(
+                terrain,
+                &bounds,
+                moved.delta,
+                wanted[1],
+                falls,
+                &mut self.vel,
+            );
+        } else if moved.collided[1] {
             self.vel[1] = 0.0;
         }
 
         let bubbles = if through_blocks {
             BubbleSurfaces::new()
         } else {
-            BubbleContact::apply(terrain, self.bbox(), moved.delta, &mut self.vel[1]).surfaces
+            BlockContact::apply(
+                terrain,
+                self.bbox(),
+                [moved.delta, wanted],
+                self.on_ground,
+                &mut self.vel,
+            )
+            .surfaces
         };
         let air = f64::from(0.98f32);
-        let mut ground = air;
-        if self.on_ground {
-            let below = BlockPos::new(
-                self.pos[0].floor() as i32,
-                (self.pos[1] - f64::from(0.999999f32)).floor() as i32,
-                self.pos[2].floor() as i32,
-            );
-            let friction = terrain.block(below).block().data().friction;
-            ground = f64::from(0.98f32 * friction);
-        }
-        self.vel[0] *= ground;
         self.vel[1] *= air;
-        self.vel[2] *= ground;
+        // What is underneath only matters to an item sliding over it.
+        if self.vel[0] != 0.0 || self.vel[2] != 0.0 {
+            let landed = self.on_ground.then_some(moved.delta);
+            let bounds = self.bbox();
+            let footing = || physics::footing(terrain, &bounds, landed, physics::LONG_REACH);
+            let floor = self.on_ground.then(footing);
+            let friction = floor.map_or(1.0, |floor| floor.block().data().friction);
+            let ground = f64::from(0.98f32 * friction);
+            let grip = f64::from(physics::grip(terrain, self.pos, || {
+                floor.unwrap_or_else(footing)
+            }));
+            for axis in [0, 2] {
+                self.vel[axis] = self.vel[axis] * ground * grip;
+            }
+        }
         if self.on_ground && self.vel[1] < 0.0 {
             self.vel[1] *= -0.5;
         }
@@ -294,100 +346,6 @@ impl DroppedItem {
         }
         self.vel[axis] = if positive { speed } else { -speed };
     }
-}
-
-/// What the fluid at the item's feet does to it this tick.
-struct FluidEffect {
-    drag: f64,
-    /// Normalised current direction; zero when there is no slope.
-    flow: [f64; 3],
-    /// Deep enough to float rather than take gravity.
-    buoyant: bool,
-}
-
-/// The fluid effect for an item standing in water or lava, if its feet
-/// are under the surface. Lava's push is far weaker in vanilla; only
-/// water carries items here.
-fn fluid_effect(terrain: &dyn Terrain, item: &DroppedItem) -> Option<FluidEffect> {
-    let [x, y, z] = item.pos;
-    let pos = BlockPos::new(x.floor() as i32, y.floor() as i32, z.floor() as i32);
-    let (surface, water) = physics::fluid_at(terrain, pos)?;
-    // Local patch (mc-gonyo): fluid_at reports this block's own surface,
-    // so an item rising through deep water crossed the 0.1 threshold at
-    // every block boundary, took gravity, and sank back instead of
-    // floating up. Same fluid above means fully submerged.
-    let above = terrain
-        .block(BlockPos::new(pos.x, pos.y + 1, pos.z))
-        .data()
-        .fluid;
-    let submerged = if water {
-        above.is_water()
-    } else {
-        above.is_lava()
-    };
-    if !submerged && surface <= y {
-        return None;
-    }
-    let fluid = terrain.block(pos).data().fluid;
-    let mut flow = [0.0; 3];
-    if water {
-        // Local patch (mc-gonyo): the slope is read from fluid heights
-        // on every side, source blocks included. The earlier gradient
-        // skipped sources and treated an empty neighbour as the item's
-        // own amount, so items stalled in a channel's source block and
-        // at lips over a drop while the client predicted the push.
-        // An empty neighbour only slopes when lower water sits beneath
-        // it; that water's surface, one block down, is the far height.
-        let own = f64::from(fluid.amount()) / 9.0;
-        let mut walled = false;
-        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-            let side = BlockPos::new(pos.x + dx, pos.y, pos.z + dz);
-            let side_state = terrain.block(side);
-            let side_fluid = side_state.data().fluid;
-            walled |= physics::is_full_block(side_state)
-                || physics::is_full_block(terrain.block(BlockPos::new(side.x, side.y + 1, side.z)));
-            let slope = if side_fluid.is_water() {
-                own - f64::from(side_fluid.amount()) / 9.0
-            } else if side_fluid.is_empty() && side_state.data().collision.boxes().is_empty() {
-                let below = terrain
-                    .block(BlockPos::new(side.x, side.y - 1, side.z))
-                    .data()
-                    .fluid;
-                if below.is_water() {
-                    own - (f64::from(below.amount()) / 9.0 - 8.0 / 9.0)
-                } else {
-                    continue;
-                }
-            } else {
-                continue;
-            };
-            flow[0] += f64::from(dx) * slope;
-            flow[2] += f64::from(dz) * slope;
-        }
-        let length = flow[0].hypot(flow[2]);
-        if length > 0.0 {
-            flow[0] /= length;
-            flow[2] /= length;
-        }
-        if fluid.is_falling() && walled {
-            // Falling water against a wall drags mostly downwards; the
-            // horizontal push the client predicts is far weaker there.
-            flow[1] = -6.0;
-            let length = (flow[0] * flow[0] + flow[1] * flow[1] + flow[2] * flow[2]).sqrt();
-            for axis in 0..3 {
-                flow[axis] /= length;
-            }
-        }
-    }
-    Some(FluidEffect {
-        drag: if water {
-            f64::from(0.99f32)
-        } else {
-            f64::from(0.95f32)
-        },
-        flow,
-        buoyant: submerged || surface - y > 0.1,
-    })
 }
 
 #[cfg(test)]

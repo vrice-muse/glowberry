@@ -37,31 +37,47 @@ public final class ScoreboardProbe {
         try {
             SharedConstants.tryDetectVersion();
             Bootstrap.bootStrap();
-            var file = Path.of("worlds/scoreboard/data/minecraft/scoreboard.dat");
-            java.nio.file.Files.createDirectories(file.getParent());
-            var dangling = new CompoundTag();
-            dangling.putString("Name", "orphan");
-            dangling.putString("Objective", "missing");
-            dangling.putInt("Score", 9);
-            var scores = new ListTag();
-            scores.add(dangling);
-            var data = new CompoundTag();
-            data.put("PlayerScores", scores);
-            var root = new CompoundTag();
-            root.putInt("DataVersion", SharedConstants.getCurrentVersion().dataVersion().version());
-            root.put("data", data);
-            NbtIo.writeCompressed(root, file);
+            var mode = args.length > 0 ? args[0] : "";
+            boolean isRestart = mode.equals("time-clocks-restart");
+            if (!isRestart) {
+                var file = Path.of("worlds/scoreboard/data/minecraft/scoreboard.dat");
+                java.nio.file.Files.createDirectories(file.getParent());
+                var dangling = new CompoundTag();
+                dangling.putString("Name", "orphan");
+                dangling.putString("Objective", "missing");
+                dangling.putInt("Score", 9);
+                var scores = new ListTag();
+                scores.add(dangling);
+                var data = new CompoundTag();
+                data.put("PlayerScores", scores);
+                var root = new CompoundTag();
+                root.putInt("DataVersion", SharedConstants.getCurrentVersion().dataVersion().version());
+                root.put("data", data);
+                NbtIo.writeCompressed(root, file);
+            }
             var storage = LevelStorageSource.createDefault(Path.of("worlds")).createAccess("scoreboard");
             var packs = ServerPacksSource.createPackRepository(storage);
             var server = GameTestServer.create(Thread.currentThread(), storage, packs, Optional.empty(), false, 1);
             var initialise = GameTestServer.class.getDeclaredMethod("initServer");
             initialise.setAccessible(true);
             initialise.invoke(server);
-            try (var out = new PrintWriter("vanilla.tsv")) {
-                var probe = new ScoreboardProbe(out, server.overworld());
-                probe.run(args.length > 0 ? args[0] : "");
+            var outPath = isRestart ? "restart.tsv" : "vanilla.tsv";
+            try (var out = new PrintWriter(outPath)) {
+                var probe = new ScoreboardProbe(out, server.overworld(),
+                    mode.equals("time-clocks") || mode.equals("sleep-clock") || isRestart);
+                if (isRestart) {
+                    probe.timeClocksAfterRestart();
+                } else {
+                    probe.run(mode);
+                }
+                if (mode.equals("time-clocks") || isRestart) {
+                    server.saveEverything(false, true, true);
+                    server.close();
+                    dumpSavedClocks(out, isRestart ? "saved-after-restart" : "saved-before-restart");
+                    server = null;
+                }
             }
-            server.close();
+            if (server != null) server.close();
         } catch (Exception failure) {
             failure.printStackTrace();
             System.exit(1);
@@ -70,13 +86,39 @@ public final class ScoreboardProbe {
     }
 
     private final PrintWriter out;
+    private boolean audiences, feedback, sound;
     private final ServerLevel world;
     private final RegistryFriendlyByteBuf buffer;
+    private final boolean recordSetTime;
 
-    private ScoreboardProbe(PrintWriter out, ServerLevel world) {
+    private ScoreboardProbe(PrintWriter out, ServerLevel world, boolean recordSetTime) {
         this.out = out;
         this.world = world;
+        this.recordSetTime = recordSetTime;
         buffer = new RegistryFriendlyByteBuf(Unpooled.buffer(), world.registryAccess());
+    }
+
+    private static void dumpSavedClocks(PrintWriter out, String label) throws Exception {
+        var clocksFile = Path.of("worlds/scoreboard/data/minecraft/world_clocks.dat");
+        if (java.nio.file.Files.exists(clocksFile)) {
+            var nbt = NbtIo.readCompressed(clocksFile, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
+            out.println(label + "\tworld_clocks.dat\t" + nbt.get("data"));
+        } else {
+            out.println(label + "\tworld_clocks.dat\tMISSING");
+        }
+        var levelFile = Path.of("worlds/scoreboard/level.dat");
+        if (java.nio.file.Files.exists(levelFile)) {
+            var nbt = NbtIo.readCompressed(levelFile, net.minecraft.nbt.NbtAccounter.unlimitedHeap());
+            var data = nbt.getCompoundOrEmpty("Data");
+            var timeKeys = new java.util.TreeMap<String, String>();
+            for (String key : data.keySet()) {
+                String lower = key.toLowerCase(java.util.Locale.ROOT);
+                if (lower.contains("time") || lower.contains("clock") || lower.contains("day")) {
+                    timeKeys.put(key, String.valueOf(data.get(key)));
+                }
+            }
+            out.println(label + "\tlevel.dat\t" + timeKeys);
+        }
     }
 
     private ServerPlayer reader(String name) {
@@ -89,6 +131,35 @@ public final class ScoreboardProbe {
             @Override public void flushChannel() {}
             @Override public boolean isConnected() { return true; }
             @Override public void send(Packet<?> packet, io.netty.channel.ChannelFutureListener listener, boolean flush) {
+                if (feedback) {
+                    buffer.clear();
+                    if (packet instanceof ClientboundLevelParticlesPacket p) ClientboundLevelParticlesPacket.STREAM_CODEC.encode(buffer, p);
+                    if (packet instanceof ClientboundStopSoundPacket p) ClientboundStopSoundPacket.STREAM_CODEC.encode(buffer, p);
+                    if (sound && packet instanceof ClientboundSoundPacket p) {
+                        ClientboundSoundPacket.STREAM_CODEC.encode(buffer, p);
+                        buffer.writerIndex(buffer.writerIndex() - Long.BYTES); // Random sound seed.
+                    }
+                    if (buffer.isReadable()) {
+                        out.println("wire\t" + name + "\t" + packet.type().id().getPath() + "\t" + ByteBufUtil.hexDump(buffer));
+                        return;
+                    }
+                }
+                if (audiences) {
+                    var text = switch (packet) {
+                        case ClientboundSystemChatPacket p -> p.content().getString();
+                        case ClientboundSetTitleTextPacket p -> p.text().getString();
+                        case ClientboundSetSubtitleTextPacket p -> p.text().getString();
+                        case ClientboundSetActionBarTextPacket p -> p.text().getString();
+                        case ClientboundClearTitlesPacket p -> Boolean.toString(p.shouldResetTimes());
+                        case ClientboundSetTitlesAnimationPacket p -> "";
+                        case ClientboundStopSoundPacket p -> "";
+                        case ClientboundSoundPacket p -> "";
+                        case ClientboundLevelParticlesPacket p -> "";
+                        default -> null;
+                    };
+                    if (text != null) out.println("saw\t" + name + "\t" + packet.type().id().getPath() + "\t" + text);
+                    return;
+                }
                 buffer.clear();
                 if (packet instanceof ClientboundInitializeBorderPacket value) ClientboundInitializeBorderPacket.STREAM_CODEC.encode(buffer, value);
                 if (packet instanceof ClientboundSetBorderCenterPacket value) ClientboundSetBorderCenterPacket.STREAM_CODEC.encode(buffer, value);
@@ -105,6 +176,7 @@ public final class ScoreboardProbe {
                 if (packet instanceof ClientboundBossEventPacket value) ClientboundBossEventPacket.STREAM_CODEC.encode(buffer, value);
                 if (packet instanceof ClientboundSystemChatPacket value) ClientboundSystemChatPacket.STREAM_CODEC.encode(buffer, value);
                 if (packet instanceof ClientboundDisguisedChatPacket value) ClientboundDisguisedChatPacket.STREAM_CODEC.encode(buffer, value);
+                if (recordSetTime && packet instanceof ClientboundSetTimePacket value) ClientboundSetTimePacket.STREAM_CODEC.encode(buffer, value);
                 if (buffer.isReadable()) out.println(name + "\t" + packet.type() + "\t" + ByteBufUtil.hexDump(buffer));
             }
         };
@@ -131,6 +203,682 @@ public final class ScoreboardProbe {
             for (int task = 0; task < 64 && world.getChunkSource().pollTask(); task++) {}
             world.tick(() -> true);
             if (System.nanoTime() >= deadline) throw new IllegalStateException("Fixture chunk never started ticking");
+        }
+    }
+
+    private void tickWholeServer(boolean record) throws Exception {
+        if (record) out.println("tick");
+        var server = world.getServer();
+        var tick = net.minecraft.server.MinecraftServer.class.getDeclaredMethod("tickServer", java.util.function.BooleanSupplier.class);
+        tick.setAccessible(true);
+        tick.invoke(server, (java.util.function.BooleanSupplier) () -> true);
+    }
+
+    private void recordDetectorsAndSky(String tag, net.minecraft.core.BlockPos normalPos, net.minecraft.core.BlockPos invPos) {
+        var normal = world.getBlockState(normalPos);
+        var inv = world.getBlockState(invPos);
+        int np = normal.hasProperty(net.minecraft.world.level.block.DaylightDetectorBlock.POWER)
+                ? normal.getValue(net.minecraft.world.level.block.DaylightDetectorBlock.POWER) : -1;
+        int ip = inv.hasProperty(net.minecraft.world.level.block.DaylightDetectorBlock.POWER)
+                ? inv.getValue(net.minecraft.world.level.block.DaylightDetectorBlock.POWER) : -1;
+        out.printf("state\t%s\tgame=%d\tsky=%d\tnormal=%d\tinv=%d%n",
+                tag, world.getGameTime(), world.getSkyDarken(), np, ip);
+    }
+
+    private void timeClocks(CommandSourceStack source,
+                            CommandDispatcher<CommandSourceStack> dispatcher,
+                            ClientboundCommandsPacket.NodeInspector<CommandSourceStack> inspector) throws Exception {
+        var server = world.getServer();
+        var cmds = server.getCommands();
+
+        // 1. Command tree for /time at each permission level (0..=4) + completions.
+        var root = dispatcher.getRoot();
+        root.getChildren().removeIf(node -> !node.getName().equals("time"));
+        int level = 0;
+        for (var permissions : List.of(LevelBasedPermissionSet.ALL, LevelBasedPermissionSet.MODERATOR,
+                LevelBasedPermissionSet.GAMEMASTER, LevelBasedPermissionSet.ADMIN, LevelBasedPermissionSet.OWNER)) {
+            var sender = source.withPermission(permissions);
+            buffer.clear();
+            var visible = root.getChild("time").canUse(sender) ? root : new RootCommandNode<CommandSourceStack>();
+            ClientboundCommandsPacket.STREAM_CODEC.encode(buffer, new ClientboundCommandsPacket(visible, inspector));
+            out.println("time-tree\t" + level + "\t" + ByteBufUtil.hexDump(buffer));
+            level++;
+        }
+        // Align gameTime to a multiple of 20 and reset both clocks to 0 so two
+        // recordings share the exact same detector/sync beat.
+        while (world.getGameTime() % 20 != 0) {
+            tickWholeServer(false);
+        }
+        var silent = source.withSuppressedOutput().withCallback((ok, value) -> {});
+        cmds.performPrefixedCommand(silent, "time of minecraft:overworld set 0");
+        cmds.performPrefixedCommand(silent, "time of minecraft:the_end set 0");
+
+        var tracked = source.withCallback((ok, value) -> out.println("outcome\t" + ok + "\t" + value));
+
+        for (String setup : List.of(
+                "gamerule advance_weather false",
+                "weather clear 100000",
+                "fill 2 140 2 3 160 2 air",
+                "setblock 2 139 2 stone",
+                "setblock 3 139 2 stone",
+                "setblock 2 140 2 daylight_detector[inverted=false]",
+                "setblock 3 140 2 daylight_detector[inverted=true]")) {
+            out.println("setup\t" + setup);
+            cmds.performPrefixedCommand(silent, setup);
+        }
+        var normalPos = new net.minecraft.core.BlockPos(2, 140, 2);
+        var invPos = new net.minecraft.core.BlockPos(3, 140, 2);
+
+        // 2. Commands in Overworld, Nether, End, and `of <clock>`.
+        for (String command : List.of(
+                // Overworld set / markers / ids / non-command markers / unknown
+                "time set 0",
+                "time set 0",
+                "time set -1",
+                "time set day",
+                "time set minecraft:day",
+                "time set noon",
+                "time set minecraft:noon",
+                "time set night",
+                "time set midnight",
+                "time set wake_up_from_sleep",
+                "time set minecraft:wake_up_from_sleep",
+                "time set roll_village_siege",
+                "time set minecraft:roll_village_siege",
+                "time set bogus",
+                "time set minecraft:bogus",
+                "time set 25000",
+                "time set minecraft:day",
+                "time set 25001",
+                "time set minecraft:day",
+                // Query all timelines + repetition(s)
+                "time set 0",
+                "time query time",
+                "time query gametime",
+                "time query day",
+                "time query minecraft:day",
+                "time query day repetition",
+                "time query day repetitions",
+                "time query minecraft:day repetition",
+                "time query minecraft:day repetitions",
+                "time query moon",
+                "time query minecraft:moon",
+                "time query moon repetition",
+                "time query moon repetitions",
+                "time query early_game",
+                "time query minecraft:early_game",
+                "time query early_game repetition",
+                "time query early_game repetitions",
+                "time query villager_schedule",
+                "time query minecraft:villager_schedule",
+                "time query villager_schedule repetition",
+                "time query villager_schedule repetitions",
+                "time query bogus",
+                "time query minecraft:bogus",
+                // Query at boundary values and > 2^31
+                "time set 23999",
+                "time query day",
+                "time query day repetition",
+                "time set 24000",
+                "time query day",
+                "time query day repetition",
+                "time query moon",
+                "time query moon repetition",
+                "time set 192000",
+                "time query day",
+                "time query day repetition",
+                "time query moon",
+                "time query moon repetition",
+                "time query early_game",
+                "time query early_game repetition",
+                "time set 2147483647",
+                "time add 2147483647",
+                "time query time",
+                "time query day",
+                "time query day repetition",
+                "time query moon",
+                "time query moon repetition",
+                "time query early_game",
+                "time query early_game repetition",
+                // Add edge cases
+                "time set 100",
+                "time add 0",
+                "time add 50",
+                "time add -30",
+                "time add -500",
+                "time query time",
+                // Pause, resume, rate
+                "time set 1000",
+                "time resume",
+                "time pause",
+                "time pause",
+                "time set 2000",
+                "time add 100",
+                "time rate 2",
+                "time rate 2.0",
+                "time resume",
+                "time resume",
+                "time rate 1",
+                "time rate 1.0",
+                "time rate 0.5",
+                "time rate 0",
+                "time rate -1",
+                "time rate 1000",
+                "time rate 1000.0",
+                "time rate 1001",
+                "time rate 1",
+                // gamerule advance_time interaction
+                "gamerule advance_time false",
+                "time pause",
+                "time resume",
+                "time rate 2",
+                "time set 3000",
+                "time add 50",
+                "gamerule advance_time true",
+                "time rate 1",
+                // `time of <clock>`
+                "time of minecraft:overworld query time",
+                "time of overworld query time",
+                "time of minecraft:overworld set 4000",
+                "time of minecraft:overworld set day",
+                "time of minecraft:overworld add 100",
+                "time of minecraft:overworld query day",
+                "time of minecraft:overworld query day repetition",
+                "time of minecraft:overworld query gametime",
+                "time of minecraft:overworld pause",
+                "time of minecraft:overworld resume",
+                "time of minecraft:overworld rate 2",
+                "time of minecraft:overworld rate 1",
+                "time of minecraft:the_end query time",
+                "time of the_end set 500",
+                "time of minecraft:the_end set 500",
+                "time of minecraft:the_end add 250",
+                "time of minecraft:the_end set day",
+                "time of minecraft:the_end set minecraft:day",
+                "time of minecraft:the_end query day",
+                "time of minecraft:the_end query day repetition",
+                "time of minecraft:the_end query minecraft:moon",
+                "time of minecraft:the_end query gametime",
+                "time of minecraft:the_end pause",
+                "time of minecraft:the_end pause",
+                "time of minecraft:the_end resume",
+                "time of minecraft:the_end resume",
+                "time of minecraft:the_end rate 3",
+                "time of minecraft:the_end rate 3",
+                "time of minecraft:the_end rate 1",
+                "time of minecraft:bogus query time",
+                "time of minecraft:bogus set 0",
+                // In the Nether
+                "execute in minecraft:the_nether run time set 0",
+                "execute in minecraft:the_nether run time set day",
+                "execute in minecraft:the_nether run time add 10",
+                "execute in minecraft:the_nether run time query time",
+                "execute in minecraft:the_nether run time query day",
+                "execute in minecraft:the_nether run time query day repetition",
+                "execute in minecraft:the_nether run time query gametime",
+                "execute in minecraft:the_nether run time pause",
+                "execute in minecraft:the_nether run time resume",
+                "execute in minecraft:the_nether run time rate 2",
+                "execute in minecraft:the_nether run time of minecraft:overworld query time",
+                "execute in minecraft:the_nether run time of minecraft:overworld set 6000",
+                "execute in minecraft:the_nether run time of minecraft:overworld pause",
+                "execute in minecraft:the_nether run time of minecraft:overworld resume",
+                "execute in minecraft:the_nether run time of minecraft:the_end query time",
+                "execute in minecraft:the_nether run time of minecraft:the_end set 800",
+                // In the End
+                "execute in minecraft:the_end run time query time",
+                "execute in minecraft:the_end run time query gametime",
+                "execute in minecraft:the_end run time query day",
+                "execute in minecraft:the_end run time query day repetition",
+                "execute in minecraft:the_end run time set 0",
+                "execute in minecraft:the_end run time set 500",
+                "execute in minecraft:the_end run time set 500",
+                "execute in minecraft:the_end run time set day",
+                "execute in minecraft:the_end run time add 100",
+                "execute in minecraft:the_end run time add -700",
+                "execute in minecraft:the_end run time pause",
+                "execute in minecraft:the_end run time pause",
+                "execute in minecraft:the_end run time resume",
+                "execute in minecraft:the_end run time resume",
+                "execute in minecraft:the_end run time rate 2",
+                "execute in minecraft:the_end run time rate 1",
+                "execute in minecraft:the_end run time of minecraft:overworld query time",
+                "execute in minecraft:the_end run time of minecraft:overworld set 6000"
+        )) {
+            out.println("cmd\t" + command);
+            cmds.performPrefixedCommand(tracked, command);
+        }
+
+        // 3. Ticking: rate, pause, fractional rates, advance_time, sky_darken, daylight detectors.
+        out.println("phase\tticking-rate-pause");
+        for (String setup : List.of(
+                "time of minecraft:overworld set 11900",
+                "time of minecraft:the_end set 100",
+                "time of minecraft:overworld rate 1",
+                "time of minecraft:the_end rate 1")) {
+            out.println("setup\t" + setup);
+            cmds.performPrefixedCommand(silent, setup);
+        }
+        for (int i = 0; i < 5; i++) {
+            tickWholeServer(true);
+            recordDetectorsAndSky("r1_" + i, normalPos, invPos);
+        }
+        // Pause overworld while end keeps running
+        out.println("cmd\ttime pause");
+        cmds.performPrefixedCommand(tracked, "time pause");
+        for (int i = 0; i < 5; i++) {
+            tickWholeServer(true);
+            recordDetectorsAndSky("paused_" + i, normalPos, invPos);
+        }
+        out.println("cmd\ttime query time");
+        cmds.performPrefixedCommand(tracked, "time query time");
+        out.println("cmd\ttime of minecraft:the_end query time");
+        cmds.performPrefixedCommand(tracked, "time of minecraft:the_end query time");
+
+        // Resume and run at rate 100 across sunset so sky_darken and daylight detectors change fast!
+        out.println("cmd\ttime resume");
+        cmds.performPrefixedCommand(tracked, "time resume");
+        out.println("cmd\ttime rate 100");
+        cmds.performPrefixedCommand(tracked, "time rate 100");
+        for (int i = 0; i < 25; i++) {
+            tickWholeServer(true);
+            recordDetectorsAndSky("r100_" + i, normalPos, invPos);
+        }
+        out.println("cmd\ttime query time");
+        cmds.performPrefixedCommand(tracked, "time query time");
+
+        // Fractional rates: 0.3, 1.5, and verify partial_tick accumulation + reset on set/add/rate/pause.
+        out.println("phase\tfractional");
+        out.println("setup\ttime set 0");
+        cmds.performPrefixedCommand(silent, "time set 0");
+        out.println("cmd\ttime rate 0.3");
+        cmds.performPrefixedCommand(tracked, "time rate 0.3");
+        for (int i = 0; i < 12; i++) {
+            tickWholeServer(true);
+            out.println("cmd\ttime query time");
+            cmds.performPrefixedCommand(tracked, "time query time");
+        }
+        // Check if `time set` or `time add` resets partial_tick, and edge cases when partial_tick > 0.
+        out.println("cmd\ttime add 10");
+        cmds.performPrefixedCommand(tracked, "time add 10");
+        tickWholeServer(true);
+        out.println("cmd\ttime query time");
+        cmds.performPrefixedCommand(tracked, "time query time");
+        // Now total_ticks=13, partial_tick=0.9f. Does `time set 13` fail or succeed?
+        out.println("cmd\ttime set 13");
+        cmds.performPrefixedCommand(tracked, "time set 13");
+        // Does `time add -50` clamping to 0 preserve or reset partial_tick?
+        out.println("cmd\ttime add -50");
+        cmds.performPrefixedCommand(tracked, "time add -50");
+        // Now total_ticks=0, check partial_tick via `time set day` (marker) and `time set 1000`
+        out.println("cmd\ttime set day");
+        cmds.performPrefixedCommand(tracked, "time set day");
+        tickWholeServer(true);
+        // Now total_ticks=1000, partial_tick=0.3f: does `time set day` fail (already at marker)?
+        out.println("cmd\ttime set day");
+        cmds.performPrefixedCommand(tracked, "time set day");
+        // Check sky_darken immediately after `time set 18000` before ticking vs after 1 tick.
+        out.println("cmd\ttime set 18000");
+        cmds.performPrefixedCommand(tracked, "time set 18000");
+        recordDetectorsAndSky("after_set_18000_no_tick", normalPos, invPos);
+        tickWholeServer(true);
+        recordDetectorsAndSky("after_set_18000_1_tick", normalPos, invPos);
+        out.println("cmd\ttime set 50");
+        cmds.performPrefixedCommand(tracked, "time set 50");
+        tickWholeServer(true);
+        out.println("cmd\ttime query time");
+        cmds.performPrefixedCommand(tracked, "time query time");
+        tickWholeServer(true);
+        out.println("cmd\ttime query time");
+        cmds.performPrefixedCommand(tracked, "time query time");
+
+        // gamerule advance_time false stops both clocks
+        out.println("phase\tadvance-time-false");
+        for (String setup : List.of(
+                "time rate 2",
+                "time of minecraft:the_end rate 3")) {
+            out.println("setup\t" + setup);
+            cmds.performPrefixedCommand(silent, setup);
+        }
+        out.println("cmd\tgamerule advance_time false");
+        cmds.performPrefixedCommand(tracked, "gamerule advance_time false");
+        for (int i = 0; i < 4; i++) {
+            tickWholeServer(true);
+        }
+        out.println("cmd\ttime query time");
+        cmds.performPrefixedCommand(tracked, "time query time");
+        out.println("cmd\ttime of minecraft:the_end query time");
+        cmds.performPrefixedCommand(tracked, "time of minecraft:the_end query time");
+        out.println("cmd\tgamerule advance_time true");
+        cmds.performPrefixedCommand(tracked, "gamerule advance_time true");
+
+        // 4. Prepare non-default state for restart persistence check:
+        // Overworld: set 12500, rate 2.5, tick 1 (should be 12502 + partial 0.5), then pause!
+        // The End: set 300, rate 0.3, tick 2 (should be 300 + partial 0.6), leave running!
+        out.println("phase\tprepare-restart");
+        for (String setup : List.of(
+                "time of minecraft:overworld set 12500",
+                "time of minecraft:overworld rate 2.5",
+                "time of minecraft:the_end set 300",
+                "time of minecraft:the_end rate 0.3")) {
+            out.println("setup\t" + setup);
+            cmds.performPrefixedCommand(silent, setup);
+        }
+        tickWholeServer(true);
+        out.println("cmd\ttime pause");
+        cmds.performPrefixedCommand(tracked, "time pause");
+        tickWholeServer(true);
+        out.println("cmd\ttime query time");
+        cmds.performPrefixedCommand(tracked, "time query time");
+        out.println("cmd\ttime of minecraft:the_end query time");
+        cmds.performPrefixedCommand(tracked, "time of minecraft:the_end query time");
+        recordDetectorsAndSky("before_restart", normalPos, invPos);
+    }
+
+    private void timeClocksAfterRestart() throws Exception {
+        out.println("phase\tafter-restart");
+        awaitChunk();
+        var alice = reader("alice");
+        var server = world.getServer();
+        var sink = new net.minecraft.commands.CommandSource() {
+            public void sendSystemMessage(net.minecraft.network.chat.Component component) {
+                buffer.clear();
+                ClientboundSystemChatPacket.STREAM_CODEC.encode(buffer, new ClientboundSystemChatPacket(component, false));
+                out.println("packet\t" + ByteBufUtil.hexDump(buffer));
+                out.println("feedback\t" + component.getString() + "\t" + component);
+            }
+            public boolean acceptsSuccess() { return true; }
+            public boolean acceptsFailure() { return true; }
+            public boolean shouldInformAdmins() { return false; }
+        };
+        var tracked = server.createCommandSourceStack().withSource(sink).withEntity(alice)
+                .withPosition(alice.position())
+                .withCallback((ok, value) -> out.println("outcome\t" + ok + "\t" + value));
+        var cmds = server.getCommands();
+        var normalPos = new net.minecraft.core.BlockPos(2, 140, 2);
+        var invPos = new net.minecraft.core.BlockPos(3, 140, 2);
+        recordDetectorsAndSky("restarted", normalPos, invPos);
+        for (String command : List.of(
+                "time query time",
+                "time of minecraft:the_end query time",
+                "time pause",
+                "time rate 2.5",
+                "time of minecraft:the_end resume",
+                "time of minecraft:the_end rate 0.3")) {
+            out.println("cmd\t" + command);
+            cmds.performPrefixedCommand(tracked, command);
+        }
+        // Tick twice while overworld still paused and end running at 0.3
+        for (int i = 0; i < 3; i++) {
+            tickWholeServer(true);
+            out.println("cmd\ttime query time");
+            cmds.performPrefixedCommand(tracked, "time query time");
+            out.println("cmd\ttime of minecraft:the_end query time");
+            cmds.performPrefixedCommand(tracked, "time of minecraft:the_end query time");
+        }
+        // Resume overworld and tick twice (checks if rate 2.5 and partial_tick survived!)
+        out.println("cmd\ttime resume");
+        cmds.performPrefixedCommand(tracked, "time resume");
+        for (int i = 0; i < 3; i++) {
+            tickWholeServer(true);
+            out.println("cmd\ttime query time");
+            cmds.performPrefixedCommand(tracked, "time query time");
+            recordDetectorsAndSky("resumed_" + i, normalPos, invPos);
+        }
+        server.getPlayerList().remove(alice);
+    }
+
+    private void timeData(ServerPlayer alice, CommandSourceStack source) {
+        var cmds = world.getServer().getCommands();
+        var silent = source.withSuppressedOutput().withCallback((ok, value) -> {});
+        source = source.withCallback((ok, value) -> out.println("outcome\t" + ok + "\t" + value));
+
+        // Time commands: set (named markers, ticks, units, repeats), add, query,
+        // values past 2^31 ticks, and execute store.
+        for (String setup : List.of("scoreboard objectives add t dummy")) {
+            out.println("setup\t" + setup);
+            cmds.performPrefixedCommand(silent, setup);
+        }
+        for (String command : List.of(
+                "time set 0",
+                "time set 0",
+                "time set day",
+                "time set day",
+                "time set 1000",
+                "time set day",
+                "time set noon",
+                "time set noon",
+                "time set night",
+                "time set night",
+                "time set midnight",
+                "time set midnight",
+                "time set 500",
+                "time set 500t",
+                "time set 10s",
+                "time set 10s",
+                "time set 2d",
+                "time set 2d",
+                "time set 0.5d",
+                "time set 25000",
+                "time set day",
+                "time set 25000",
+                "time set noon",
+                "time query day",
+                "time query time",
+                "time query gametime",
+                "time add 0",
+                "time add 100",
+                "time add 10s",
+                "time add 1d",
+                "time add -50",
+                "time query day",
+                "time query time",
+                "time set 0",
+                "time query day",
+                "time query time",
+                "time set 18000",
+                "time set day",
+                "time query time",
+                "time set 1001",
+                "time set day",
+                "time query time",
+                "time set 10",
+                "time add -50",
+                "time query time",
+                "time add -1",
+                "time set 2147483647",
+                "time query time",
+                "time query day",
+                "time add 2147483647",
+                "time query time",
+                "time query day",
+                "time set day",
+                "time query time",
+                "time add -2147483648",
+                "time query time",
+                "time set 0",
+                "time set 1.5",
+                "time add 0.5d",
+                "time add 0.1",
+                "execute store result score alice t run time set 5000",
+                "scoreboard players get alice t",
+                "execute store result score alice t run time set 5000",
+                "scoreboard players get alice t",
+                "execute store success score alice t run time set 6000",
+                "scoreboard players get alice t",
+                "execute store result score alice t run time add 7",
+                "scoreboard players get alice t",
+                "execute store result score alice t run time query day",
+                "scoreboard players get alice t",
+                "execute store result score alice t run time set noon",
+                "scoreboard players get alice t"
+        )) {
+            out.println("cmd\t" + command);
+            cmds.performPrefixedCommand(source, command);
+        }
+
+        // Data get entity: players and non-player entities.
+        for (String setup : List.of(
+                "summon pig 1 140 2 {NoAI:1b,Tags:[\"probe_pig\"],Health:7.5f}",
+                "summon pig 3 140 2 {NoAI:1b,Tags:[\"probe_pig2\"],CustomName:'\"Porky\"'}",
+                "summon cow 2 140 2 {NoAI:1b,Tags:[\"probe_cow\"],Age:-120}",
+                "summon item_frame 4 140 2 {Tags:[\"probe_frame\"],Facing:1b}",
+                "summon pig 6 140 2 {NoAI:1b,Tags:[\"rider\"],Passengers:[{id:\"minecraft:chicken\",NoAI:1b,Tags:[\"seat\"]}]}",
+                "summon item 7 140 2 {Item:{id:\"minecraft:stone\",count:3},Tags:[\"drop\"],PickupDelay:32767s,NoGravity:1b}",
+                "summon cow 9 140 2 {NoAI:1b,Tags:[\"named\"],CustomName:\"Daisy\"}"
+        )) {
+            out.println("setup\t" + setup);
+            cmds.performPrefixedCommand(silent, setup);
+        }
+        alice.setPos(0.5, 140.0, 2.5);
+        alice.setDeltaMovement(0.0, -0.5, 0.25);
+        alice.setOnGround(true);
+        alice.setItemInHand(net.minecraft.world.InteractionHand.MAIN_HAND, net.minecraft.world.item.ItemStack.EMPTY);
+
+        out.println("phase\tplayer-empty");
+        for (String command : List.of(
+                "data get entity @s",
+                "data get entity @s SelectedItem",
+                "data get entity @s OnGround",
+                "data get entity @s Pos",
+                "data get entity @s Pos[0]",
+                "data get entity @s Pos[1]",
+                "data get entity @s Pos[-1]",
+                "data get entity @s Pos[5]",
+                "data get entity @s Pos[1] 2",
+                "data get entity @s Pos[1] 0.5",
+                "data get entity @s Motion",
+                "data get entity @s Motion[1]",
+                "data get entity @s Motion[1] 1",
+                "data get entity @s Motion[1] 3",
+                "data get entity @s Motion[2] 10",
+                "data get entity @s UUID",
+                "data get entity @s UUID[0]",
+                "data get entity @s UUID[3]",
+                "execute if data entity @s UUID[3]",
+                "execute if data entity @s UUID[5]",
+                "execute if data entity @s {OnGround:1b}",
+                "data get entity @s Inventory",
+                "data get entity @s abilities.walkSpeed 100",
+                "data get entity @s abilities",
+                "data get entity @s foodLevel",
+                "data get entity @s Health 1.005",
+                "data get entity @s Health 0.285",
+                "data get entity @s Health -0.001",
+                "data get entity @s Health -0",
+                "data get entity @s Health 2.675",
+                "data get entity @s Health 0.005",
+                "data get entity @s Health 1000000000000",
+                "data get entity @s Dimension",
+                "data get entity @s Air",
+                "data get entity @s Fire",
+                "data get entity @s playerGameType",
+                "data get entity @s DataVersion",
+                "data get entity @s EnderItems",
+                "data get entity @s SleepTimer",
+                "data get entity @s seenCredits",
+                "data get entity @s HurtTime",
+                "data get entity @s SelectedItemSlot",
+                "data get entity @s equipment",
+                "data get entity witness Pos",
+                "data get entity @s {OnGround:1b}",
+                "data get entity @s {OnGround:0b}",
+                "data get entity @p Pos[0]",
+                "data get entity 00000000-0000-0000-0000-000000000001 Pos[0]",
+                "data get entity Notch Pos",
+                "data get entity nobody",
+                "data get entity @s MissingField",
+                "data get entity @s Pos 2",
+                "data get entity @s Pos[]",
+                "data get entity @s Pos[] 1",
+                "data get entity alice OnGround"
+        )) {
+            out.println("cmd\t" + command);
+            cmds.performPrefixedCommand(source, command);
+        }
+
+        // Give alice a diamond sword in main hand
+        out.println("phase\tplayer-sword");
+        alice.setItemInHand(
+                net.minecraft.world.InteractionHand.MAIN_HAND,
+                new net.minecraft.world.item.ItemStack(net.minecraft.world.item.Items.DIAMOND_SWORD, 1));
+        for (String command : List.of(
+                "data get entity @s SelectedItem",
+                "data get entity @s SelectedItem.id",
+                "data get entity @s SelectedItem.count",
+                "data get entity @s SelectedItem.count 5",
+                "data get entity @s SelectedItem.id 2",
+                "data get entity @s SelectedItem{id:\"minecraft:diamond_sword\"}",
+                "data get entity @s SelectedItem{id:\"minecraft:stone\"}",
+                "data get entity @s Inventory[{Slot:0b}].id",
+                "data get entity @s Inventory[0].count",
+                "data get entity @s Inventory[{Slot:0b}]"
+        )) {
+            out.println("cmd\t" + command);
+            cmds.performPrefixedCommand(source, command);
+        }
+
+        // Non-player entities, passengers, execute store and selector edge cases
+        out.println("phase\tentities");
+        for (String command : List.of(
+                "data get entity @e[tag=probe_pig,limit=1]",
+                "data get entity @e[tag=probe_pig,limit=1] id",
+                "data get entity @e[tag=probe_pig,limit=1] Health",
+                "data get entity @e[tag=probe_pig,limit=1] Health 2",
+                "data get entity @e[tag=probe_pig,limit=1] Health 0.1",
+                "data get entity @e[tag=probe_pig,limit=1] Health 0.125",
+                "data get entity @e[tag=probe_pig,limit=1] Health 0.126",
+                "data get entity @e[tag=probe_pig,limit=1] Health -2",
+                "data get entity @e[tag=probe_pig,limit=1] UUID",
+                "data get entity @e[tag=probe_pig2,limit=1] Health",
+                "data get entity @e[tag=probe_frame,limit=1] Facing",
+                "data get entity @e[tag=probe_pig,limit=1] NoAI",
+                "data get entity @e[tag=probe_pig,limit=1] Pos",
+                "data get entity @e[tag=probe_pig,limit=1] Pos[0]",
+                "data get entity @e[tag=probe_pig,limit=1] Pos[0] 10",
+                "data get entity @e[tag=probe_pig,limit=1] Tags",
+                "data get entity @e[tag=probe_pig,limit=1] Tags[0]",
+                "data get entity @e[tag=probe_pig,limit=1] Tags[0] 2",
+                "data get entity @e[tag=probe_pig,limit=1] MissingTag",
+                "data get entity @e[tag=probe_pig,limit=1] Pos[]",
+                "data get entity @e[tag=probe_pig,limit=1] Pos[] 1",
+                "data get entity @e[tag=probe_pig,limit=1] {NoAI:1b}",
+                "data get entity @e[tag=probe_pig,limit=1] {NoAI:0b}",
+                "data get entity @e[tag=probe_cow,limit=1] Age",
+                "data get entity @e[tag=probe_cow,limit=1] Age 0.5",
+                "data get entity @e[tag=probe_cow,limit=1] Age 0.01",
+                "data get entity @e[tag=rider,limit=1] Passengers",
+                "data get entity @e[tag=rider,limit=1] Passengers[0].id",
+                "data get entity @e[tag=rider,limit=1] Passengers[0].Tags[0]",
+                "data get entity @e[tag=seat,limit=1] Pos[1]",
+                "data get entity @e[tag=seat,limit=1] Tags",
+                "data get entity @e[tag=seat,limit=1]",
+                "data get entity @e[tag=drop,limit=1] Item",
+                "data get entity @e[tag=drop,limit=1] Item.count",
+                "data get entity @e[tag=drop,limit=1] Item.count 0.5",
+                "data get entity @e[tag=drop,limit=1] PickupDelay",
+                "data get entity @e[tag=drop,limit=1]",
+                "data get entity @e[tag=named,limit=1] Health",
+                "data get entity @e[tag=named,limit=1] CustomName",
+                "execute store result score alice t run data get entity @s Pos[1] 2",
+                "scoreboard players get alice t",
+                "execute store result score alice t run data get entity @e[tag=rider,limit=1] Passengers",
+                "scoreboard players get alice t",
+                "execute store result score alice t run data get entity @s Missing",
+                "scoreboard players get alice t",
+                "execute store result score alice t run data get entity @s",
+                "scoreboard players get alice t",
+                "execute store success score alice t run data get entity @s Pos",
+                "scoreboard players get alice t",
+                "execute as @e[tag=rider] run data get entity @s Tags",
+                "execute as @e[tag=seat] run data get entity @s Tags",
+                "data get entity @e[tag=probe_pig]",
+                "data get entity @e[tag=does_not_exist,limit=1]",
+                "data get entity @e[type=pig]",
+                "data get entity @a"
+        )) {
+            out.println("cmd\t" + command);
+            cmds.performPrefixedCommand(source, command);
         }
     }
 
@@ -468,6 +1216,38 @@ public final class ScoreboardProbe {
         out.println("block\t" + world.getBlockState(new net.minecraft.core.BlockPos(1, 140, 3)));
     }
 
+    /** The nodes of each named command that every permission level is sent. */
+    private void trees(CommandSourceStack source, CommandDispatcher<CommandSourceStack> dispatcher,
+                       ClientboundCommandsPacket.NodeInspector<CommandSourceStack> inspector, List<String> names) throws Exception {
+        int level = 0;
+        for (var permissions : List.of(LevelBasedPermissionSet.ALL, LevelBasedPermissionSet.MODERATOR,
+                LevelBasedPermissionSet.GAMEMASTER, LevelBasedPermissionSet.ADMIN, LevelBasedPermissionSet.OWNER)) {
+            var sender = source.withPermission(permissions);
+            for (var name : names) {
+                var root = new RootCommandNode<CommandSourceStack>();
+                var node = dispatcher.getRoot().getChild(name);
+                if (node.canUse(sender)) root.addChild(node);
+                buffer.clear();
+                ClientboundCommandsPacket.STREAM_CODEC.encode(buffer, new ClientboundCommandsPacket(root, inspector));
+                out.println("tree\t" + level + "\t" + name + "\t" + ByteBufUtil.hexDump(buffer));
+            }
+            level++;
+        }
+    }
+
+    /** Trees of the location commands, and the block states behind each point of interest. */
+    private void locations(CommandSourceStack source, CommandDispatcher<CommandSourceStack> dispatcher,
+                           ClientboundCommandsPacket.NodeInspector<CommandSourceStack> inspector) throws Exception {
+        trees(source, dispatcher, inspector, List.of("forceload", "locate", "spreadplayers"));
+        for (var block : net.minecraft.core.registries.BuiltInRegistries.BLOCK) {
+            for (var state : block.getStateDefinition().getPossibleStates()) {
+                net.minecraft.world.entity.ai.village.poi.PoiTypes.forState(state).ifPresent(kind ->
+                    out.println("poi\t" + net.minecraft.world.level.block.Block.getId(state) + "\t"
+                        + kind.unwrapKey().orElseThrow().identifier()));
+            }
+        }
+    }
+
     private void borderEdges(ServerPlayer alice) throws Exception {
         var server = world.getServer();
         try (var x = new PrintWriter("extra.tsv")) {
@@ -639,20 +1419,154 @@ public final class ScoreboardProbe {
         }
     }
 
+    /**
+     * Sleep through the night on whole server ticks, recording the game time,
+     * the overworld clock, sky darkening and weather after every tick, and the
+     * SetTime packets in between, with the clock running, paused and stopped by
+     * the game rule, and with a storm to clear.
+     */
+    private void sleepClock() throws Exception {
+        awaitChunk();
+        var server = world.getServer();
+        var count = net.minecraft.server.MinecraftServer.class.getDeclaredField("tickCount");
+        count.setAccessible(true);
+        out.printf("join\t%d\t%d%n", world.getGameTime(), count.getInt(server));
+        var alice = reader("alice");
+        var cmds = server.getCommands();
+        var silent = server.createCommandSourceStack().withSuppressedOutput()
+            .withCallback((ok, value) -> { if (!ok) out.println("failed"); });
+        for (String dimension : List.of("the_nether", "overworld")) {
+            out.println("travel\t" + dimension);
+            cmds.performPrefixedCommand(silent, "execute in " + dimension + " run tp alice 8 140 8");
+        }
+        var site = new net.minecraft.core.BlockPos(8, 140, 8);
+        var bed = net.minecraft.world.level.block.Blocks.BED.red().defaultBlockState()
+            .setValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.HORIZONTAL_FACING,
+                net.minecraft.core.Direction.NORTH);
+        var part = net.minecraft.world.level.block.state.properties.BlockStateProperties.BED_PART;
+        var weather = world.getWeatherData();
+        for (String scenario : List.of("running", "paused", "rule-off", "storm")) {
+            out.println("scenario\t" + scenario);
+            var setup = new java.util.ArrayList<>(List.of("gamerule spawn_mobs false", "gamerule advance_time true",
+                "time resume", "gamerule advance_weather " + scenario.equals("storm"), "weather clear 1"));
+            if (scenario.equals("storm")) setup.add("weather thunder 6000");
+            setup.add("time set 17990");
+            for (String command : setup) {
+                out.println("setup\t" + command);
+                cmds.performPrefixedCommand(silent, command);
+            }
+            // Let the storm reach full strength first.
+            int warmup = scenario.equals("storm") ? 110 : 10;
+            out.println("warmup\t" + warmup);
+            for (int tick = 0; tick < warmup; tick++) tickWholeServer(false);
+            for (String command : switch (scenario) {
+                case "paused" -> List.of("time pause");
+                case "rule-off" -> List.of("gamerule advance_time false");
+                default -> List.<String>of();
+            }) {
+                out.println("setup\t" + command);
+                cmds.performPrefixedCommand(silent, command);
+            }
+            world.setBlock(site, bed.setValue(part, net.minecraft.world.level.block.state.properties.BedPart.HEAD),
+                net.minecraft.world.level.block.Block.UPDATE_SKIP_ALL_SIDEEFFECTS);
+            world.setBlock(site.south(), bed.setValue(part, net.minecraft.world.level.block.state.properties.BedPart.FOOT),
+                net.minecraft.world.level.block.Block.UPDATE_SKIP_ALL_SIDEEFFECTS);
+            alice.setPos(9.5, 140, 8.5);
+            var click = new net.minecraft.world.phys.BlockHitResult(net.minecraft.world.phys.Vec3.atCenterOf(site),
+                net.minecraft.core.Direction.UP, site, false);
+            world.getBlockState(site).useWithoutItem(world, alice, click);
+            out.println("sleeping\t" + alice.isSleeping());
+            for (int tick = 1; tick <= 104; tick++) {
+                tickWholeServer(true);
+                // Players tick with their connections, after the levels.
+                alice.doTick();
+                out.printf("state\t%d\tgame=%d\tclock=%d\tsky=%d\train=%s\tthunder=%s\training=%b\tthundering=%b\tsleeping=%b%n",
+                    tick, world.getGameTime(), world.getOverworldClockTime(), world.getSkyDarken(),
+                    world.getRainLevel(1), world.getThunderLevel(1), weather.isRaining(), weather.isThundering(),
+                    alice.isSleeping());
+            }
+            if (alice.isSleeping()) alice.stopSleepInBed(true, true);
+        }
+        server.getPlayerList().remove(alice);
+    }
+
+    private void audiences(CommandSourceStack console, ServerPlayer alice, ServerPlayer witness) {
+        var commands = world.getServer().getCommands();
+        var silent = console.withSuppressedOutput();
+        commands.performPrefixedCommand(silent, "execute in the_nether run tp witness 0.5 140 2.5");
+        if (witness.level() == world) throw new AssertionError("witness stayed in the overworld");
+        commands.performPrefixedCommand(silent, "scoreboard objectives add points dummy");
+        commands.performPrefixedCommand(silent, "scoreboard players set alice points 11");
+        commands.performPrefixedCommand(silent, "scoreboard players set witness points 22");
+        audiences = true;
+        var text = " [{\"selector\":\"@s\"},{\"text\":\"/\"},{\"score\":{\"name\":\"*\",\"objective\":\"points\"}}]";
+        for (var sender : List.of(console, console.withEntity(alice).withPosition(alice.position()))) {
+            var source = sender
+                .withCallback((ok, value) -> out.println("result\t" + ok + "\t" + value));
+            for (var command : List.of(
+                    "tellraw @a" + text, "title @a title" + text, "title @a subtitle" + text,
+                    "title @a actionbar" + text, "title @a times 1 2 3", "title @a clear", "title @a reset",
+                    "title witness clear", "title @a[distance=0..] clear", "title @a[x=0,y=140,z=2,dx=1] clear",
+                    "stopsound @a", "playsound test:bell master @a 0 140 2",
+                    "playsound test:bell master witness 0 140 2 1 1 1",
+                    "particle flame 0 140 2 0 0 0 0 1 normal @a",
+                    "particle flame 0 140 2 0 0 0 0 1 force witness",
+                    "effect give @s :speed", "effect clear @s :speed")) {
+                out.println("send\t" + (sender == console ? "console" : "alice") + "\t" + command);
+                commands.performPrefixedCommand(source, command);
+            }
+        }
+        audiences = false;
+    }
+
+    private void helmet(CommandSourceStack source, ServerPlayer alice, ServerPlayer witness, String wearer) {
+        var server = world.getServer();
+        var entry = server.getAdvancements().get(net.minecraft.resources.Identifier.parse("test:helmet"));
+        if (entry == null) throw new AssertionError("helmet pack missing");
+        var commands = server.getCommands();
+        commands.performPrefixedCommand(source, "gamerule keep_inventory true");
+        commands.performPrefixedCommand(source, "item replace entity " + wearer + " armor.head with iron_helmet");
+        commands.performPrefixedCommand(source, "damage witness 100 player_attack by alice");
+        if (witness.isAlive()) throw new AssertionError("witness survived");
+        var progress = alice.getAdvancements().getOrStartProgress(entry);
+        for (var key : List.of("hurt", "kill", "source", "blow")) {
+            out.println("criterion\t" + wearer + "\t" + key + "\t" + progress.getCriterion(key).isDone());
+        }
+    }
+
     private void run(String mode) throws Exception {
+        if (mode.equals("sleep-clock")) {
+            sleepClock();
+            return;
+        }
         boolean execution = mode.equals("execute");
-        if (execution) awaitChunk();
+        boolean timeData = mode.equals("time-data");
+        boolean timeClocks = mode.equals("time-clocks");
+        if (execution || timeData || timeClocks || mode.equals("feedback") || mode.equals("locator") || mode.equals("body")) awaitChunk();
         var alice = reader("alice");
         var bob = reader("witness");
         var server = world.getServer();
         var sink = new net.minecraft.commands.CommandSource() {
             public void sendSystemMessage(net.minecraft.network.chat.Component component) {
+                if (timeData || timeClocks || mode.equals("locator")) {
+                    buffer.clear();
+                    ClientboundSystemChatPacket.STREAM_CODEC.encode(buffer, new ClientboundSystemChatPacket(component, false));
+                    out.println("packet\t" + ByteBufUtil.hexDump(buffer));
+                }
                 out.println("feedback\t" + component.getString() + "\t" + component);
             }
             public boolean acceptsSuccess() { return true; }
             public boolean acceptsFailure() { return true; }
             public boolean shouldInformAdmins() { return false; }
         };
+        if (mode.equals("audiences") || mode.startsWith("helmet-")) {
+            var console = server.createCommandSourceStack().withSource(sink);
+            if (mode.equals("audiences")) audiences(console, alice, bob);
+            else helmet(console, alice, bob, mode.substring(7));
+            server.getPlayerList().remove(bob);
+            server.getPlayerList().remove(alice);
+            return;
+        }
         var source = server.createCommandSourceStack().withSource(sink).withEntity(alice);
         alice.setNoGravity(true);
         bob.setNoGravity(true);
@@ -671,6 +1585,124 @@ public final class ScoreboardProbe {
                 return !((CommandNode<CommandSourceStack>) node).canUse(bob.createCommandSourceStack());
             }
         };
+        if (mode.equals("body")) {
+            server.getCommands().performPrefixedCommand(source.withSuppressedOutput(), "gamerule spawn_mobs false");
+            server.getCommands().performPrefixedCommand(source.withSuppressedOutput(), "kill witness");
+            for (int time = 0; time <= 23; time++) {
+                if (time != 0) bob.doTick();
+                out.printf("body\t%d\t%b\t%b%n", time, bob.isDeadOrDying(), bob.isRemoved());
+            }
+            server.getPlayerList().remove(bob);
+            server.getPlayerList().remove(alice);
+            return;
+        }
+        if (mode.equals("locator")) {
+            var commands = server.getCommands();
+            commands.performPrefixedCommand(source.withSuppressedOutput(), "gamerule spawn_mobs false");
+            var info = ClientInformation.createDefault();
+            for (int view : new int[]{2, 10, 24}) {
+                bob.updateOptions(new ClientInformation(info.language(), view, info.chatVisibility(), info.chatColors(),
+                    info.modelCustomisation(), info.mainHand(), info.textFilteringEnabled(), info.allowsListing(), info.particleStatus()));
+                server.getPlayerList().setViewDistance(view);
+                bob.setPos(0.5, 140, 2.5);
+                world.getChunkSource().move(bob);
+                out.println("view\t" + view);
+                for (int start : new int[]{1, 220, 450}) {
+                    out.println("reset");
+                    alice.setPos(-2048, 140, 2.5);
+                    alice.doTick();
+                    bob.doTick();
+                    out.println("start");
+                    for (int x : new int[]{start, start + 1, 8, 32, 48, 49, 64, 160, 176, 192, 280, 317, 331, 332, 333, 334,
+                            335, 350, 380, 412, 480, 520, 600, 750, 900, 999, 1000, 1001, 1200, 1500, 600, 350, 333, 332, 299, 260,
+                            170, 155, 75, 48, 36, 14, 12}) {
+                        out.println("walk\t" + x);
+                        alice.setPos(x + 0.5, 140, 2.5);
+                        alice.doTick();
+                        bob.doTick();
+                    }
+                }
+                for (int[] delta : new int[][]{{1,1}, {2,1}, {2,2}, {1,1}, {2,1}, {3,1}, {4,1}, {5,1}, {6,1}, {7,1},
+                        {24,17}, {32,33}, {48,49}, {64,65}, {80,81}, {300,0}, {320,16}, {336,32}, {352,48}, {500,0},
+                        {500,1}, {500,2}, {500,3}, {500,4}, {500,5}, {500,10}, {500,20}, {500,50}, {500,100},
+                        {500,200}, {500,500}, {300,300}, {235,235}, {230,230}, {16,0}, {12,0}}) {
+                    out.println("walk\t" + delta[0] + "\t" + delta[1]);
+                    alice.setPos(delta[0] + 0.5, 140, 2.5 + delta[1]);
+                    alice.doTick();
+                    bob.doTick();
+                }
+                for (double x : new double[]{0, 331.99, 0, 332, 0, 332.01, 0, 332.49, 0, 332.5, 0, 332.75,
+                        0, 332.99, 0, 333, 332.75, 332.5, 332.25, 332, 331.99, 331.75, 331.5, 0, -332.01, 0, -332.75}) {
+                    out.println("walk\t" + x);
+                    alice.setPos(x + 0.5, 140, 2.5);
+                    alice.doTick();
+                    bob.doTick();
+                }
+                for (var block : List.of(net.minecraft.world.level.block.Blocks.STONE, net.minecraft.world.level.block.Blocks.AIR)) {
+                    for (int y = 139; y < 145; y++) world.setBlockAndUpdate(new net.minecraft.core.BlockPos(4, y, 2), block.defaultBlockState());
+                    out.println("wall\t" + block);
+                    for (int x : new int[]{11, 10, 9, 8, 7, 6, 3, 100, 300, 500, 20, 10, 3}) {
+                        out.println("walk\t" + x);
+                        alice.setPos(x + 0.5, 140, 2.5);
+                        alice.doTick();
+                        bob.doTick();
+                    }
+                }
+            }
+            for (String command : List.of(
+                    "team add red", "team modify red color red", "team modify red prefix '[Red]'", "team join red alice",
+                    "scoreboard objectives add test dummy", "scoreboard objectives setdisplay sidebar test",
+                    "scoreboard objectives modify test displayautoupdate true",
+                    "scoreboard players set alice test 4", "scoreboard players set Nobody test 3",
+                    "summon pig 3 140 2 {NoAI:1b,CustomName:'Peach',UUID:[I;0,0,0,33]}",
+                    "scoreboard players set @e[type=pig,limit=1] test 2",
+                    "scoreboard players get alice test", "scoreboard players list alice", "scoreboard objectives list",
+                    "team list red", "bossbar add test 'Test'", "bossbar set test players alice", "bossbar list",
+                    "waypoint modify alice color red")) {
+                out.println("command\t" + command);
+                commands.performPrefixedCommand(source, command);
+            }
+            server.getPlayerList().remove(bob);
+            server.getPlayerList().remove(alice);
+            return;
+        }
+        if (mode.equals("feedback")) {
+            trees(source, dispatcher, inspector, List.of("help", "title", "tellraw", "playsound", "stopsound", "particle",
+                "teleport", "tp", "kill", "summon", "effect", "give"));
+            var commands = server.getCommands();
+            commands.performPrefixedCommand(source.withSuppressedOutput(), "gamerule spawn_mobs false");
+            var sender = source.withPosition(alice.position())
+                .withCallback((ok, value) -> out.println("result\t" + ok + "\t" + value));
+            audiences = feedback = true;
+            int level = 0;
+            for (var permissions : List.of(LevelBasedPermissionSet.ALL, LevelBasedPermissionSet.MODERATOR,
+                    LevelBasedPermissionSet.GAMEMASTER, LevelBasedPermissionSet.ADMIN, LevelBasedPermissionSet.OWNER)) {
+                for (var command : List.of("help", "help help", "help particle", "help playsound", "help title @a",
+                        "help tellraw", "help stopsound", "help kick", "help stop", "help missing")) {
+                    out.println("send\t" + level + "\t" + command);
+                    commands.performPrefixedCommand(sender.withPermission(permissions), command);
+                }
+                level++;
+            }
+            for (var command : java.nio.file.Files.readAllLines(Path.of("commands.txt"))) {
+                sound = command.contains("playsound ");
+                out.println("send\t4\t" + command);
+                commands.performPrefixedCommand(sender, command);
+            }
+            commands.performPrefixedCommand(source.withSuppressedOutput(), "execute in the_nether run tp witness 0.5 140 2.5");
+            if (bob.level() == world) throw new AssertionError("witness stayed in the overworld");
+            out.println("travel\twitness");
+            for (var command : List.of("give @a carrot", "effect give @a luck", "effect clear @a luck",
+                    "give witness apple", "effect give witness speed", "effect clear @a",
+                    "effect clear @a", "effect give @a[distance=0..] strength")) {
+                out.println("send\t4\t" + command);
+                commands.performPrefixedCommand(sender, command);
+            }
+            audiences = feedback = false;
+            server.getPlayerList().remove(bob);
+            server.getPlayerList().remove(alice);
+            return;
+        }
         if (mode.equals("border-shots")) {
             borderShots(alice);
             server.getPlayerList().remove(bob);
@@ -749,8 +1781,49 @@ public final class ScoreboardProbe {
             server.getPlayerList().remove(alice);
             return;
         }
+        if (List.of("functions", "data", "entities").contains(mode)) {
+            List<String> names = switch (mode) {
+                case "data" -> List.of("clear", "data", "item");
+                case "entities" -> List.of("attribute", "damage", "ride", "rotate", "enchant", "swing", "compute");
+                default -> List.of("function", "return", "schedule");
+            };
+            trees(source.withPosition(alice.position()), dispatcher, inspector, names);
+            server.getPlayerList().remove(bob);
+            server.getPlayerList().remove(alice);
+            return;
+        }
+        if (mode.equals("edits")) {
+            trees(source.withPosition(alice.position()), dispatcher, inspector, List.of("setblock", "fill", "clone", "fillbiome", "place"));
+            server.getPlayerList().remove(bob);
+            server.getPlayerList().remove(alice);
+            return;
+        }
+        if (mode.equals("ticks")) {
+            trees(source.withPosition(alice.position()), dispatcher, inspector, List.of("tick", "stopwatch", "random", "time", "version", "debug", "perf"));
+            server.getPlayerList().remove(bob);
+            server.getPlayerList().remove(alice);
+            return;
+        }
+        if (mode.equals("locations")) {
+            locations(source.withPosition(alice.position()), dispatcher, inspector);
+            server.getPlayerList().remove(bob);
+            server.getPlayerList().remove(alice);
+            return;
+        }
         if (execution) {
             execute(alice, source.withPosition(alice.position()), dispatcher, inspector);
+            server.getPlayerList().remove(bob);
+            server.getPlayerList().remove(alice);
+            return;
+        }
+        if (timeData) {
+            timeData(alice, source.withPosition(alice.position()));
+            server.getPlayerList().remove(bob);
+            server.getPlayerList().remove(alice);
+            return;
+        }
+        if (timeClocks) {
+            timeClocks(source.withPosition(alice.position()), dispatcher, inspector);
             server.getPlayerList().remove(bob);
             server.getPlayerList().remove(alice);
             return;

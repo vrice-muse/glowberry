@@ -93,6 +93,12 @@ fn main() {
         ids["minecraft:particle_type"]["minecraft:entity_effect"]
     )
     .unwrap();
+    writeln!(
+        out,
+        "pub const DRAGON_BREATH_PARTICLE: i32 = {};",
+        ids["minecraft:particle_type"]["minecraft:dragon_breath"]
+    )
+    .unwrap();
     let data_root = data_dir.join("data/minecraft");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let synced_path = data_dir.join("glowberry/synced_registries.json");
@@ -171,11 +177,13 @@ fn gen_dimension_types(out: &mut String, root: &Path) {
         println!("cargo:rerun-if-changed={}", path.display());
         let json = read_json(&path);
         let constant = name.to_ascii_uppercase();
+        let default_clock = json.get("default_clock").and_then(Value::as_str);
         writeln!(
             out,
             "pub const {constant}_TYPE: DimensionType = DimensionType {{ min_y: {}, height: {}, \
              has_skylight: {}, coordinate_scale: {:?}, logical_height: {}, has_fixed_time: {}, \
-             water_evaporates: {}, snow_golem_melts: {}, fast_lava: {}, infiniburn: tags::block::{} }};",
+             default_clock: {default_clock:?}, \
+             water_evaporates: {}, can_start_raid: {}, snow_golem_melts: {}, fast_lava: {}, infiniburn: tags::block::{} }};",
             json["min_y"].as_i64().unwrap(),
             json["height"].as_i64().unwrap(),
             json["has_skylight"].as_bool().unwrap(),
@@ -185,6 +193,9 @@ fn gen_dimension_types(out: &mut String, root: &Path) {
             json["attributes"]["minecraft:gameplay/water_evaporates"]
                 .as_bool()
                 .unwrap_or(false),
+            json["attributes"]["minecraft:gameplay/can_start_raid"]
+                .as_bool()
+                .unwrap_or(true),
             json["attributes"]["minecraft:gameplay/snow_golem_melts"]
                 .as_bool()
                 .unwrap_or(false),
@@ -218,6 +229,27 @@ fn const_name(id: &str) -> String {
     }
 }
 
+/// `2026-12-08T09:53:28+00:00` as Java prints a date.
+fn java_date(iso: &str) -> String {
+    let (date, time) = iso.split_once('T').expect("an ISO date");
+    let time = time.strip_suffix("+00:00").expect("a UTC time");
+    let [year, month, day] = date
+        .split('-')
+        .map(|part| part.parse::<usize>().unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    // Sakamoto's day of the week.
+    let from = year - usize::from(month < 3);
+    let shift = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4][month - 1];
+    let weekday = (from + from / 4 - from / 100 + from / 400 + shift + day) % 7;
+    let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][weekday];
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][month - 1];
+    format!("{weekday} {month} {day:02} {time} GMT {year}")
+}
+
 fn gen_version(out: &mut String, version: &Value) {
     let pack = &version["pack_version"];
     writeln!(
@@ -226,12 +258,23 @@ fn gen_version(out: &mut String, version: &Value) {
          pub const VERSION_NAME: &str = {:?};\n\
          pub const PROTOCOL_VERSION: i32 = {};\n\
          pub const WORLD_VERSION: i32 = {};\n\
-         pub const DATA_PACK_VERSION: (u32, u32) = ({}, {});\n",
+         pub const DATA_PACK_VERSION: (u32, u32) = ({}, {});\n\
+         pub const RESOURCE_PACK_VERSION: (u32, u32) = ({}, {});\n\
+         pub const VERSION_ID: &str = {:?};\n\
+         pub const SERIES: &str = {:?};\n\
+         pub const BUILD_TIME: &str = {:?};\n\
+         pub const STABLE: bool = {};\n",
         version["name"].as_str().unwrap(),
         version["protocol_version"],
         version["world_version"],
         pack["data_major"],
         pack["data_minor"],
+        pack["resource_major"],
+        pack["resource_minor"],
+        version["id"].as_str().unwrap(),
+        version["series_id"].as_str().unwrap(),
+        java_date(version["build_time"].as_str().unwrap()),
+        version["stable"],
     )
     .unwrap();
 }
@@ -474,7 +517,7 @@ fn gen_static_registries(out: &mut String, registries: &Value) -> IdMaps {
         );
     }
     out.push_str("];\n\n");
-    for registry in ["stat_type", "custom_stat"] {
+    for registry in ["stat_type", "custom_stat", "game_event"] {
         writeln!(out, "pub mod {registry} {{").unwrap();
         let mut entries: Vec<_> = maps[&format!("minecraft:{registry}")].iter().collect();
         entries.sort();
@@ -493,14 +536,12 @@ fn gen_static_registries(out: &mut String, registries: &Value) -> IdMaps {
 /// clients without vanilla's data pack, are baked into the data image.
 fn gen_synced_registries(out: &mut String, data_root: &Path, registries: &[String]) -> IdMaps {
     let mut maps = IdMaps::new();
-    // Where each registry's entries start in the image's one table of them.
-    let mut first = 0;
     out.push_str(
         "/// Data-driven registries sent to the client during configuration, in vanilla's order.\n\
                   /// Entries are sorted, so an entry's id is its index.\n\
-                  pub static SYNCED_REGISTRIES: &[crate::SyncedRegistry] = &[\n",
+                  pub(crate) static SYNCED_REGISTRIES: &[crate::SyncedRegistry] = &[\n",
     );
-    for name in registries {
+    for (index, name) in registries.iter().enumerate() {
         let dir = data_root.join(name.strip_prefix("minecraft:").unwrap());
         let mut entries = Vec::new();
         if dir.exists() {
@@ -510,10 +551,10 @@ fn gen_synced_registries(out: &mut String, data_root: &Path, registries: &[Strin
         entries.sort();
         writeln!(
             out,
-            "crate::SyncedRegistry {{ name: {name:?}, entries: &{entries:?}, first: {first} }},"
+            "crate::SyncedRegistry {{ name: {name:?}, entries: &{entries:?}, stock: {}, index: {index}, replaced: &[] }},",
+            entries.len()
         )
         .unwrap();
-        first += entries.len();
         maps.insert(
             name.clone(),
             entries
@@ -560,6 +601,8 @@ fn gen_tags(out: &mut String, data_root: &Path, ids: &IdMaps) -> TagMap {
         .map(|entry| entry.file_name().into_string().unwrap())
         .collect();
     for registry in ids.keys() {
+        // Every registry has a table, since a pack can give it its first tag.
+        raw.insert(registry.clone(), BTreeMap::new());
         let kind = format!("tags/{}", registry.strip_prefix("minecraft:").unwrap());
         for namespace in &namespaces {
             let dir = data_root.join(namespace).join(&kind);
@@ -568,7 +611,7 @@ fn gen_tags(out: &mut String, data_root: &Path, ids: &IdMaps) -> TagMap {
             }
             let mut names = Vec::new();
             collect_json_ids(&dir, &dir, namespace, &mut names);
-            let tags = raw.entry(registry.clone()).or_default();
+            let tags = raw.get_mut(registry).unwrap();
             for name in names {
                 let file = dir.join(format!("{}.json", name.split_once(':').unwrap().1));
                 tags.insert(name, read_json(&file));
@@ -580,14 +623,24 @@ fn gen_tags(out: &mut String, data_root: &Path, ids: &IdMaps) -> TagMap {
     let mut members: Vec<u16> = Vec::new();
     let mut names = String::new();
     let mut keys = String::from("/// A key for each vanilla tag, by registry.\npub mod tags {\n");
-    out.push_str("/// Tags with nested tags resolved, by registry and then by name.\nstatic TAGS: &[crate::RegistryTags] = &[\n");
+    assert!(u8::try_from(raw.len()).is_ok(), "too many registries");
+    writeln!(
+        out,
+        "/// Tags with nested tags resolved, by registry and then by name.\nconst TAGS: [crate::RegistryTags; {}] = [",
+        raw.len()
+    )
+    .unwrap();
     for (registry_index, (registry, tags)) in raw.iter().enumerate() {
         let registry_ids = &ids[registry];
         writeln!(
             out,
-            "crate::RegistryTags {{ registry: {registry:?}, tags: &["
+            "crate::RegistryTags {{ registry: {registry:?}, names: \"\", by_name: &[], members: &TAG_MEMBERS, tags: &["
         )
         .unwrap();
+        if tags.is_empty() {
+            out.push_str("] },\n");
+            continue;
+        }
         writeln!(
             keys,
             "pub mod {} {{\nuse crate::TagKey;",

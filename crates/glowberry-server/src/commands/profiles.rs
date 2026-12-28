@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant};
 
-type Profile = (Uuid, String);
+pub(crate) type Profile = (Uuid, String);
 
 #[derive(Default)]
 pub(in crate::game) struct Profiles {
@@ -22,7 +22,13 @@ pub(in crate::game) struct Profiles {
 }
 
 impl Profiles {
-    fn remember(&mut self, profile: Profile) {
+    /// Whether a command waits for a profile.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::game) fn is_busy(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(super) fn remember(&mut self, profile: Profile) {
         self.cache
             .retain(|(id, name)| *id != profile.0 && !name.eq_ignore_ascii_case(&profile.1));
         if self.cache.len() == 64 {
@@ -88,7 +94,7 @@ fn valid(name: &str) -> bool {
     (1..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn by_id(game: &Game, id: Uuid) -> Option<Profile> {
+pub(super) fn by_id(game: &Game, id: Uuid) -> Option<Profile> {
     game.all_players()
         .find(|p| p.uuid == id)
         .map(|p| (id, p.name.clone()))
@@ -189,11 +195,12 @@ struct Request {
     sender: Option<ConnId>,
     input: String,
     query: Query,
+    capture: Option<remote::Capture>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
-enum Query {
+pub(crate) enum Query {
     Name(String),
     Id(Uuid),
 }
@@ -208,7 +215,16 @@ impl Query {
         .is_some()
     }
 
-    fn lookup(&self, server: &str) -> Option<Profile> {
+    /// The player a management client means, by id if there is one.
+    pub(super) fn from_json(player: &serde_json::Value) -> Option<Self> {
+        if let Some(id) = player["id"].as_str() {
+            return Uuid::parse_str(id).ok().map(Self::Id);
+        }
+        let name = player["name"].as_str().filter(|name| valid(name))?;
+        Some(Self::Name(name.to_owned()))
+    }
+
+    pub(crate) fn lookup(&self, server: &str) -> Option<Profile> {
         let url = match self {
             Self::Name(name) => {
                 let base = if server == "https://sessionserver.mojang.com" {
@@ -282,6 +298,7 @@ pub(super) fn defer(game: &mut Game, source: Sender, input: &str, c: &Context<'_
         sender: source.conn(game),
         input: input.to_owned(),
         query,
+        capture: game.capture.take(),
     });
     true
 }
@@ -321,14 +338,15 @@ pub(in crate::game) fn poll(game: &mut Game) {
         game.enter(Dimension::Overworld);
         (Sender::Console, 4)
     };
+    *game.capture.get_mut() = request.capture;
     // Reparse at the current level. Run the handler directly so a miss
     // reports an unknown profile instead of scheduling the same request again.
     let parsed = game.commands.dispatcher.parse(&request.input, 0, level);
     if let Some(Execute::Native(run)) = parsed.execute
         && parsed.cursor == request.input.len()
     {
-        if parsed.context.has_literal("execute") {
-            chain::run(
+        if parsed.context.next.is_some() {
+            run::line(
                 game,
                 source,
                 &request.input,
@@ -340,12 +358,14 @@ pub(in crate::game) fn poll(game: &mut Game) {
             e.send(game, source, &request.input);
         }
     }
+    remote::finish(game);
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::game::entity_chunks::tests::open_game;
+    use crate::world::wait::Wait;
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -421,11 +441,10 @@ mod tests {
             console(&mut game, command);
         }
         assert!(!game.shared.admin.read().unwrap().has_operators());
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let wait = Wait::new("the profiles");
         while !game.profiles.pending.is_empty() {
+            wait.on_thread();
             poll(&mut game);
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(2));
         }
         let admin = game.shared.admin.read().unwrap();
         assert_eq!(admin.op_names(), ["Alice"]);

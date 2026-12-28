@@ -5,13 +5,18 @@
 use std::cell::Cell;
 
 use glowberry_data::{
-    Aabb, BlockState, block,
-    property::{Direction, FACING},
+    Aabb, BlockState, FluidState, block,
+    property::{Direction, FACING, OPEN},
+    tags,
 };
 use glowberry_protocol::packets::block::BlockPos;
 use smallvec::SmallVec;
 
-use crate::{block::DirectionExt, world::chunk::ChunkPos};
+use super::current::{Blocks, Cells};
+use crate::{
+    block::{DirectionExt, LandingRule},
+    world::chunk::{Chunk, ChunkPos},
+};
 
 /// Paddling and dismounting use a 16-bit heading. Hops use `hop_heading`.
 pub fn heading(yaw: f32) -> [f32; 2] {
@@ -158,6 +163,35 @@ impl ChangeLog {
     }
 }
 
+/// Whether a body moving up or down here counts it towards its steps. That
+/// goes by what is just below its feet, as a step's sound does.
+pub fn has_footholds(world: &dyn Terrain, [x, y, z]: [f64; 3]) -> bool {
+    let floor = [x, y - 0.2, z];
+    is_climbable(world, floor)
+        || world.block(super::mob::block_at(floor)).block() == block::POWDER_SNOW.block()
+}
+
+/// Whether feet at `pos` are on something to climb.
+pub fn is_climbable(world: &dyn Terrain, pos: [f64; 3]) -> bool {
+    let feet = BlockPos::new(
+        pos[0].floor() as i32,
+        pos[1].floor() as i32,
+        pos[2].floor() as i32,
+    );
+    let state = world.block(feet);
+    if state == block::AIR {
+        return false;
+    }
+    if tags::block::CLIMBABLE.contains(state.block().0) {
+        return true;
+    }
+    if state.get(OPEN) == Some(true) && tags::block::TRAPDOORS.contains(state.block().0) {
+        let below = world.block(BlockPos::new(feet.x, feet.y - 1, feet.z));
+        return below.block() == block::LADDER.block() && below.get(FACING) == state.get(FACING);
+    }
+    false
+}
+
 /// Read access to blocks, so physics runs against the world or a test grid.
 pub trait Terrain {
     /// Collision-only views and test grids need no landing rules. Any view
@@ -166,9 +200,45 @@ pub trait Terrain {
         crate::block::LandingRule::Normal
     }
 
+    fn acts_inside(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    /// Whether a block's whole underside is solid, leaving a pair of eyes no
+    /// air above the source beneath it.
+    fn seals_below(&self, state: BlockState) -> bool {
+        is_full_block(state)
+    }
+
+    /// Whether a stream falling beside a block is drawn down it, given the face
+    /// on the side away from the stream.
+    fn guides_streams(&self, state: BlockState, _face: Direction) -> bool {
+        is_full_block(state)
+    }
+
+    /// Whether the block keeps a stream from pouring over the edge beneath it.
+    fn dams_streams(&self, state: BlockState) -> bool {
+        state.data().stops_movement()
+    }
+
+    /// Whether feet in the block are spared the slowing of the floor below.
+    fn bears_up(&self, _state: BlockState) -> bool {
+        false
+    }
+
+    /// Lava runs as quickly as water here.
+    fn fast_lava(&self) -> bool {
+        false
+    }
+
     fn border_bounds(&self) -> [[f64; 2]; 2] {
         let limit = f64::from(crate::world::border::LIMIT);
         [[-limit, limit]; 2]
+    }
+
+    /// The height below which nothing survives.
+    fn void(&self) -> f64 {
+        f64::from(crate::world::chunk::MIN_Y - 64)
     }
 
     fn bright_outside(&self) -> bool {
@@ -193,12 +263,23 @@ pub trait Terrain {
         &[]
     }
 
+    fn solid_bodies(&self) -> &[crate::world::SolidBody] {
+        &[]
+    }
+
     fn in_berry_bush(&self, _bounds: Aabb) -> bool {
         false
     }
 
     fn is_loaded(&self, _pos: ChunkPos) -> bool {
         true
+    }
+
+    /// The chunk behind these blocks, for a reader with several to look at.
+    /// Unlike `World::chunk` it never asks for a missing one, and a trait method
+    /// of that name would be picked over it.
+    fn chunk_if_loaded(&self, _pos: ChunkPos) -> Option<&Chunk> {
+        None
     }
 
     /// Level game time in ticks. Used for vanilla's 20-tick path
@@ -235,6 +316,35 @@ impl Terrain for crate::world::World {
         self.block_rules.landing(state)
     }
 
+    fn acts_inside(&self, state: BlockState) -> bool {
+        self.block_rules.behaviour(state).interior_effect.is_some()
+    }
+
+    fn seals_below(&self, state: BlockState) -> bool {
+        self.block_rules
+            .face_supports(state, Direction::Down, crate::block::Support::Full)
+    }
+
+    fn void(&self) -> f64 {
+        f64::from(self.min_y()) - 64.
+    }
+
+    fn guides_streams(&self, state: BlockState, face: Direction) -> bool {
+        self.block_rules.guides_streams(state, face)
+    }
+
+    fn dams_streams(&self, state: BlockState) -> bool {
+        self.block_rules.dams_streams(state)
+    }
+
+    fn bears_up(&self, state: BlockState) -> bool {
+        self.block_rules.bears_up(state)
+    }
+
+    fn fast_lava(&self) -> bool {
+        self.dimension().settings().fast_lava
+    }
+
     fn border_bounds(&self) -> [[f64; 2]; 2] {
         self.border().bounds()
     }
@@ -254,6 +364,10 @@ impl Terrain for crate::world::World {
         &self.shulker_lids
     }
 
+    fn solid_bodies(&self) -> &[crate::world::SolidBody] {
+        &self.solid_bodies
+    }
+
     fn piston_world(&self) -> Option<&crate::world::World> {
         (!self.moving_blocks.is_empty()).then_some(self)
     }
@@ -264,6 +378,10 @@ impl Terrain for crate::world::World {
 
     fn is_loaded(&self, pos: ChunkPos) -> bool {
         self.has_entity_chunk(pos)
+    }
+
+    fn chunk_if_loaded(&self, pos: ChunkPos) -> Option<&Chunk> {
+        self.loaded(pos)
     }
 
     fn game_time(&self) -> i64 {
@@ -287,39 +405,138 @@ impl Terrain for crate::world::World {
     }
 }
 
+/// How much of its block a fluid fills with nothing on top of it.
+pub(super) fn open_level(fluid: FluidState) -> f32 {
+    f32::from(fluid.amount()) / 9.0
+}
+
+/// How much of its block a fluid fills. The same fluid above leaves no gap.
+pub fn fluid_level(fluid: FluidState, above: FluidState) -> f32 {
+    if !fluid.is_empty() && fluid.is_same_kind(above) {
+        1.0
+    } else {
+        open_level(fluid)
+    }
+}
+
 /// The fluid in the block at `pos`: the height of its surface and whether
-/// it is water (else lava).
+/// it is water (else lava). To test a point, [`fluid_over`] reads less.
 pub fn fluid_at(terrain: &dyn Terrain, pos: BlockPos) -> Option<(f64, bool)> {
     let fluid = terrain.block(pos).data().fluid;
     if fluid.is_empty() {
         return None;
     }
-    // Sources and falling fluid fill most of the block; flowing fluid less.
-    let height = if fluid.is_source() || fluid.is_falling() {
-        8.0 / 9.0
-    } else {
-        f64::from(fluid.amount()) / 9.0
+    let above = terrain.block(BlockPos::new(pos.x, pos.y + 1, pos.z));
+    let level = fluid_level(fluid, above.data().fluid);
+    Some((f64::from(pos.y) + f64::from(level), fluid.is_water()))
+}
+
+/// The fluid whose surface is above `point`: true for water, false for lava.
+pub fn fluid_over(terrain: &dyn Terrain, point: [f64; 3]) -> Option<bool> {
+    submerged(terrain, point, false)
+}
+
+/// Every wet entity asks this each tick, so the block above is only read for
+/// a point too high for the fluid to cover by itself.
+fn submerged(terrain: &dyn Terrain, point: [f64; 3], eyes: bool) -> Option<bool> {
+    let [x, y, z] = point.map(cell);
+    let fluid = terrain.block(BlockPos::new(x, y, z)).data().fluid;
+    if fluid.is_empty() {
+        return None;
+    }
+    let covered = || {
+        let above = terrain.block(BlockPos::new(x, y + 1, z));
+        fluid.is_same_kind(above.data().fluid)
+            || eyes && fluid.is_source() && terrain.seals_below(above)
     };
-    Some((f64::from(pos.y) + height, fluid.is_water()))
+    (point[1] - f64::from(y) < f64::from(open_level(fluid)) || covered()).then(|| fluid.is_water())
 }
 
 pub fn touches_block(terrain: &dyn Terrain, bounds: Aabb, state: BlockState) -> bool {
-    let min = bounds.min.map(|a| (a + 0.000_001).floor() as i32);
-    let max = bounds.max.map(|a| (a - 0.000_001).floor() as i32);
+    let min = bounds.min.map(|a| cell(a + 0.000_001));
+    let max = bounds.max.map(|a| cell(a - 0.000_001));
     (min[1]..=max[1]).any(|y| {
         (min[2]..=max[2])
             .any(|z| (min[0]..=max[0]).any(|x| terrain.block(BlockPos::new(x, y, z)) == state))
     })
 }
 
+/// How far down a mob or a vehicle feels the ground.
+pub const REACH: f64 = 0.500_001;
+/// How far down it looks for the block that breaks its fall.
+pub const CONTACT: f64 = 0.2;
+/// `v.floor() as i32`, which is a function call unless the build targets newer
+/// processors.
+pub fn cell(v: f64) -> i32 {
+    let whole = v as i32;
+    whole.saturating_sub(i32::from(f64::from(whole) > v))
+}
+
+/// Items and orbs feel a whole block down.
+pub const LONG_REACH: f64 = 0.999_999;
+
+/// The block a body feels under it. In the air that is the one below its
+/// centre. After landing with `moved` it is the one holding the body up, which
+/// matters at the edge of ice.
+pub fn footing(
+    terrain: &dyn Terrain,
+    bounds: &Aabb,
+    moved: Option<[f64; 3]>,
+    reach: f64,
+) -> BlockState {
+    let [x, z] = [0, 2].map(|i| (bounds.min[i] + bounds.max[i]) / 2.);
+    let at = |[x, z]: [i32; 2], y: f64| terrain.block(BlockPos::new(x, cell(y), z));
+    let y = bounds.min[1];
+    let centre = [x, z].map(cell);
+    let touch = y - 0.000_001;
+    let mut under = None;
+    let Some([dx, _, dz]) = moved.filter(|_| !is_full_block(*under.insert(at(centre, touch))))
+    else {
+        // Most often it is the same block as the one it stands on.
+        return under
+            .filter(|_| cell(touch) == cell(y - reach))
+            .unwrap_or_else(|| at(centre, y - reach));
+    };
+    let bearing = |[dx, dz]: [f64; 2]| {
+        let [x0, x1] = [bounds.min[0], bounds.max[0]].map(|v| v - dx);
+        let [z0, z1] = [bounds.min[2], bounds.max[2]].map(|v| v - dz);
+        let sole = Aabb {
+            min: [x0, touch, z0],
+            max: [x1, y, z1],
+        };
+        let away = |column: &[i32; 2]| {
+            (f64::from(column[0]) + 0.5 - x).powi(2) + (f64::from(column[1]) + 0.5 - z).powi(2)
+        };
+        block_collisions(terrain, &sole)
+            .map(|b| [0, 2].map(|i| cell((b.min[i] + b.max[i]) / 2.)))
+            .min_by(|a, b| away(a).total_cmp(&away(b)))
+    };
+    // A body can land and slide off within one tick.
+    let column = bearing([0.; 2]).or_else(|| bearing([dx, dz]));
+    at(column.unwrap_or(centre), y - reach)
+}
+
+/// How much of its sideways speed a body keeps. Soul sand and honey take most
+/// of it from what sinks into them or passes over, unless its feet are in a
+/// block that bears it up.
+pub fn grip(terrain: &dyn Terrain, feet: [f64; 3], footing: impl FnOnce() -> BlockState) -> f32 {
+    let [x, y, z] = feet.map(cell);
+    let within = terrain.block(BlockPos::new(x, y, z));
+    match within.block().data().speed_factor {
+        1. if !terrain.bears_up(within) => footing().block().data().speed_factor,
+        factor => factor,
+    }
+}
+
 /// Whether the point is under the surface of water.
 pub fn in_water(terrain: &dyn Terrain, point: [f64; 3]) -> bool {
-    let pos = BlockPos::new(
-        point[0].floor() as i32,
-        point[1].floor() as i32,
-        point[2].floor() as i32,
-    );
-    fluid_at(terrain, pos).is_some_and(|(surface, water)| water && point[1] < surface)
+    fluid_over(terrain, point) == Some(true)
+}
+
+/// Whether eyes at this point are under water. Unlike the rest of the body,
+/// they find no gap between a source and a solid ceiling such as ice.
+pub fn eyes_in_water(terrain: &dyn Terrain, eyes: [f64; 3]) -> bool {
+    submerged(terrain, eyes, true) == Some(true)
 }
 
 pub fn is_lava(state: BlockState) -> bool {
@@ -331,73 +548,217 @@ pub const LAVA_FLOOR: f64 = 0.5;
 
 pub type BubbleSurfaces = SmallVec<[BlockPos; 2]>;
 
-#[derive(Default)]
-pub struct BubbleContact {
-    pub submerged: bool,
-    pub surfaces: BubbleSurfaces,
+/// Slime and beds throw anything that isn't alive back this much more weakly.
+const REBOUND: f64 = 0.8_f32 as f64;
+
+/// Stops the fall of anything but a living body on whatever it came down on,
+/// or throws it back off slime or a bed. `down` is the speed it asked for and
+/// `keeps` the share of its speed it has left after a tick in the air.
+pub fn touch_down(
+    terrain: &dyn Terrain,
+    bounds: &Aabb,
+    delta: [f64; 3],
+    down: f64,
+    [gravity, keeps]: [f64; 2],
+    velocity: &mut [f64; 3],
+) {
+    velocity[1] = 0.;
+    if down < -gravity {
+        let rule = terrain.landing_rule(footing(terrain, bounds, Some(delta), CONTACT));
+        velocity[1] = REBOUND * rule.spring(down, delta[1], gravity, 0., keeps);
+    }
 }
 
-impl BubbleContact {
-    /// Applies each touched block's current, after movement. A body can span
-    /// several column blocks, each of which contributes its own impulse.
-    pub fn apply(terrain: &dyn Terrain, bounds: Aabb, delta: [f64; 3], y_speed: &mut f64) -> Self {
+/// How far inside its box a body has to be before it touches a block.
+const INSET: f64 = 1.0e-5_f32 as f64;
+
+/// What the blocks a body went through this tick did to it.
+#[derive(Debug, Default, PartialEq)]
+pub struct BlockContact {
+    /// Inside a bubble column, under more water.
+    pub submerged: bool,
+    /// Bubble columns it broke the surface of.
+    pub surfaces: BubbleSurfaces,
+    /// Slid down the side of a honey block, which ends its fall.
+    pub slid: bool,
+}
+
+/// Something in a block that acts on a body.
+#[derive(Clone, Copy)]
+enum Touch {
+    /// A bubble column, and whether it pulls down.
+    Column(bool),
+    Honey,
+}
+
+impl BlockContact {
+    /// Applies each block touched on the way, once a body has moved by `delta`
+    /// of what it `wanted`. It can span several column blocks, each with an
+    /// impulse of its own.
+    pub fn apply(
+        terrain: &dyn Terrain,
+        bounds: Aabb,
+        [delta, wanted]: [[f64; 3]; 2],
+        grounded: bool,
+        velocity: &mut [f64; 3],
+    ) -> Self {
+        if grounded {
+            hold_back(terrain, &bounds, delta, velocity);
+        }
+        let falls = velocity[1] < SLIDE_FROM;
+        Self::touch(terrain, bounds, [delta, wanted], velocity, |state| {
+            column_or_honey(terrain, state, falls)
+        })
+    }
+
+    /// The same for a body that works out its own bubble columns. Returns
+    /// whether it slid down honey.
+    pub fn slides(
+        terrain: &dyn Terrain,
+        bounds: Aabb,
+        path: [[f64; 3]; 2],
+        grounded: bool,
+        velocity: &mut [f64; 3],
+    ) -> bool {
+        if grounded {
+            hold_back(terrain, &bounds, path[0], velocity);
+        }
+        velocity[1] < SLIDE_FROM
+            && Self::touch(terrain, bounds, path, velocity, |state| {
+                honey(terrain, state, true)
+            })
+            .slid
+    }
+
+    /// Hardly anything is ever next to a block that acts on it, so this looks
+    /// at all of those around the whole move before it goes [`along`].
+    ///
+    /// [`along`]: Self::along
+    fn touch(
+        terrain: &dyn Terrain,
+        bounds: Aabb,
+        path: [[f64; 3]; 2],
+        velocity: &mut [f64; 3],
+        touch: impl Fn(BlockState) -> Option<Touch>,
+    ) -> Self {
+        let [delta, _] = path;
+        let mut blocks = Blocks::new(terrain);
+        let around: Cells = [
+            std::array::from_fn(|i| cell(bounds.min[i] + INSET - delta[i].max(0.))),
+            std::array::from_fn(|i| cell(bounds.max[i] - INSET - delta[i].min(0.)) + 1),
+        ];
+        if !Self::nears(&mut blocks, around, velocity[1] < SLIDE_FROM, &touch) {
+            return Self::default();
+        }
+        Self::along(terrain, bounds, path, velocity, |pos| touch(blocks.at(pos)))
+    }
+
+    /// A body moves one axis at a time, down or up first. It touches what it
+    /// overlaps at the end of each leg, and all it passed on one of a block or
+    /// more. Nothing acts on it twice.
+    fn along(
+        terrain: &dyn Terrain,
+        bounds: Aabb,
+        [delta, wanted]: [[f64; 3]; 2],
+        velocity: &mut [f64; 3],
+        mut touch: impl FnMut(BlockPos) -> Option<Touch>,
+    ) -> Self {
         let mut contact = Self::default();
-        let inset = f64::from(1.0e-5f32);
-        let distance_squared: f64 = delta.iter().map(|v| v * v).sum();
-        let moving = distance_squared >= inset * inset;
-        let fast = distance_squared > (1.0 - inset).powi(2);
-        let start = Aabb {
-            min: std::array::from_fn(|i| bounds.min[i] + inset - delta[i]),
-            max: std::array::from_fn(|i| bounds.max[i] - inset - delta[i]),
-        };
-        let lo: [i32; 3] = std::array::from_fn(|i| {
-            (bounds.min[i] + inset - if fast { delta[i].max(0.0) } else { 0.0 }).floor() as i32
-        });
-        let hi: [i32; 3] = std::array::from_fn(|i| {
-            (bounds.max[i] - inset - if fast { delta[i].min(0.0) } else { 0.0 }).floor() as i32
-        });
-        let [outer, middle, inner] = if !moving || delta[0].abs() < delta[2].abs() {
+        let mut touched = SmallVec::<[[i32; 3]; 4]>::new();
+        let mut scanned = None;
+        let order = if wanted[0].abs() < wanted[2].abs() || delta == [0.; 3] {
             [1, 2, 0]
         } else {
             [1, 0, 2]
         };
-        let offset = |axis: usize, index| {
-            if moving && delta[axis] < 0.0 {
-                hi[axis] - index
-            } else {
-                lo[axis] + index
+        for (leg, axis) in order.into_iter().enumerate() {
+            let step = delta[axis];
+            if step == 0. && (delta != [0.; 3] || leg > 0) {
+                continue;
             }
-        };
-        let mut crossed = SmallVec::<[_; 4]>::new();
-        for a in 0..=hi[outer] - lo[outer] {
-            for b in 0..=hi[middle] - lo[middle] {
-                for c in 0..=hi[inner] - lo[inner] {
-                    let mut cell = [0; 3];
-                    cell[outer] = offset(outer, a);
-                    cell[middle] = offset(middle, b);
-                    cell[inner] = offset(inner, c);
-                    let [x, y, z] = cell;
-                    let pos = BlockPos::new(x, y, z);
-                    if let Some(drag) = crate::block::bubble::drag(terrain.block(pos)) {
-                        if moving {
-                            if let Some(entry) = block_entry(start, delta, cell) {
-                                crossed.push((entry, pos, drag));
-                            }
-                        } else {
-                            contact.push(terrain, pos, drag, y_speed);
+            let ahead = |i: usize| {
+                let still_to_go = order[leg + 1..].contains(&i);
+                if still_to_go { delta[i] } else { 0. }
+            };
+            let mut lo: [f64; 3] = std::array::from_fn(|i| bounds.min[i] + INSET - ahead(i));
+            let mut hi: [f64; 3] = std::array::from_fn(|i| bounds.max[i] - INSET - ahead(i));
+            let mut loops = order;
+            if step.abs() >= 1. - INSET {
+                lo[axis] -= step.max(0.);
+                hi[axis] -= step.min(0.);
+                loops[..=leg].rotate_right(1);
+            }
+            let [lo, hi] = [lo, hi].map(|corner| corner.map(cell));
+            // Most bodies stay in the same blocks throughout.
+            if scanned.replace((lo, hi)) == Some((lo, hi)) {
+                continue;
+            }
+            let [outer, middle, inner] = loops;
+            for a in 0..=hi[outer] - lo[outer] {
+                for b in 0..=hi[middle] - lo[middle] {
+                    for c in 0..=hi[inner] - lo[inner] {
+                        let mut at = lo;
+                        for (i, along) in [(outer, a), (middle, b), (inner, c)] {
+                            at[i] = if i == axis && step < 0. {
+                                hi[i] - along
+                            } else {
+                                lo[i] + along
+                            };
+                        }
+                        let pos = BlockPos::new(at[0], at[1], at[2]);
+                        if let Some(touch) = touch(pos)
+                            && !touched.contains(&at)
+                        {
+                            touched.push(at);
+                            contact.push(terrain, &bounds, pos, touch, velocity);
                         }
                     }
                 }
             }
         }
-        crossed.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, pos, drag) in crossed {
-            contact.push(terrain, pos, drag, y_speed);
-        }
         contact
     }
 
-    fn push(&mut self, terrain: &dyn Terrain, pos: BlockPos, drag: bool, y_speed: &mut f64) {
+    /// Whether any of these blocks acts on a body. Unless it `falls`, only
+    /// bubble columns do, and those are never in a section without fluid. A
+    /// move across this many blocks is better off following its legs.
+    fn nears(
+        blocks: &mut Blocks,
+        cells: Cells,
+        falls: bool,
+        touch: &impl Fn(BlockState) -> Option<Touch>,
+    ) -> bool {
+        const MANY: i64 = 256;
+        let [from, to] = cells;
+        if (0..3).map(|i| i64::from(to[i] - from[i])).product::<i64>() > MANY {
+            return true;
+        }
+        if !falls && blocks.dry(cells) {
+            return false;
+        }
+        (from[1]..to[1]).any(|y| {
+            (from[2]..to[2]).any(|z| {
+                (from[0]..to[0]).any(|x| touch(blocks.at(BlockPos::new(x, y, z))).is_some())
+            })
+        })
+    }
+
+    fn push(
+        &mut self,
+        terrain: &dyn Terrain,
+        bounds: &Aabb,
+        pos: BlockPos,
+        touch: Touch,
+        velocity: &mut [f64; 3],
+    ) {
+        let drag = match touch {
+            Touch::Column(drag) => drag,
+            Touch::Honey => {
+                self.slid |= slide(bounds, pos, velocity);
+                return;
+            }
+        };
+        let y_speed = &mut velocity[1];
         let above = terrain.block(BlockPos::new(pos.x, pos.y + 1, pos.z)).data();
         let surface = above.fluid.is_empty() && above.collision.boxes().is_empty();
         if surface {
@@ -414,25 +775,57 @@ impl BubbleContact {
     }
 }
 
-/// Time of first contact between a moving box and a block, in ticks.
-fn block_entry(start: Aabb, delta: [f64; 3], block: [i32; 3]) -> Option<f64> {
-    let mut entry = 0.0f64;
-    let mut exit = 1.0f64;
-    for (axis, low) in block.map(f64::from).into_iter().enumerate() {
-        let high = low + 1.0;
-        let speed = delta[axis];
-        if speed == 0.0 {
-            if start.max[axis] <= low || start.min[axis] >= high {
-                return None;
-            }
-            continue;
-        }
-        let a = (low - start.max[axis]) / speed;
-        let b = (high - start.min[axis]) / speed;
-        entry = entry.max(a.min(b));
-        exit = exit.min(a.max(b));
+/// Slime holds back whatever slides over it without bouncing.
+fn hold_back(terrain: &dyn Terrain, bounds: &Aabb, delta: [f64; 3], velocity: &mut [f64; 3]) {
+    if (velocity[0] == 0. && velocity[2] == 0.) || velocity[1].abs() >= 0.1 {
+        return;
     }
-    (entry < exit).then_some(entry)
+    let floor = footing(terrain, bounds, Some(delta), CONTACT);
+    if terrain.landing_rule(floor) == LandingRule::Slime {
+        let keeps = 0.4 + velocity[1].abs() * 0.2;
+        velocity[0] *= keeps;
+        velocity[2] *= keeps;
+    }
+}
+
+fn column_or_honey(terrain: &dyn Terrain, state: BlockState, falls: bool) -> Option<Touch> {
+    match crate::block::bubble::drag(state) {
+        Some(down) => Some(Touch::Column(down)),
+        None => honey(terrain, state, falls),
+    }
+}
+
+fn honey(terrain: &dyn Terrain, state: BlockState, falls: bool) -> Option<Touch> {
+    (falls && terrain.landing_rule(state) == LandingRule::Sticky).then_some(Touch::Honey)
+}
+
+/// A body slides down honey at this speed, its own drag aside.
+const SLIDE: f64 = (-0.05 - 0.08) * 0.98_f32 as f64;
+/// It has to be falling faster than this to slide.
+const SLIDE_FROM: f64 = (-0.08 - 0.08) * 0.98_f32 as f64;
+
+/// Slows a body falling against the side of a honey block. Coming in faster
+/// costs it the same share of its speed along the wall.
+fn slide(bounds: &Aabb, pos: BlockPos, velocity: &mut [f64; 3]) -> bool {
+    let against = |axis: usize, block: i32| {
+        let middle = (bounds.min[axis] + bounds.max[axis]) / 2.;
+        let reach = (bounds.max[axis] - bounds.min[axis]) / 2. + 0.4375;
+        (middle - f64::from(block) - 0.5).abs() + EPSILON > reach
+    };
+    if velocity[1] >= SLIDE_FROM
+        || bounds.min[1] > f64::from(pos.y) + 0.9375 - EPSILON
+        || !(against(0, pos.x) || against(2, pos.z))
+    {
+        return false;
+    }
+    let speed = velocity[1] / f64::from(0.98_f32) + 0.08;
+    if speed < -0.13 {
+        let keeps = -0.05 / speed;
+        velocity[0] *= keeps;
+        velocity[2] *= keeps;
+    }
+    velocity[1] = SLIDE;
+    true
 }
 
 /// Vanilla's tolerance when comparing a box with a shape.
@@ -444,8 +837,8 @@ pub fn eyes_in_wall(terrain: &dyn Terrain, eye: [f64; 3], width: f32) -> bool {
     let half = [half_width, 5.0e-7, half_width];
     let min: [f64; 3] = std::array::from_fn(|i| eye[i] - half[i]);
     let max: [f64; 3] = std::array::from_fn(|i| eye[i] + half[i]);
-    let lo = min.map(|v| v.floor() as i32);
-    let hi = max.map(|v| v.floor() as i32);
+    let lo = min.map(cell);
+    let hi = max.map(cell);
     for y in lo[1]..=hi[1] {
         for z in lo[2]..=hi[2] {
             for x in lo[0]..=hi[0] {
@@ -479,7 +872,7 @@ pub struct Moved {
 
 impl Moved {
     /// Suppress tiny slides left by a collision, but keep tiny unobstructed moves.
-    pub(super) fn apply_to(&self, pos: &mut [f64; 3], requested: [f64; 3]) {
+    pub(crate) fn apply_to(&self, pos: &mut [f64; 3], requested: [f64; 3]) {
         let travel = self.delta.iter().map(|d| d * d).sum::<f64>();
         if travel > 1e-7 || (requested.iter().map(|d| d * d).sum::<f64>() - travel).abs() < 1e-7 {
             for (coordinate, delta) in pos.iter_mut().zip(self.delta) {
@@ -522,8 +915,8 @@ pub(crate) fn block_collisions<'a>(
     terrain: &'a dyn Terrain,
     area: &'a Aabb,
 ) -> impl Iterator<Item = Aabb> + 'a {
-    let lo = area.min.map(|v| (v - EPSILON).floor() as i32);
-    let hi = area.max.map(|v| (v + EPSILON).floor() as i32);
+    let lo = area.min.map(|v| cell(v - EPSILON));
+    let hi = area.max.map(|v| cell(v + EPSILON));
     (lo[0]..=hi[0])
         .flat_map(move |x| (lo[2]..=hi[2]).map(move |z| (x, z)))
         // Fences and walls stick up past their block.
@@ -548,6 +941,7 @@ pub(crate) fn block_collisions<'a>(
                     (step > 0 && nearby).then(|| lid_space(pos, terrain.block(pos), 0, step))
                 }),
         )
+        .chain(terrain.solid_bodies().iter().map(|body| body.bounds))
         // The carrier lives at the destination, up to one cell outside
         // the sweep. Reject distant carriers before looking up their shapes.
         .chain(terrain.piston_world().into_iter().flat_map(move |world| {
@@ -598,7 +992,7 @@ fn clip_axis(
     distance
 }
 
-fn shifted(b: &Aabb, axis: usize, by: f64) -> Aabb {
+pub(super) fn shifted(b: &Aabb, axis: usize, by: f64) -> Aabb {
     let mut moved = *b;
     moved.min[axis] += by;
     moved.max[axis] += by;
@@ -607,7 +1001,36 @@ fn shifted(b: &Aabb, axis: usize, by: f64) -> Aabb {
 
 /// Moves `bbox` by `delta` as far as the blocks allow.
 pub fn collide(terrain: &dyn Terrain, bbox: &Aabb, delta: [f64; 3]) -> Moved {
+    // A full cube touching the feet clips descent to zero. Later shapes
+    // (including moving pistons and solid bodies) cannot change a zero clip.
+    if delta[0] == 0.0
+        && delta[2] == 0.0
+        && delta[1] <= -f64::MIN_POSITIVE
+        && on_full_cube(terrain, bbox, delta[1])
+    {
+        return Moved {
+            delta: [0.0; 3],
+            collided: [false, true, false],
+        };
+    }
     collide_with_support::<false, false>(terrain, bbox, delta)
+}
+
+fn on_full_cube(terrain: &dyn Terrain, bbox: &Aabb, dy: f64) -> bool {
+    let feet = bbox.min[1];
+    let y = feet as i32;
+    // The sweep must actually reach into the block, even after rounding.
+    if feet != f64::from(y) || feet + dy == feet || y == i32::MIN {
+        return false;
+    }
+    let centre = |i: usize| cell((bbox.min[i] + bbox.max[i]) * 0.5);
+    let (x, z) = (centre(0), centre(2));
+    let overlaps = |i: usize, origin: i32| {
+        f64::from(origin) + 1.0 - EPSILON > bbox.min[i] && f64::from(origin) + EPSILON < bbox.max[i]
+    };
+    overlaps(0, x)
+        && overlaps(2, z)
+        && fills_cube(terrain.collision_boxes(BlockPos::new(x, y - 1, z)))
 }
 
 pub fn collide_with_support<const LAVA: bool, const POWDER: bool>(
@@ -627,16 +1050,18 @@ pub fn collide_with_support<const LAVA: bool, const POWDER: bool>(
     };
     let mut boxes = colliders(terrain, &swept);
     if (LAVA || POWDER) && delta[1] < 0.0 {
-        let lo = swept.min.map(|v| v.floor() as i32);
-        let hi = swept.max.map(|v| v.floor() as i32);
+        let lo = swept.min.map(cell);
+        let hi = swept.max.map(cell);
         let height = if POWDER { 1.0 } else { LAVA_FLOOR };
         for y in lo[1]..=((bbox.min[1] - height + EPSILON).floor() as i32) {
             for x in lo[0]..=hi[0] {
                 for z in lo[2]..=hi[2] {
                     let state = terrain.block(BlockPos::new(x, y, z));
                     if (POWDER && state == block::POWDER_SNOW)
+                        // Lava that flows gives way.
                         || (LAVA
                             && is_lava(state)
+                            && state.data().fluid.is_source()
                             && !is_lava(terrain.block(BlockPos::new(x, y + 1, z))))
                     {
                         boxes.push(Aabb {
@@ -716,35 +1141,55 @@ fn clip_by(bbox: &Aabb, delta: [f64; 3], clip: impl Fn(&Aabb, usize, f64) -> f64
     }
     Moved {
         delta: done,
-        collided: std::array::from_fn(|i| done[i] != delta[i]),
+        // Something that all but reaches a wall keeps its speed until the
+        // next tick.
+        collided: std::array::from_fn(|i| {
+            (done[i] - delta[i]).abs() >= if i == 1 { f64::MIN_POSITIVE } else { 1.0e-5 }
+        }),
     }
 }
 
-/// Try a small step, clipping up before moving sideways, then settling down.
-pub fn step_up(terrain: &dyn Terrain, bbox: &Aabb, delta: [f64; 3], height: f64) -> Moved {
-    step_up_with_support::<false, false>(terrain, bbox, delta, height)
-}
-
-pub fn step_up_with_support<const LAVA: bool, const POWDER: bool>(
+/// Try the reachable ledges from lowest to highest. A wide body can
+/// advance onto a slab even if a higher block would let it go further.
+pub fn step_up(
     terrain: &dyn Terrain,
     bbox: &Aabb,
     delta: [f64; 3],
     height: f64,
-) -> Moved {
-    let mut raised =
-        collide_with_support::<LAVA, POWDER>(terrain, bbox, [delta[0], height, delta[2]]);
-    let stepped = Aabb {
-        min: std::array::from_fn(|i| bbox.min[i] + raised.delta[i]),
-        max: std::array::from_fn(|i| bbox.max[i] + raised.delta[i]),
-    };
-    let down = collide_with_support::<false, POWDER>(
+    flat: Moved,
+) -> Option<Moved> {
+    // The ordinary sweep already clipped the fall before moving sideways.
+    let fall = flat.delta[1].min(0.);
+    let landed = shifted(bbox, 1, fall);
+    let [x, _, z] = delta;
+    let swept = [x, height, z];
+    let boxes = colliders(
         terrain,
-        &stepped,
-        [0.0, delta[1].min(0.0) - raised.delta[1], 0.0],
+        &Aabb {
+            min: std::array::from_fn(|i| landed.min[i] + swept[i].min(0.)),
+            max: std::array::from_fn(|i| landed.max[i] + swept[i].max(0.)),
+        },
     );
-    raised.delta[1] += down.delta[1];
-    raised.collided[1] = down.collided[1];
-    raised
+    let mut rises: SmallVec<[f64; 4]> = boxes
+        .iter()
+        .map(|b| b.max[1] - landed.min[1])
+        .filter(|&rise| rise > EPSILON && rise <= height)
+        .collect();
+    rises.sort_unstable_by(f64::total_cmp);
+    rises.dedup();
+    let across = |m: Moved| m.delta[0].powi(2) + m.delta[2].powi(2);
+    for rise in rises {
+        let mut step =
+            clip_with_border(terrain, &landed, [x, rise, z], |moving, axis, distance| {
+                clip(&boxes, moving, axis, distance)
+            });
+        if across(step) > across(flat) {
+            step.delta[1] += fall;
+            step.collided[1] = step.delta[1] != delta[1];
+            return Some(step);
+        }
+    }
+    None
 }
 
 /// Whether any block collision box overlaps `bbox`.
@@ -756,13 +1201,34 @@ pub fn is_stuck(terrain: &dyn Terrain, bbox: &Aabb) -> bool {
     block_collisions(terrain, &shrunk).next().is_some()
 }
 
+/// Whether `bbox` has neither blocks nor fluid in it.
+pub fn is_open(terrain: &dyn Terrain, bbox: &Aabb) -> bool {
+    let [min, max] = [bbox.min.map(cell), bbox.max.map(|v| v.ceil() as i32)];
+    let mut cells = (min[0]..max[0])
+        .flat_map(|x| (min[1]..max[1]).map(move |y| (x, y)))
+        .flat_map(|(x, y)| (min[2]..max[2]).map(move |z| BlockPos::new(x, y, z)));
+    !is_stuck(terrain, bbox) && cells.all(|at| terrain.block(at).data().fluid.is_empty())
+}
+
 /// Whether the block's collision shape fills it entirely.
 pub fn is_full_block(state: BlockState) -> bool {
+    fills_cube(state.data().collision.boxes())
+}
+
+fn fills_cube(boxes: &[Aabb]) -> bool {
     matches!(
-        state.data().collision.boxes(),
+        boxes,
         [b] if b.min == [0.0; 3] && b.max == [1.0; 3]
     )
 }
+
+/// Movement of entities that count a fall but take no landing damage.
+pub fn fall_after(fall: f64, dy: f64, landed_or_wet: bool) -> f64 {
+    if landed_or_wet { 0. } else { fall - dy.min(0.) }
+}
+
+#[cfg(test)]
+mod random;
 
 #[cfg(test)]
 pub mod tests {
@@ -820,14 +1286,50 @@ pub mod tests {
             if !surface {
                 grid.0.insert((0, 101, 0), block::WATER);
             }
-            let mut vertical = initial;
-            let result = BubbleContact::apply(&grid, bounds, [0.0; 3], &mut vertical);
-            assert!((vertical - expected).abs() < 1.0e-9);
+            let mut velocity = [0.0, initial, 0.0];
+            let result = BlockContact::apply(&grid, bounds, [[0.0; 3]; 2], false, &mut velocity);
+            assert!((velocity[1] - expected).abs() < 1.0e-9);
             assert_eq!(result.submerged, !surface);
             assert_eq!(
                 result.surfaces.first().copied(),
                 surface.then_some(BlockPos::new(0, 100, 0))
             );
+        }
+    }
+
+    #[test]
+    fn straight_descent_matches_the_full_sweep() {
+        let mut grid = Grid::default();
+        grid.0.insert((-1, -61, 0), block::GRASS_BLOCK);
+        grid.0.insert((1, -61, 0), block::STONE_SLAB);
+
+        for (x, width) in [
+            (-0.5, 0.9),
+            (0.0, 0.9),
+            (-0.25 * EPSILON, EPSILON),
+            (-EPSILON, EPSILON),
+            (1.5, 0.9),
+        ] {
+            for y in [-60.0, -60.0 + EPSILON, -60.0 - EPSILON] {
+                let bbox = Aabb {
+                    min: [x - width * 0.5, y, 0.1],
+                    max: [x + width * 0.5, y + 1.4, 0.9],
+                };
+                for delta in [
+                    [0.0, -0.0784, 0.0],
+                    [0.0, -1.0, 0.0],
+                    [0.0, -1.0e-16, 0.0],
+                    [0.1, -0.0784, 0.0],
+                    [0.0, -0.0784, -0.1],
+                    [0.0, 0.1, 0.0],
+                ] {
+                    assert_eq!(
+                        collide(&grid, &bbox, delta),
+                        collide_with_support::<false, false>(&grid, &bbox, delta),
+                        "{bbox:?} {delta:?}",
+                    );
+                }
+            }
         }
     }
 

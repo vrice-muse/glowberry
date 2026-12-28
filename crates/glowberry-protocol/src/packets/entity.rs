@@ -8,17 +8,6 @@ use crate::{
     packets::{block::Hand, play::pack_angle},
 };
 
-/// Encodes a position delta in vanilla's 1/4096-block fixed-point units,
-/// returning `None` if any axis overflows `i16` (roughly 8 blocks).
-pub fn encode_position_delta(delta: [f64; 3]) -> Option<[i16; 3]> {
-    let mut out = [0i16; 3];
-    for (slot, value) in out.iter_mut().zip(delta) {
-        let scaled = (value * 4096.0).floor() as i64;
-        *slot = i16::try_from(scaled).ok()?;
-    }
-    Some(out)
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct PositionStep<T> {
     pub position: T,
@@ -293,11 +282,27 @@ impl Clientbound for Animate {
     }
 }
 
-/// `swing_animation`: a normal six tick swing or a weapon's stab.
+/// `swing_animation`.
 pub struct HandSwing {
     pub entity_id: i32,
     pub hand: Hand,
-    pub stab_ticks: Option<i32>,
+    pub animation: i32,
+    pub duration: i32,
+}
+
+impl HandSwing {
+    pub const WHACK: i32 = 1;
+    pub const STAB: i32 = 2;
+
+    /// The normal six tick swing.
+    pub fn whack(entity_id: i32, hand: Hand) -> Self {
+        Self {
+            entity_id,
+            hand,
+            animation: Self::WHACK,
+            duration: 6,
+        }
+    }
 }
 
 impl Clientbound for HandSwing {
@@ -306,8 +311,8 @@ impl Clientbound for HandSwing {
     fn write(&self, out: &mut BytesMut) {
         out.put_varint(self.entity_id);
         out.put_varint(i32::from(self.hand == Hand::Off));
-        out.put_varint(if self.stab_ticks.is_some() { 2 } else { 1 });
-        out.put_varint(self.stab_ticks.unwrap_or(6));
+        out.put_varint(self.animation);
+        out.put_varint(self.duration);
     }
 }
 
@@ -336,6 +341,7 @@ pub enum EntityPose {
 }
 
 /// Equipment slots use their wire ordinal, with bit seven marking another stack.
+/// Only others are sent it, so the stacks go out in their public form.
 pub struct SetEquipment<'a> {
     pub entity_id: i32,
     pub slots: &'a [(u8, crate::item::ItemStack)],
@@ -348,7 +354,9 @@ impl Clientbound for SetEquipment<'_> {
         out.put_varint(self.entity_id);
         for (index, (slot, stack)) in self.slots.iter().enumerate() {
             out.put_u8(*slot | if index + 1 < self.slots.len() { 128 } else { 0 });
-            stack.encode_optional(out, crate::item::StackCodec::Trusted);
+            stack
+                .public()
+                .encode_optional(out, crate::item::StackCodec::Trusted);
         }
     }
 }
@@ -395,6 +403,7 @@ pub struct UpdateAttributes<'a> {
     pub attributes: &'a [(i32, f64, &'a [AttributeModifier<'a>])],
 }
 
+#[derive(Clone, Copy)]
 pub struct AttributeModifier<'a> {
     pub id: &'a str,
     pub amount: f64,

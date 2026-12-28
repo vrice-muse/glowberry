@@ -16,7 +16,7 @@ use glowberry_protocol::{
 
 use super::{Game, Player, respawn::bed_exit};
 use crate::{
-    block::{BlockWorld, DirectionExt, flags, relative},
+    block::{DirectionExt, flags, relative},
     entity::{intersects, mob::vanilla::nether},
     world::{Dimension, sky},
 };
@@ -37,7 +37,7 @@ impl Sleep {
             data.data.insert("SleepTimer", i16::from(self.ticks));
         } else {
             data.data.remove("sleeping_pos");
-            data.data.remove("SleepTimer");
+            data.data.insert("SleepTimer", 0i16);
         }
     }
 
@@ -122,7 +122,7 @@ impl Game {
             if dimension != Dimension::Nether {
                 self.invalid_respawn(pos, state);
             } else if self.players[index].set_home(dimension, pos) {
-                let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                let mut level = blocks!(self);
                 level.play_sound(
                     None,
                     pos,
@@ -152,11 +152,11 @@ impl Game {
             return;
         }
         if bed.get(OCCUPIED) == Some(true) {
+            // One moved out of it may still count it as its bed.
             let villager = self.entities.mob_slots().find(|&slot| {
-                self.entities
-                    .mob(slot)
-                    .villager()
-                    .is_some_and(|v| v.sleeping == Some(head))
+                let mob = self.entities.mob(slot);
+                crate::entity::mob::block_at(mob.pos) == head
+                    && mob.villager().is_some_and(|v| v.sleeping == Some(head))
             });
             if let Some(slot) = villager {
                 self.wake_villager(slot, self.world.game_time());
@@ -199,7 +199,7 @@ impl Game {
 
     fn invalid_respawn(&mut self, pos: BlockPos, state: BlockState) {
         let blast = super::explosion::Explosion::respawn_block(&self.world, pos, state);
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         level.set_block(pos, block::AIR, flags::DEFAULT | flags::NO_DROPS);
         if blast.is_none() {
             level.play_sound(None, pos, "minecraft:block.straw_bed.break_leave", 1.0, 1.0);
@@ -216,7 +216,7 @@ impl Game {
         if state.block() == block::RESPAWN_ANCHOR.block()
             && let Some(charges) = state.get(CHARGES).and_then(|n| n.checked_sub(1))
         {
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             level.set_block(pos, state.with(CHARGES, charges).unwrap(), flags::DEFAULT);
             level.play_sound(
                 None,
@@ -253,9 +253,15 @@ impl Game {
             }
             match mob.type_id.name() {
                 nether::ZOMBIFIED => {
+                    let universal = self
+                        .world
+                        .game_rules()
+                        .get_bool("minecraft:universal_anger", false);
                     mob.goal_target == player.entity_id
-                        || nether::anger(mob)
-                            .is_some_and(|(target, _)| target == player.uuid.as_u128())
+                        || crate::entity::mob::anger(mob).is_some_and(|anger| {
+                            anger.target == Some(player.uuid.as_u128())
+                                || (anger.target.is_none() && universal)
+                        })
                 }
                 nether::HOGLIN | "minecraft:slime" | "minecraft:magma_cube" | "minecraft:ghast" => {
                     false
@@ -268,7 +274,7 @@ impl Game {
     fn start_sleep(&mut self, index: usize, head: BlockPos, bed: BlockState, straw: bool) {
         self.cancel_bow(index);
         self.close_open_container(index, false);
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         level.set_block(head, bed.with(OCCUPIED, true).unwrap(), flags::DEFAULT);
         let effects = level.effects;
         self.apply_effects(effects);
@@ -301,9 +307,9 @@ impl Game {
 
     fn send_sleep(&self, index: usize) {
         let player = &self.players[index];
-        self.broadcast_in(
-            self.dimension(),
-            &play::SetEntityData {
+        self.broadcast_player(
+            player.entity_id,
+            glowberry_protocol::encode(&play::SetEntityData {
                 entity_id: player.entity_id,
                 values: &[
                     (play::ENTITY_POSE, EntityData::Pose(player.pose())),
@@ -312,7 +318,7 @@ impl Game {
                         EntityData::OptionalBlockPos(player.sleep.bed),
                     ),
                 ],
-            },
+            }),
         );
     }
 
@@ -338,15 +344,29 @@ impl Game {
         let head = self.players[index].sleep.bed.take()?;
         let player = &self.players[index];
         let rotation = [player.yaw, player.pitch];
-        self.broadcast_in(
-            self.dimension(),
-            &play::Animate {
+        self.broadcast_player(
+            player.entity_id,
+            glowberry_protocol::encode(&play::Animate {
                 entity_id: player.entity_id,
                 action: play::EntityAnimation::WakeUp,
-            },
+            }),
         );
         self.send_sleep(index);
         self.free_bed(head, rotation)
+    }
+
+    /// The two-block exit search never reaches beyond neighbouring chunks.
+    /// The deferred file owns this view until admission or disconnect.
+    pub(super) fn sleeping_joins(&self) -> impl Iterator<Item = crate::world::View> {
+        let overworld = self.dimension() == Dimension::Overworld;
+        self.world
+            .deferred_players()
+            .filter(move |_| overworld)
+            .filter_map(Sleep::saved_bed)
+            .map(|head| crate::world::View {
+                center: crate::world::chunk::ChunkPos::of_block(head),
+                radius: 1,
+            })
     }
 
     /// A hard stop can leave a sleeper on disk. Wait for the bed and its
@@ -370,7 +390,11 @@ impl Game {
     }
 
     /// Find the exit while the bed still exists. Straw beds break on waking.
-    fn free_bed(&mut self, head: BlockPos, rotation: [f32; 2]) -> Option<([f64; 3], [f32; 2])> {
+    pub(super) fn free_bed(
+        &mut self,
+        head: BlockPos,
+        rotation: [f32; 2],
+    ) -> Option<([f64; 3], [f32; 2])> {
         let state = self.world.block(head);
         let facing = state
             .get(FACING)
@@ -380,7 +404,7 @@ impl Game {
             ([x, f64::from(head.y) + 1.1, z], rotation)
         });
         if state.get(OCCUPIED) == Some(true) {
-            let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+            let mut level = blocks!(self);
             if state.block() == block::STRAW_BED.block() {
                 level.set_block(head, block::AIR, flags::DEFAULT | flags::NO_DROPS);
                 level.play_sound(
@@ -476,10 +500,16 @@ impl Game {
         if deep == 0 || deep < self.needed_sleepers() {
             return;
         }
-        if self.world.game_rules().advance_time() {
-            let remaining = 24_000 - self.world.day_time().rem_euclid(24_000);
-            self.world.add_day_time(remaining);
-            self.broadcast_time();
+        if self.world.game_rules().advance_time()
+            && let Some(clock_id) = Dimension::Overworld.default_clock_id()
+        {
+            let current = self.world.clock(clock_id).total_ticks;
+            let remaining = 24_000 - current.rem_euclid(24_000);
+            self.world
+                .set_clock_ticks(clock_id, current.saturating_add(remaining));
+            // The wake packet pairs the new clock with the game time at tick start.
+            let start = self.world.game_time() - i64::from(!self.pace.is_still());
+            self.broadcast_clock_at(clock_id, start);
         }
         for index in 0..self.players.len() {
             if self.players[index].sleep.ticks >= DEEP_SLEEP {
@@ -490,6 +520,8 @@ impl Game {
         if self.world.game_rules().advance_weather() && self.world.is_raining() {
             self.world.set_weather(0, 0, false, false);
         }
+        // The morning's sky shows on the tick everyone wakes.
+        self.world.settle_sky();
     }
 }
 

@@ -2,7 +2,6 @@ use glowberry_data::tags;
 use std::sync::{Arc, OnceLock};
 
 use super::*;
-use crate::entity::saved::{read_uuid, uuid_words};
 use hostile::{Baby, Despawn, Hostile, Melee, PlayerTargeting};
 
 pub const ZOMBIFIED: &str = "minecraft:zombified_piglin";
@@ -19,7 +18,10 @@ pub(super) static ZOMBIFIED_PIGLIN: MobType = MobType {
     height: 1.95_f32 as f64,
     eye_height: 1.79_f32 as f64,
     speed: 0.23_f32 as f64,
-    navigation: &navigation::FARM_GROUND,
+    navigation: &navigation::Ground {
+        costs: navigation::Costs::USUAL.with(&[navigation::Surface::Lava], 8),
+        ..navigation::HEAVY_GROUND
+    },
     follow_range: 35.0,
     breeding: None,
     panic_speed: 0.0,
@@ -29,6 +31,7 @@ pub(super) static ZOMBIFIED_PIGLIN: MobType = MobType {
             search_interval: 5,
             unseen_updates: 150,
             disguise: None,
+            min_range: 0.,
         },
         despawn: Despawn::MONSTER,
         melee: Some(Melee {
@@ -40,7 +43,6 @@ pub(super) static ZOMBIFIED_PIGLIN: MobType = MobType {
         }),
         ranged: None,
         burns_in_daylight: false,
-        water_breathing: true,
         baby: Some(Baby {
             dimensions: [0.49_f32 as f64, 0.98_f32 as f64, 0.78_f32 as f64],
             speed_multiplier: 1.5,
@@ -55,13 +57,26 @@ pub(super) static ZOMBIFIED_PIGLIN: MobType = MobType {
     food: None,
     tempt_item: None,
     tracking_range: 128.0,
-    fall_damage: true,
     descent_scale: None,
     appearance: None,
     voice: None,
     initial_state: [0; 5],
-    sounds: &sounds!("zombified_piglin"),
+    sounds: &MobSounds {
+        step: "minecraft:entity.zombie.step",
+        ..sounds!("zombified_piglin")
+    },
     hooks: MobHooks {
+        raids_eggs: true,
+        breaks_doors: true,
+        neutral: Some(NeutralAnger {
+            on_clear: Some(|mob| {
+                mob.state[0] = 0;
+                mob.state[1] = 0;
+            }),
+            on_activate: Some(crate::game::Game::zombified_anger_activated),
+            alert_pack: Some(crate::game::Game::alert_zombified_neighbours),
+            ..NeutralAnger::DEFAULT
+        }),
         metadata: Some(|mob, values| values.push((16, EntityData::Bool(mob.age < 0)))),
         read_field: Some(|mob, key, value| match key {
             "IsBaby" => {
@@ -84,11 +99,7 @@ pub(super) static ZOMBIFIED_PIGLIN: MobType = MobType {
             nbt.insert("InWaterTime", -1_i32);
             nbt.insert("anger_end_time", -1_i64);
         }),
-        summoned: Some(|mob, nbt, _| {
-            if !nbt.contains("equipment") {
-                equip_zombified(mob);
-            }
-        }),
+        spawn_gear: Some(|mob, _| equip_zombified(mob)),
         generated: Some(|mob, _, _, random| {
             if random.next_f32() < 0.05 {
                 equip_spear(mob);
@@ -148,33 +159,6 @@ pub(crate) fn equip_mainhand(mob: &mut Mob, shared: &OnceLock<Arc<Compound>>, na
     }
 }
 
-pub fn anger(mob: &Mob) -> Option<(u128, i64)> {
-    let extra = mob.extra.as_ref()?;
-    Some((read_uuid(extra, "angry_at")?, extra.long("anger_end_time")?))
-}
-
-pub fn set_anger(mob: &mut Mob, target: u128, until: i64) {
-    let data = Arc::make_mut(mob.extra.get_or_insert_with(Default::default));
-    data.insert("angry_at", uuid_words(target));
-    data.insert("anger_end_time", until);
-}
-
-pub fn clear_anger(mob: &mut Mob) {
-    if let Some(extra) = &mut mob.extra {
-        let data = Arc::make_mut(extra);
-        data.remove("angry_at");
-        data.remove("anger_end_time");
-    }
-}
-
-pub fn renew_anger(mob: &mut Mob, until: i64) {
-    if let Some(extra) = &mut mob.extra
-        && let Some(Tag::Long(end)) = Arc::make_mut(extra).get_mut("anger_end_time")
-    {
-        *end = until;
-    }
-}
-
 pub const HOGLIN: &str = "minecraft:hoglin";
 pub const ZOGLIN: &str = "minecraft:zoglin";
 
@@ -189,6 +173,7 @@ const TUSKED_HOSTILE: Hostile = Hostile {
         search_interval: 5,
         unseen_updates: 30,
         disguise: None,
+        min_range: 0.,
     },
     despawn: Despawn::MONSTER,
     melee: Some(Melee {
@@ -200,7 +185,6 @@ const TUSKED_HOSTILE: Hostile = Hostile {
     }),
     ranged: None,
     burns_in_daylight: false,
-    water_breathing: false,
     baby: Some(TUSKED_BABY),
     armour: 0.0,
     experience: 5,
@@ -218,7 +202,10 @@ pub(super) const HOGLIN_TYPE: MobType = MobType {
     height: 1.4_f32 as f64,
     eye_height: (1.4_f32 * 0.85) as f64,
     speed: 0.3_f32 as f64,
-    navigation: &navigation::FARM_GROUND,
+    navigation: &navigation::Ground {
+        costs: navigation::Costs::TIMID,
+        ..navigation::HEAVY_GROUND
+    },
     follow_range: 16.0,
     panic_speed: 0.0,
     tempt_speed: 0.0,
@@ -246,18 +233,28 @@ pub(super) const HOGLIN_TYPE: MobType = MobType {
     food: Some(tags::item::HOGLIN_FOOD),
     tempt_item: None,
     tracking_range: 128.0,
-    fall_damage: true,
     descent_scale: None,
     appearance: None,
     voice: None,
     initial_state: [0; 5],
-    sounds: &sounds!("hoglin"),
+    sounds: &MobSounds {
+        noises: |_| &Noises {
+            small_fall: Noises::NEUTRAL.small_fall,
+            big_fall: Noises::NEUTRAL.big_fall,
+            ..Noises::HOSTILE
+        },
+        ..sounds!("hoglin")
+    },
     hooks: MobHooks {
+        comfort: Some(Comfort::Anywhere),
+        social: true,
+        sound: Some(company::hoglin_sound),
         knockback_resistance: 0.6_f32 as f64,
         metadata: Some(|mob, values| {
             values.extend([
                 (16, EntityData::Bool(mob.age < 0)),
-                (17, EntityData::Bool(immune_to_conversion(mob))),
+                (17, EntityData::Bool(mob.flags.age_locked())),
+                (18, EntityData::Bool(immune_to_conversion(mob))),
             ]);
         }),
         read_field: Some(|mob, key, value| match key {
@@ -282,12 +279,15 @@ pub(super) const HOGLIN_TYPE: MobType = MobType {
 
 pub(super) static ZOGLIN_TYPE: MobType = MobType {
     translation: "entity.minecraft.zoglin",
+    navigation: &navigation::HEAVY_GROUND,
     breeding: None,
     hostile: Some(TUSKED_HOSTILE),
     natural_spawn: None,
     food: None,
     sounds: &sounds!("zoglin"),
     hooks: MobHooks {
+        attack: Some(AttackGoal::TuskedHunt),
+        lit_spawner: true,
         knockback_resistance: 0.6_f32 as f64,
         metadata: Some(|mob, values| values.push((16, EntityData::Bool(mob.age < 0)))),
         read_field: Some(read_baby),
@@ -356,6 +356,7 @@ pub(super) const PIGLIN_HOSTILE: Hostile = Hostile {
         search_interval: 3,
         unseen_updates: 30,
         disguise: Some("minecraft:piglin_head"),
+        min_range: 0.,
     },
     despawn: Despawn {
         in_peaceful: false,
@@ -383,7 +384,6 @@ pub(super) const PIGLIN_HOSTILE: Hostile = Hostile {
         sound: "minecraft:item.crossbow.shoot",
     }),
     burns_in_daylight: false,
-    water_breathing: false,
     baby: Some(Baby {
         dimensions: [0.49_f32 as f64, 0.98_f32 as f64, 0.78_f32 as f64],
         speed_multiplier: 1.0 + 0.2_f32 as f64,
@@ -405,7 +405,10 @@ pub(super) const PIGLIN_TYPE: MobType = MobType {
     height: 1.95_f32 as f64,
     eye_height: 1.79_f32 as f64,
     speed: 0.35_f32 as f64,
-    navigation: &navigation::FARM_GROUND,
+    navigation: &navigation::Ground {
+        costs: navigation::Costs::TIMID,
+        ..navigation::HEAVY_GROUND
+    },
     follow_range: 16.0,
     panic_speed: 0.0,
     tempt_speed: 0.0,
@@ -417,18 +420,22 @@ pub(super) const PIGLIN_TYPE: MobType = MobType {
     food: None,
     tempt_item: None,
     tracking_range: 128.0,
-    fall_damage: true,
     descent_scale: None,
     appearance: None,
     voice: None,
     initial_state: [0; 5],
     sounds: &sounds!("piglin"),
     hooks: MobHooks {
+        pockets: 8,
+        social: true,
+        sound: Some(company::piglin_sound),
+        can_target_player: Some(crate::game::mobs::nether::piglin_may_target),
         metadata: Some(|mob, values| {
             values.extend([
                 (16, EntityData::Bool(immune_to_conversion(mob))),
                 (17, EntityData::Bool(mob.age < 0)),
                 (18, EntityData::Bool(mob.state[3] != 0)),
+                (19, EntityData::Bool(company::dances(mob))),
             ]);
         }),
         read_field: Some(|mob, key, value| match key {
@@ -445,9 +452,11 @@ pub(super) const PIGLIN_TYPE: MobType = MobType {
             nbt.insert("Inventory", Vec::<Tag>::new());
         }),
         picks_up_loot: true,
+        equipment_pickup: EquipmentPickup::Piglin,
+        preferred_weapons: Some(tags::item::PIGLIN_PREFERRED_WEAPONS),
         generated: Some(generated_piglin),
-        summoned: Some(|mob, nbt, rng| {
-            if mob.age >= 0 && !nbt.contains("equipment") {
+        spawn_gear: Some(|mob, rng| {
+            if mob.age >= 0 {
                 equip_piglin(mob, rng.below(2) == 0);
             }
         }),
@@ -512,7 +521,12 @@ fn compound_child<'a>(parent: &'a mut Compound, name: &str) -> &'a mut Compound 
     parent.compound_mut(name).unwrap()
 }
 
-pub fn remember(mob: &mut Mob, name: &str, value: impl Into<Tag>, ttl: Option<i64>) {
+pub fn remember<'a>(
+    mob: &'a mut Mob,
+    name: &str,
+    value: impl Into<Tag>,
+    ttl: Option<i64>,
+) -> &'a mut Compound {
     let extra = Arc::make_mut(mob.extra.get_or_insert_with(Default::default));
     let brain = compound_child(extra, "Brain");
     let memories = compound_child(brain, "memories");
@@ -521,6 +535,7 @@ pub fn remember(mob: &mut Mob, name: &str, value: impl Into<Tag>, ttl: Option<i6
         entry.insert("ttl", ttl);
     }
     memories.insert(name, entry);
+    memories.compound_mut(name).unwrap()
 }
 
 pub fn tick_memory(mob: &mut Mob, name: &str) -> bool {
@@ -624,17 +639,17 @@ pub(super) static BRUTE_TYPE: MobType = MobType {
     natural_spawn: None,
     sounds: &sounds!("piglin_brute"),
     hooks: MobHooks {
+        lit_spawner: true,
         metadata: Some(|mob, values| {
             values.push((16, EntityData::Bool(immune_to_conversion(mob))))
         }),
+        social: true,
+        sound: Some(company::brute_sound),
         read_field: Some(read_conversion),
         write_fields: Some(write_conversion),
         picks_up_loot: true,
-        summoned: Some(|mob, nbt, _| {
-            if !nbt.contains("equipment") {
-                equip_brute(mob);
-            }
-        }),
+        equipment_pickup: EquipmentPickup::None,
+        spawn_gear: Some(|mob, _| equip_brute(mob)),
         ..MobHooks::DEFAULT
     },
     ..PIGLIN_TYPE

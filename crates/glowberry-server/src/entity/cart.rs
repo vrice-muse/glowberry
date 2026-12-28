@@ -3,7 +3,10 @@ use glowberry_data::Aabb;
 use glowberry_nbt::Compound;
 use glowberry_protocol::packets::play::CartStep;
 
-use super::riding::{Cargo, MotionSync};
+use super::{
+    current::Soaked,
+    riding::{Cargo, MotionSync, Stride},
+};
 use crate::block_entity::StorageKind;
 
 mod travel;
@@ -78,10 +81,15 @@ pub struct Cart {
     pub command_delay: u8,
     pub flipped: bool,
     pub first: bool,
+    pub soaked: Soaked,
+    pub stride: Stride,
     pub age: u32,
     pub sync: MotionSync,
     pub steps: Vec<CartStep>,
 }
+
+/// The ticks between a cart's commands, and before the first.
+pub const COMMAND_DELAY: u8 = 4;
 
 impl Cart {
     pub fn new(kind: Kind, uuid: u128, pos: [f64; 3]) -> Self {
@@ -105,9 +113,13 @@ impl Cart {
             hurt: 0.,
             hurt_ticks: 0,
             hurt_reversed: false,
-            command_delay: 4,
+            command_delay: COMMAND_DELAY,
             flipped: false,
             first: true,
+            // One set down in water makes no splash, but one that comes from a
+            // save or a command does.
+            soaked: Soaked::WET,
+            stride: Stride::default(),
             age: 0,
             sync: MotionSync {
                 base: pos,

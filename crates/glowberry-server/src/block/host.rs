@@ -4,11 +4,16 @@ use crate::{
         BlockEntityData, StorageKind,
         furnace::{Furnace, FurnaceKind},
     },
-    container::resolve_chest_pair,
+    container::{is_chest_blocked_by, resolve_chest_pair},
+    entity::{
+        Entities, intersects,
+        mob::vanilla::companions::{self, Companion},
+    },
     world::World,
 };
 use engine::{
     BlockEntities, Host, Policy, Sky,
+    vanilla::command::CommandSwitch,
     vanilla::redstone::{Fill, held},
 };
 use glowberry_block_updates::MovingBlock;
@@ -62,16 +67,17 @@ impl Blocks<World> for World {
     }
 
     fn set_block(&mut self, pos: BlockPos, state: BlockState) -> Option<BlockState> {
-        self.replace_block(pos, state, &mut Vec::new())
+        self.replace_block(pos, state, false, &mut Vec::new())
     }
 
     fn replace_block(
         &mut self,
         pos: BlockPos,
         state: BlockState,
+        quiet: bool,
         effects: &mut Vec<Effect>,
     ) -> Option<BlockState> {
-        let old = self.set_block_with_drops(pos, state, |stack| {
+        let old = self.set_block_with_drops(pos, state, quiet, |stack| {
             effects.push(Effect::DropItem { pos, stack })
         })?;
         if old.block() != state.block()
@@ -144,6 +150,52 @@ impl BlockEntities for World {
     fn set_comparator(&mut self, pos: BlockPos, signal: u8) {
         self.set_block_entity(pos, BlockEntityData::Comparator(signal));
     }
+    fn head_sound(&self, pos: BlockPos) -> Option<&str> {
+        let nbt = self.block_entity(pos)?.data.metadata()?;
+        nbt.str("note_block_sound")
+            .filter(|name| glowberry_protocol::codec::valid_identifier(name))
+    }
+    fn command_switch(&self, pos: BlockPos) -> Option<CommandSwitch> {
+        Some(self.command_block(pos)?.switch())
+    }
+    fn set_command_switch(&mut self, pos: BlockPos, switch: CommandSwitch) {
+        if let Some(block) = self.command_block_mut(pos) {
+            block.powered = switch.powered;
+            block.auto = switch.auto;
+            block.met = switch.met;
+            block.orders.successes = switch.successes;
+        }
+    }
+    fn power_latch(&self, pos: BlockPos) -> Option<bool> {
+        Some(self.structure_block(pos)?.powered)
+    }
+    fn set_power_latch(&mut self, pos: BlockPos, powered: bool) {
+        if let Some(block) = self.structure_block_mut(pos) {
+            block.powered = powered;
+        }
+    }
+    fn test_block(
+        &self,
+        pos: BlockPos,
+    ) -> Option<(glowberry_data::property::TestBlockAction, bool)> {
+        let BlockEntityData::Test(block) = &self.block_entity(pos)?.data else {
+            return None;
+        };
+        Some((block.mode, block.powered))
+    }
+    fn set_test_power(&mut self, pos: BlockPos, powered: bool) {
+        if let Some(entity) = self.block_entity_mut(pos)
+            && let BlockEntityData::Test(block) = &mut entity.data
+        {
+            block.powered = powered;
+            if powered && block.mode == glowberry_data::property::TestBlockAction::Log {
+                tracing::info!("Test log (at {pos:?}): {:?}", block.message);
+            }
+        }
+    }
+    fn restart_spring(&mut self, pos: BlockPos) {
+        self.restart_spring_clock(pos);
+    }
     fn viewers(&self, pos: BlockPos) -> u8 {
         self.open_inventories.viewers(pos).min(255) as u8
     }
@@ -161,8 +213,26 @@ impl BlockEntities for World {
     fn remove_moving(&mut self, pos: BlockPos) {
         self.remove_block_entity(pos);
     }
-    fn inventory_signal(&self, pos: BlockPos, state: BlockState) -> u8 {
+    fn inventory_signal(
+        &self,
+        pos: BlockPos,
+        state: BlockState,
+        entities: Option<&crate::game::Present<'_>>,
+    ) -> u8 {
         let world = self;
+        if state
+            .get(glowberry_data::property::SCULK_SENSOR_PHASE)
+            .is_some()
+        {
+            return match self.block_entity(pos).map(|entity| &entity.data) {
+                Some(BlockEntityData::Sensor(sensor))
+                    if state.get(glowberry_data::property::POWER) != Some(0) =>
+                {
+                    sensor.last
+                }
+                _ => 0,
+            };
+        }
         if state.block() == glowberry_data::block::CRAFTER.block() {
             let Some(storage) = world
                 .block_entity(pos)
@@ -195,16 +265,56 @@ impl BlockEntities for World {
                 fill.add([], slots);
             }
         };
-        // Both halves of a double chest count.
-        let (first, second) = resolve_chest_pair(pos, |at| self.block(at));
-        add(first);
-        if let Some(second) = second {
-            add(second);
+        if state.get(glowberry_data::property::CHEST_TYPE).is_some() {
+            let (first, second) = resolve_chest_pair(pos, |at| self.block(at));
+            for half in std::iter::once(first).chain(second) {
+                let above = relative(half, Direction::Up);
+                if is_chest_blocked_by(self.block(above))
+                    || entities.is_some_and(|view| sitting_cat(view.entities, above))
+                {
+                    return 0;
+                }
+                add(half);
+            }
+        } else {
+            add(pos);
         }
         fill.signal()
     }
 }
+
+fn sitting_cat(entities: &Entities, above: BlockPos) -> bool {
+    let min = [above.x, above.y, above.z].map(f64::from);
+    let area = glowberry_data::Aabb {
+        min,
+        max: min.map(|v| v + 1.),
+    };
+    let mut found = false;
+    entities.visit_sections(&area, |slot| {
+        if !found && slot.is_mob() {
+            let mob = entities.mob(slot);
+            found = mob.ty.hooks.companion() == Some(Companion::Cat)
+                && companions::sitting(mob)
+                && intersects(&area, &mob.bbox());
+        }
+    });
+    found
+}
+
 impl Host for World {
+    fn block_event_source(
+        &mut self,
+        rules: &Rules,
+        pos: BlockPos,
+        event: u16,
+        state: Option<BlockState>,
+    ) {
+        let at = crate::world::vibrations::centre(pos);
+        match state {
+            Some(_) => self.game_event(rules, event, at, false, state),
+            None => self.caused_event(rules, event, at, false, Default::default()),
+        }
+    }
     type Entities<'a> = crate::game::Present<'a>;
     type Rules = Rules;
     type Random = crate::rng::Rng;
@@ -286,23 +396,26 @@ impl Policy for World {
             dispenser::fire(level, pos, state);
         }
     }
-    fn piston_drop(&self, pos: BlockPos, state: BlockState) -> Option<Effect> {
-        let Some(storage) = self
-            .block_entity(pos)
-            .and_then(|be| be.as_storage())
-            .filter(|s| s.kind == StorageKind::ShulkerBox)
-        else {
-            return Some(Effect::Drops { pos, state });
+    fn piston_drop(level: &mut BlockWorld<'_>, pos: BlockPos, state: BlockState) {
+        let Some(world) = level.world() else {
+            level.effects.push(Effect::Drops { pos, state });
+            return;
         };
-        self.game_rules()
-            .get_bool("minecraft:block_drops", true)
-            .then(|| {
-                let item =
-                    glowberry_protocol::item::ItemStack::new(state.block().as_item(), 1, None);
-                Effect::DropItem {
-                    pos,
-                    stack: storage.pack_shulker(item),
+        match world.block_entity(pos).map(|be| &be.data) {
+            Some(BlockEntityData::Display(d))
+                if matches!(d.contents, crate::block_entity::display::Contents::Pot(..)) =>
+            {
+                crate::loot::shed(level, pos, state);
+            }
+            Some(BlockEntityData::Storage(storage)) if storage.kind == StorageKind::ShulkerBox => {
+                if world.game_rules().get_bool("minecraft:block_drops", true) {
+                    let item =
+                        glowberry_protocol::item::ItemStack::new(state.block().as_item(), 1, None);
+                    let stack = storage.pack_shulker(item);
+                    level.effects.push(Effect::DropItem { pos, stack });
                 }
-            })
+            }
+            _ => level.effects.push(Effect::Drops { pos, state }),
+        }
     }
 }

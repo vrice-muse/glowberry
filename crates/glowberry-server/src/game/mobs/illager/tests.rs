@@ -183,8 +183,12 @@ fn illagers_replay_vanilla() {
             let mob = game.entities.mob(evoker);
             let mut values = crate::entity::mob::Metadata::new();
             (mob.ty.hooks.metadata.unwrap())(mob, &mut values);
-            let [(17, play::EntityData::Byte(id))] = values.as_slice() else {
-                panic!("missing spell metadata")
+            let [
+                (16, play::EntityData::Bool(false)),
+                (17, play::EntityData::Byte(id)),
+            ] = values.as_slice()
+            else {
+                panic!("expected the idle celebration flag and spell metadata")
             };
             assert_eq!(
                 *id,
@@ -513,7 +517,7 @@ fn illager_encounters_replay_vanilla() {
                 assert_eq!(summoned.bool("CanJoinRaid"), Some(true));
                 let mut witch = Mob::new(test_type(storm::WITCH), 42, pos);
                 witch.set_generated(
-                    0,
+                    &glowberry_data::spawns::Spot::of(0),
                     0,
                     Difficulty::Normal,
                     &mut glowberry_features::random::FeatureRandom::new(42),

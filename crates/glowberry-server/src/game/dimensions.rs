@@ -26,7 +26,7 @@ use super::{ChunkSender, ConnId, Game, Player, entity_chunks::EntityChunkState, 
 use crate::{
     block::Changes,
     entity::{Entities, mob::navigation::SearchScratch},
-    world::{Dimension, View, World, chunk::ChunkPos},
+    world::{Dimension, View, World, chunk::ChunkPos, vibrations::Cause},
 };
 
 /// Ticks a dimension stays open with no players and no chunks: half a
@@ -36,31 +36,37 @@ const CLOSE_AFTER_TICKS: u64 = 600;
 
 /// A dimension the game thread isn't working in at the moment.
 pub(super) struct Parked {
-    world: World,
-    players: Vec<Player>,
-    entities: Entities,
+    pub(super) world: World,
+    pub(super) players: Vec<Player>,
+    pub(super) entities: Entities,
     entity_chunks: HashMap<ChunkPos, EntityChunkState>,
     changes: Changes,
     bolts: Vec<super::lightning::Bolt>,
     pathfinder: SearchScratch,
-    views_changed: bool,
+    pub(super) views_changed: bool,
+    pub(super) retire_view: bool,
     /// The tick it was last seen with a player or a chunk.
     last_used: u64,
 }
 
 impl Game {
-    #[cfg(feature = "embedded")]
+    #[cfg(any(test, feature = "embedded"))]
     pub(super) fn has_worldgen_loans(&self) -> bool {
         self.world.has_worldgen_loans() || self.parked.iter().any(|p| p.world.has_worldgen_loans())
     }
 
-    #[cfg(feature = "embedded")]
     pub(super) fn open_worlds(&mut self) -> impl Iterator<Item = &mut World> {
         std::iter::once(&mut self.world).chain(self.parked.iter_mut().map(|p| &mut p.world))
     }
 
     pub(super) fn dimension(&self) -> Dimension {
         self.world.dimension()
+    }
+
+    /// Whether a save still has chunks to copy in any dimension.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn is_saving(&self) -> bool {
+        self.world.is_saving() || self.parked.iter().any(|p| p.world.is_saving())
     }
 
     pub(super) fn is_open(&self, dimension: Dimension) -> bool {
@@ -87,20 +93,23 @@ impl Game {
                 }
                 let world = self.world.open_dimension(dimension);
                 world.difficulty_changed(self.world.difficulty());
+                let update_limit = self.shared.config.max_chained_neighbour_updates;
                 self.parked.push(Parked {
                     entities: Entities::new(world.mob_registry()),
                     world,
                     players: Vec::new(),
                     entity_chunks: HashMap::new(),
-                    changes: Changes::default(),
+                    changes: Changes::with_update_limit(update_limit),
                     bolts: Vec::new(),
                     pathfinder: SearchScratch::default(),
                     views_changed: false,
+                    retire_view: false,
                     last_used: self.ticks,
                 });
                 self.parked.len() - 1
             });
         let parked = &mut self.parked[index];
+        parked.world.blame(self.world.blame(Cause::default()));
         self.world.hand_over(&mut parked.world);
         std::mem::swap(&mut self.world, &mut parked.world);
         std::mem::swap(&mut self.players, &mut parked.players);
@@ -110,6 +119,18 @@ impl Game {
         std::mem::swap(&mut self.bolts, &mut parked.bolts);
         std::mem::swap(&mut self.pathfinder, &mut parked.pathfinder);
         std::mem::swap(&mut self.views_changed, &mut parked.views_changed);
+        std::mem::swap(&mut self.retire_view, &mut parked.retire_view);
+    }
+
+    /// Forced chunks tick from the start, without a player to open their
+    /// dimension.
+    pub(super) fn open_forced_dimensions(&mut self) {
+        for dimension in [Dimension::Nether, Dimension::End] {
+            if dimension.is_available() && self.world.has_forced_chunks(dimension) {
+                self.enter(dimension);
+                self.enter(Dimension::Overworld);
+            }
+        }
     }
 
     /// Enters the dimension a connection's player is in and returns their
@@ -186,6 +207,24 @@ impl Game {
         self.all_players().count()
     }
 
+    /// Tells the network side who is playing.
+    pub(super) fn publish_players(&self) {
+        let online = &self.shared.online;
+        online.store(self.online(), std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let listed = self.all_players().map(|p| {
+                let listed = p.client.listed;
+                listed.then(|| (p.uuid, p.name.as_str().into()))
+            });
+            *self
+                .shared
+                .listed
+                .write()
+                .expect("player list lock poisoned") = listed.collect();
+        }
+    }
+
     /// Sends a packet to the players in one dimension.
     pub(super) fn broadcast_in<P: Clientbound>(&self, dimension: Dimension, packet: &P) {
         let players = if self.dimension() == dimension {
@@ -248,10 +287,14 @@ impl Game {
         }
     }
 
-    /// Closes the dimensions, other than the overworld, that have been
-    /// empty for a while: an empty dimension should cost nothing. Their
-    /// last writes finish on a thread of their own.
     pub(super) fn close_idle_dimensions(&mut self) {
+        self.close_dimensions_empty_for(CLOSE_AFTER_TICKS);
+    }
+
+    /// Closes the dimensions, other than the overworld, that have been
+    /// empty for `wait` ticks: an empty dimension should cost nothing. Their
+    /// last writes finish on a thread of their own.
+    pub(super) fn close_dimensions_empty_for(&mut self, wait: u64) {
         #[cfg(not(target_arch = "wasm32"))]
         self.closing.retain(|(_, thread)| !thread.is_finished());
         let ticks = self.ticks;
@@ -259,20 +302,28 @@ impl Game {
         while index < self.parked.len() {
             let parked = &mut self.parked[index];
             let dimension = parked.world.dimension();
-            if !parked.players.is_empty()
+            let in_use = !parked.players.is_empty()
                 || !parked.world.is_idle()
                 || !parked.entities.is_empty()
+                // Removals to write, or copies that have to wait for another
+                // dimension's write.
+                || !parked.entity_chunks.is_empty()
+                || !parked.world.homes().is_settled()
                 || dimension == Dimension::Overworld
-            {
+                || self.later.iter().any(|command| command.is_in(dimension));
+            if in_use {
                 parked.last_used = ticks;
             }
-            if ticks - parked.last_used < CLOSE_AFTER_TICKS {
+            if in_use || ticks - parked.last_used < wait {
                 index += 1;
                 continue;
             }
             let parked = self.parked.swap_remove(index);
+            // No more ticks here to discard unloaded traders. Their saved
+            // offers can resume without spending a roll in the meantime.
+            self.trade_draws.retain(|draw| draw.dimension != dimension);
             info!(dimension = dimension.id(), "closing an empty dimension");
-            #[cfg(feature = "embedded")]
+            #[cfg(any(test, feature = "embedded"))]
             if parked.world.is_embedded() {
                 parked.world.shutdown();
                 continue;
@@ -314,6 +365,7 @@ impl Game {
                 for index in 0..self.players.len() {
                     self.wake_without_progress(index);
                     self.return_menu_items(index);
+                    self.settle_now(index);
                 }
                 self.flush_scores();
                 self.save_players();
@@ -328,6 +380,9 @@ impl Game {
             }
         }
         self.enter(Dimension::Overworld);
+        self.entities_saved();
+        self.flush_dimensions();
+        self.drop_left_copies();
         for parked in self.parked.drain(..) {
             parked.world.shutdown();
         }
@@ -351,6 +406,44 @@ impl Game {
         keep_velocity: bool,
     ) -> usize {
         let from = self.dimension();
+        let index =
+            self.transfer_player(index, dimension, position, rotation.into(), keep_velocity);
+        self.transfer_observers(from);
+        index
+    }
+
+    /// After a player or passenger tree crosses, move their viewers to
+    /// the destination and put each viewer back on their own camera.
+    pub(super) fn transfer_observers(&mut self, from: Dimension) {
+        let to = self.dimension();
+        let Some(source) = self.parked.iter().find(|d| d.world.dimension() == from) else {
+            return;
+        };
+        let observers: smallvec::SmallVec<[_; 2]> = source
+            .players
+            .iter()
+            .filter_map(|p| Some((p.conn, self.camera_pose(p.camera?)?)))
+            .collect();
+        for (conn, (pos, rot)) in observers {
+            self.enter(from);
+            if let Some(viewer) = self.players.iter().position(|p| p.conn == conn) {
+                let viewer = self.transfer_player(viewer, to, pos, Some(rot), false);
+                self.restore_camera(viewer);
+            } else {
+                self.enter(to);
+            }
+        }
+    }
+
+    fn transfer_player(
+        &mut self,
+        index: usize,
+        dimension: Dimension,
+        position: [f64; 3],
+        rotation: Option<[f32; 2]>,
+        keep_velocity: bool,
+    ) -> usize {
+        let from = self.dimension();
         let origin = self.players[index].position;
         let mut player = self.take_player(index, dimension);
         player.credits_pending = false;
@@ -371,23 +464,22 @@ impl Game {
         // The client starts its world afresh: no chunks, no entities.
         player.tracking.clear();
         player.remove_untracked_bars();
-        player.chunks = ChunkSender::new();
         player.digging = survival::Digging::default();
         player.position = position;
         player.wind_origin = None;
         player.last_tick_position = position;
         if !keep_velocity {
-            player.motion = Default::default();
+            player.motion.reset_for_respawn();
             player.known_movement = [0.0; 3];
         }
         player.moved = false;
-        player.on_ground = false;
+        player.stream = None;
         let mut flags = if keep_velocity {
             play::PlayerPosition::KEEP_VELOCITY
         } else {
             0
         };
-        let angles = if let Some(rotation) = rotation.into() {
+        let angles = if let Some(rotation) = rotation {
             [player.yaw, player.pitch] = rotation;
             rotation
         } else {
@@ -407,7 +499,7 @@ impl Game {
             x: center.x,
             z: center.z,
         });
-        player.chunks.update(player.view);
+        player.chunks = ChunkSender::new(player.view);
         let Player { inventory, out, .. } = &mut player;
         inventory.send_all(&mut Player::sink(out));
         player.send(&glowberry_protocol::packets::inventory::SetHeldSlot(
@@ -416,7 +508,6 @@ impl Game {
         player.sent_vitals = None;
         player.sync_experience();
 
-        self.pair_with_others(&player);
         let index = self.add_player(player);
         self.dimension_criteria(index, from, origin);
         index
@@ -438,6 +529,7 @@ impl Game {
         self.forget_waypoints(index);
         self.release_leads(self.players[index].entity_id);
         self.cut_line(index);
+        self.unpair_player(index);
         let player = self.players.remove(index);
         self.world
             .sign_editors
@@ -460,10 +552,8 @@ impl Game {
         self.cancel_bow(index);
         self.dismount(index);
         self.players[index].waiting_chest = None;
+        self.players[index].camera = None;
         let player = self.remove_player(index, was_sleeping);
-        // Those left behind see the player go.
-        let gone = encode(&play::RemoveEntities(&[player.entity_id]));
-        self.players.iter().for_each(|p| p.send_bytes(gone.clone()));
         self.enter(dimension);
         player
     }
@@ -487,6 +577,7 @@ impl Game {
 
     /// What a player is told of a dimension as they arrive in it.
     pub(super) fn send_level_info(&self, player: &Player) {
+        player.send_post_effects();
         player.send(&self.world.border().packet);
         self.send_time(player);
         let spawn = self.world.spawn();
@@ -501,35 +592,210 @@ impl Game {
             kind: play::GameEventKind::LevelChunksLoadStart,
             param: 0.0,
         });
+        self.pace.send(player);
     }
 
-    /// Shows an arriving player and the players already in the dimension
-    /// to each other.
-    pub(super) fn pair_with_others(&self, player: &Player) {
-        let spawn = encode(&player.add_entity(self.player_entity_type));
-        let data = player.pairing_data();
-        for other in self
-            .players
-            .iter()
-            .filter(|p| p.conn != player.conn && !p.credits_pending)
-        {
-            other.send_bytes(spawn.clone());
-            if let Some(data) = &data {
-                other.send_bytes(data.clone());
-            }
-            other.send(&play::SetEquipment {
-                entity_id: player.entity_id,
-                slots: &player.equipment(),
-            });
-            player.send(&other.add_entity(self.player_entity_type));
-            player.send(&play::SetEquipment {
-                entity_id: other.entity_id,
-                slots: &other.equipment(),
-            });
-            if let Some(data) = other.pairing_data() {
-                player.send_bytes(data);
+    /// Entity state belongs to the player and observers who have their spawn.
+    pub(super) fn broadcast_player(&self, id: i32, body: bytes::Bytes) {
+        for viewer in &self.players {
+            if viewer.entity_id == id || viewer.peers.contains(&id) {
+                viewer.send_bytes(body.clone());
             }
         }
+    }
+
+    /// The connection still owns the death screen and can respawn.
+    pub(super) fn remove_body(&mut self, index: usize) {
+        let entity_id = self.players[index].entity_id;
+        let puff = encode(&play::EntityEvent {
+            entity_id,
+            event: 60,
+        });
+        for viewer in &self.players {
+            if viewer.peers.contains(&entity_id) {
+                viewer.send_bytes(puff.clone());
+            }
+        }
+        self.unpair_player(index);
+        let player = &mut self.players[index];
+        if !player.tracking.is_empty() {
+            let gone: Vec<_> = player.tracking.drain().collect();
+            player.send(&play::RemoveEntities(&gone));
+            player.remove_untracked_bars();
+        }
+    }
+
+    pub(super) fn unpair_player(&mut self, index: usize) {
+        let id = self.players[index].entity_id;
+        let player = &mut self.players[index];
+        if (player.credits_pending || player.body_gone()) && !player.peers.is_empty() {
+            player.send(&play::RemoveEntities(
+                &player.peers.iter().copied().collect::<Vec<_>>(),
+            ));
+        }
+        player.peers.clear();
+        player.stream = None;
+        player.chunks.peer_view = None;
+        let mut gone = None;
+        for viewer in &mut self.players {
+            viewer.chunks.peer_view = None;
+            viewer.forget_peer(&self.entities, id, &mut gone);
+        }
+    }
+
+    /// Check both directions even when nobody moved. Chunk delivery, a view
+    /// change or room in the outbound queue can reveal a stationary player.
+    pub(super) fn sync_peers(&mut self) {
+        let percentage = self.shared.config.entity_broadcast_range.get();
+        // One changed player can reveal a stationary peer in either direction.
+        // With stable views only movement and periodic corrections need a scan.
+        let mut refresh = false;
+        let count = self.players.len();
+        let mut all_paired = count > 1;
+        let mut range = super::items::broadcast_range(super::items::PLAYER_RANGE, percentage);
+        let (mut min_x, mut min_z) = (f64::INFINITY, f64::INFINITY);
+        let (mut max_x, mut max_z) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+        for player in &mut self.players {
+            if player.credits_pending {
+                all_paired = false;
+                continue;
+            }
+            let [x, _, z] = player.position;
+            let view = ([x, z], player.view.radius, percentage);
+            let previous = player.chunks.peer_view.replace(view);
+            refresh |= previous != Some(view);
+            if all_paired {
+                all_paired = player.peers.len() + 1 == count
+                    && previous.is_some_and(|([px, pz], _, _)| {
+                        ChunkPos::containing(px, pz) == ChunkPos::containing(x, z)
+                    });
+                range = range.min(f64::from(player.view.radius * 16));
+                min_x = min_x.min(x);
+                min_z = min_z.min(z);
+                max_x = max_x.max(x);
+                max_z = max_z.max(z);
+            }
+        }
+        // A change to sent chunks invalidates peer_view. If everyone stayed
+        // in their chunk, only distance can break an existing pairing. The
+        // diagonal bounds every pair, even when the corners are unoccupied.
+        let together =
+            all_paired && (max_x - min_x).powi(2) + (max_z - min_z).powi(2) <= range.powi(2);
+        for i in 0..self.players.len() {
+            let (before, rest) = self.players.split_at_mut(i);
+            let (player, after) = rest.split_first_mut().unwrap();
+            if player.credits_pending || player.body_gone() {
+                continue;
+            }
+            if together || !refresh {
+                if player.stream.is_some() {
+                    for packet in player.peer_updates().into_iter().flatten() {
+                        for viewer in before.iter().chain(after.iter()) {
+                            if together || viewer.peers.contains(&player.entity_id) {
+                                viewer.send_bytes(packet.clone());
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let id = player.entity_id;
+            let [x, _, z] = player.position;
+            let chunk = ChunkPos::containing(x, z);
+            let base = player
+                .stream
+                .as_ref()
+                .map_or(player.position, |s| s.spawn_position(player.position));
+            let mut updates = None;
+            let mut pairing = None;
+            let mut gone = None;
+            for viewer in before.iter_mut().chain(after) {
+                if viewer.credits_pending || viewer.body_gone() {
+                    continue;
+                }
+                if !super::items::in_range(
+                    viewer,
+                    player.position,
+                    super::items::PLAYER_RANGE,
+                    percentage,
+                ) || !viewer.chunks.sent.contains(&chunk)
+                {
+                    viewer.forget_peer(&self.entities, id, &mut gone);
+                    continue;
+                }
+                if !viewer.peers.contains(&id) {
+                    if !viewer.out.can_send_bulk() {
+                        viewer.chunks.peer_view = None;
+                        continue;
+                    }
+                    let packets = pairing.get_or_insert_with(|| {
+                        player.pairing_packets(self.player_entity_type, base)
+                    });
+                    viewer.peers.insert(id);
+                    for packet in packets {
+                        viewer.send_bytes(packet.clone());
+                    }
+                    super::leads::pair_links(&self.entities, viewer, id);
+                    if viewer.camera == Some(id) {
+                        viewer.send(&play::SetCamera(id));
+                    }
+                }
+                let packets = updates.get_or_insert_with(|| {
+                    if player.stream.is_none() {
+                        player.start_stream();
+                        [None, None, None]
+                    } else {
+                        player.peer_updates()
+                    }
+                });
+                for packet in packets.iter().flatten() {
+                    viewer.send_bytes(packet.clone());
+                }
+            }
+            if updates.is_none() {
+                player.stream = None;
+            }
+        }
+    }
+}
+
+impl Player {
+    pub(super) fn body_gone(&self) -> bool {
+        self.death_ticks == 20
+    }
+
+    fn forget_peer(&mut self, entities: &Entities, id: i32, gone: &mut Option<bytes::Bytes>) {
+        if self.peers.remove(&id) {
+            super::leads::pair_links(entities, self, id);
+            self.send_bytes(
+                gone.get_or_insert_with(|| encode(&play::RemoveEntities(&[id])))
+                    .clone(),
+            );
+        }
+    }
+
+    fn pairing_packets(&self, kind: i32, position: [f64; 3]) -> Vec<bytes::Bytes> {
+        let mut packets = vec![encode(&play::AddEntity {
+            position,
+            ..self.add_entity(kind)
+        })];
+        packets.extend(self.pairing_data());
+        self.changed_attributes(|body| packets.push(body));
+        self.effect_attributes(super::effects::AttributeUpdate::Pair, |body| {
+            packets.push(body)
+        });
+        let gear: smallvec::SmallVec<[_; 6]> = self
+            .equipment()
+            .into_iter()
+            .filter(|(_, stack)| !stack.is_empty())
+            .collect();
+        if !gear.is_empty() {
+            packets.push(encode(&play::SetEquipment {
+                entity_id: self.entity_id,
+                slots: &gear,
+            }));
+        }
+        packets
     }
 }
 

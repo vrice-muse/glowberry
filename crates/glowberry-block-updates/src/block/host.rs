@@ -1,4 +1,4 @@
-use super::{BlockWorld, Blocks, Effect};
+use super::{BlockWorld, Blocks, Effect, vanilla::command::CommandSwitch};
 use crate::{MovingBlock, scheduled::TickStorage};
 use glowberry_data::BlockState;
 use glowberry_protocol::packets::block::BlockPos;
@@ -20,13 +20,50 @@ pub trait BlockEntities {
     /// Persist a changed output through the save barrier. Do not notify neighbours here.
     fn set_comparator(&mut self, pos: BlockPos, signal: u8);
     /// Read fullness across the whole container without opening it or generating loot. Empty by default.
-    fn inventory_signal(&self, _pos: BlockPos, _state: BlockState) -> u8 {
+    fn inventory_signal(
+        &self,
+        _pos: BlockPos,
+        _state: BlockState,
+        _entities: Option<&Self::Entities<'_>>,
+    ) -> u8
+    where
+        Self: Host,
+    {
         0
     }
     /// Current lid viewer count capped at 255. Trapped chests clamp this to signal strength. Defaults to zero.
     fn viewers(&self, _pos: BlockPos) -> u8 {
         0
     }
+    /// The sound a player's head at `pos` was given for the note block under it.
+    fn head_sound(&self, _pos: BlockPos) -> Option<&str> {
+        None
+    }
+    /// What decides when the command block at `pos` runs. None without one, or
+    /// in a host that runs no commands.
+    fn command_switch(&self, _pos: BlockPos) -> Option<CommandSwitch> {
+        None
+    }
+    /// Store it through the save barrier. Do not notify comparators here.
+    fn set_command_switch(&mut self, _pos: BlockPos, _switch: CommandSwitch) {}
+    /// Whether the structure block at `pos` had power when a neighbour last
+    /// changed. None without one, or in a host that keeps no data for them.
+    fn power_latch(&self, _pos: BlockPos) -> Option<bool> {
+        None
+    }
+    /// Store it through the save barrier.
+    fn set_power_latch(&mut self, _pos: BlockPos, _powered: bool) {}
+    /// The mode and last power of a test block, if the host keeps them.
+    fn test_block(
+        &self,
+        _pos: BlockPos,
+    ) -> Option<(glowberry_data::property::TestBlockAction, bool)> {
+        None
+    }
+    fn set_test_power(&mut self, _pos: BlockPos, _powered: bool) {}
+    /// The spring at `pos` has settled over heat: its wait starts afresh. Nothing
+    /// to do in a host whose springs keep no time.
+    fn restart_spring(&mut self, _pos: BlockPos) {}
     /// Read a piston carrier without taking a mutable chunk or advancing it.
     fn moving_block(&self, pos: BlockPos) -> Option<MovingBlock>;
     /// Store the new carrier and append it once to the ordered piston list.
@@ -52,6 +89,16 @@ pub trait Host:
     type BlockRandom;
     /// Draw a fresh age in 0..25 for a new vine or kelp tip, including during shape reads.
     fn tip_age() -> u8;
+    /// Broadcast a block-centred game event to nearby listeners. Whoever is
+    /// acting answers for one with a state. One without has nobody behind it.
+    fn block_event_source(
+        &mut self,
+        _rules: &Self::Rules,
+        _pos: BlockPos,
+        _event: u16,
+        _state: Option<BlockState>,
+    ) {
+    }
     /// Draw an integer in 0..n from the borrowed dimension stream. The bound is positive.
     fn block_roll(rng: &mut Self::BlockRandom, n: i32) -> i32;
     /// Draw a fraction in [0, 1) from the dimension stream for a block sound.
@@ -108,9 +155,12 @@ pub trait Policy: Sized {
         Self: Host,
     {
     }
-    /// Decide drops before a piston destroys the block. Return None to suppress the usual loot effect.
-    fn piston_drop(&self, pos: BlockPos, state: BlockState) -> Option<Effect<Self::Dispense>> {
-        Some(Effect::Drops { pos, state })
+    /// Capture loot while the block entity still belongs to the block being crushed.
+    fn piston_drop(level: &mut BlockWorld<'_, Self>, pos: BlockPos, state: BlockState)
+    where
+        Self: Host,
+    {
+        level.effects.push(Effect::Drops { pos, state });
     }
 }
 

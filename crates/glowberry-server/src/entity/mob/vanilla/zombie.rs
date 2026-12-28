@@ -14,7 +14,7 @@ pub(super) const ZOMBIE: MobType = MobType {
     height: 1.95_f32 as f64,
     eye_height: 1.74_f32 as f64,
     speed: 0.23_f32 as f64,
-    navigation: &navigation::FARM_GROUND,
+    navigation: &navigation::HEAVY_GROUND,
     follow_range: 35.0,
     panic_speed: 0.0,
     tempt_speed: 0.0,
@@ -24,6 +24,7 @@ pub(super) const ZOMBIE: MobType = MobType {
             search_interval: 5,
             unseen_updates: 30,
             disguise: Some("minecraft:zombie_head"),
+            min_range: 0.,
         },
         despawn: Despawn::MONSTER,
         melee: Some(Melee {
@@ -35,7 +36,6 @@ pub(super) const ZOMBIE: MobType = MobType {
         }),
         ranged: None,
         burns_in_daylight: true,
-        water_breathing: true,
         baby: Some(Baby {
             dimensions: [0.49_f32 as f64, 0.98_f32 as f64, 0.775_f32 as f64],
             speed_multiplier: 1.5,
@@ -51,13 +51,15 @@ pub(super) const ZOMBIE: MobType = MobType {
     food: None,
     tempt_item: None,
     tracking_range: 128.0,
-    fall_damage: true,
     descent_scale: None,
     appearance: None,
     voice: None,
     initial_state: [1, 0, 1, 0, 0],
     sounds: &sounds!("zombie"),
     hooks: MobHooks {
+        raids_eggs: true,
+        breaks_doors: true,
+        melee_check_interval: 20,
         generated: Some(|mob, _, difficulty, rng| {
             use std::sync::{Arc, OnceLock};
             static SWORD: OnceLock<Arc<Compound>> = OnceLock::new();
@@ -258,9 +260,15 @@ pub(super) static DROWNED: MobType = MobType {
         ..UNDEAD_RIDER
     },
     natural_spawn: Some(NaturalSpawn::Submerged { baby_chance: 0.05 }),
-    navigation: &aquatic::AMPHIBIOUS,
+    navigation: &aquatic::UNDEAD,
     initial_state: [0; 5],
-    sounds: &sounds!("drowned"),
+    sounds: &MobSounds {
+        noises: |_| &Noises {
+            swim: "minecraft:entity.drowned.swim",
+            ..Noises::HOSTILE
+        },
+        ..sounds!("drowned")
+    },
     hostile: Some(Hostile {
         ranged: Some(hostile::Ranged {
             weapon: "minecraft:trident",
@@ -279,21 +287,19 @@ pub(super) static DROWNED: MobType = MobType {
         ..ZOMBIE.hostile.unwrap()
     }),
     hooks: MobHooks {
+        raids_eggs: true,
+        breaks_doors: true,
         aquatic_hunter: true,
         seeks_shore: true,
         preferred_weapons: Some(tags::item::DROWNED_PREFERRED_WEAPONS),
         metadata: Some(|mob, values| values.push((16, EntityData::Bool(mob.age < 0)))),
         read_field: Some(|mob, key, tag| match key {
-            "CanPickUpLoot" => {
-                frostbite::set_pickup(mob, tag.as_bool() == Some(true));
-                true
-            }
             "IsBaby" | "CanBreakDoors" => ZOMBIE.hooks.read_field.unwrap()(mob, key, tag),
             _ => false,
         }),
         write_fields: Some(|mob, data| {
             data.insert("IsBaby", mob.age < 0);
-            data.insert("CanPickUpLoot", frostbite::picks_up_loot(mob));
+            data.insert("CanBreakDoors", false);
         }),
         generated: Some(|mob, _, _, rng| {
             use std::sync::{Arc, OnceLock};
@@ -347,6 +353,7 @@ const MOUNT: MobType = MobType {
             search_interval: 0,
             unseen_updates: 0,
             disguise: None,
+            min_range: 0.,
         },
         melee: None,
         ranged: None,
@@ -365,23 +372,49 @@ const MOUNT: MobType = MobType {
 
 pub(super) static CAMEL: MobType = MobType {
     translation: "entity.minecraft.camel_husk",
+    navigation: &navigation::FARM_GROUND,
     max_health: 32.0,
     width: 1.7_f32 as f64,
     height: 2.375,
     eye_height: 2.275_f32 as f64,
     speed: 0.09_f32 as f64,
-    sounds: &sounds!("camel_husk"),
+    sounds: &MobSounds {
+        footstep: mounts::pads!(
+            "minecraft:entity.camel_husk.step",
+            "minecraft:entity.camel_husk.step_sand",
+            0.4,
+        ),
+        noises: |_| &Noises {
+            small_fall: "",
+            big_fall: "",
+            ..Noises::NEUTRAL
+        },
+        gentle: true,
+        ..sounds!("camel_husk")
+    },
     food: Some(tags::item::CAMEL_HUSK_FOOD),
+    hostile: Some(Hostile {
+        despawn: Despawn {
+            in_peaceful: false,
+            ..Despawn::MONSTER
+        },
+        ..MOUNT.hostile.unwrap()
+    }),
     riding: &Riding {
         follows_rider: true,
         ..mounts::CAMEL_RIDING
     },
     hooks: MobHooks {
+        comfort: Some(Comfort::Home(glowberry_data::block::GRASS_BLOCK)),
+        heavy_landing: Some(mounts::LANDING),
         write_fields: Some(|_, nbt| {
             nbt.insert("Tame", true);
         }),
+        idle_young_roll: true,
         cluster_limit: 6,
+        alert: true,
         mount: Some(mounts::Kind::Husk),
+        dark_spawner: true,
         metadata: Some(mounts::metadata),
         loot_table: Some("minecraft:entities/camel_husk"),
         ..MOUNT.hooks
@@ -390,23 +423,63 @@ pub(super) static CAMEL: MobType = MobType {
 };
 
 pub(super) static NAUTILUS: MobType = MobType {
-    attributes: &[(Attribute::AttackDamage, 3.), TEMPT_RANGE],
+    attributes: &[
+        (Attribute::AttackDamage, 3.),
+        (Attribute::StepHeight, 0.6),
+        TEMPT_RANGE,
+    ],
     translation: "entity.minecraft.zombie_nautilus",
     max_health: 15.0,
     width: 0.875,
     height: 0.95_f32 as f64,
     eye_height: 0.2751_f32 as f64,
     speed: 1.1_f32 as f64,
-    sounds: &sounds!("zombie_nautilus"),
+    sounds: &MobSounds {
+        noises: |_| &Noises {
+            swim: "minecraft:entity.zombie_nautilus.swim",
+            ..Noises::NEUTRAL
+        },
+        gentle: true,
+        ..sounds!("zombie_nautilus", SILENT)
+    },
+    // A mount outlasts Peaceful, and its armour covers all of it.
+    hostile: Some(Hostile {
+        burns_in_daylight: true,
+        despawn: Despawn {
+            in_peaceful: false,
+            ..Despawn::MONSTER
+        },
+        ..MOUNT.hostile.unwrap()
+    }),
     riding: &Riding {
         follows_rider: true,
-        height: |_| 1.1375,
-        ..Riding::DEFAULT
+        ..nautilus::RIDING
     },
-    navigation: &aquatic::AMPHIBIOUS,
+    navigation: &aquatic::OPEN_SEA,
+    food: Some(tags::item::NAUTILUS_FOOD),
+    appearance: Some(Variant {
+        registry: "minecraft:zombie_nautilus_variant",
+        default: "minecraft:temperate",
+    }),
     hooks: MobHooks {
+        idle_young_roll: true,
+        lit_spawner: true,
+        comfort: Some(Comfort::Anywhere),
+        // As the living kind's, but it picks from a list of one first.
+        first_waits: Some(|_, rng| {
+            rng.below(1);
+            rng.below(1201);
+        }),
         knockback_resistance: 0.3_f32 as f64,
-        aquatic_hunter: true,
+        swimmer: Some(&nautilus::UNDEAD),
+        airborne_waypoint: Some(|mob, node| aquatic::nears(mob, node, 1.5)),
+        holds_station: true,
+        sunshade: Some("body"),
+        goal: Some(crate::game::Game::nautilus_goal),
+        metadata: Some(|mob, values| {
+            nautilus::metadata(mob, values);
+            values.push((21, EntityData::ZombieNautilusVariant(mob.variant)));
+        }),
         loot_table: Some("minecraft:entities/zombie_nautilus"),
         ..MOUNT.hooks
     },

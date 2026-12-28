@@ -9,12 +9,45 @@ use super::{
     interact::{Actor, UseResult},
 };
 
+/// Broad category of a projectile striking a block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectileKind {
+    Arrow,
+    Trident,
+    Other,
+}
+
+/// Context passed to [`Behaviour::projectile_hit`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ProjectileHit {
+    /// The face it struck, and where.
+    pub face: Direction,
+    pub point: [f64; 3],
+    pub entity_type: Option<glowberry_data::EntityTypeId>,
+    pub kind: ProjectileKind,
+    /// Whether the shooter's permissions (`mob_griefing`, game mode, spawn
+    /// protection) allow breaking a block at the hit position.
+    pub may_break: bool,
+    /// The entity id of the player who shot it.
+    pub shooter: Option<i32>,
+}
+
+impl ProjectileHit {
+    /// Whether this projectile belongs to `#minecraft:impact_projectiles`.
+    pub fn is_impact(self) -> bool {
+        self.entity_type
+            .is_some_and(|id| glowberry_data::tags::entity_type::IMPACT_PROJECTILES.contains(id.0))
+    }
+}
+
 /// What a family of blocks does beyond its static data, as plain
 /// functions. A family fills in what it changes and takes the rest from
 /// [`Behaviour::DEFAULT`].
 pub struct Behaviour<W: Host> {
     /// Family identity for connections and interactions, independent of code generation.
     pub family: super::vanilla::Family,
+    /// The placement shape permits entities inside the block.
+    pub place_through_entities: bool,
     /// The state a player places. `None` means the block can't go here.
     pub placement: fn(&Placing<'_, '_, W>, BlockId) -> Option<BlockState>,
     /// While placing: may the new block take this one's place?
@@ -29,6 +62,8 @@ pub struct Behaviour<W: Host> {
     /// Runs once a player has placed the block, for the other half of doors,
     /// beds and tall plants.
     pub after_place: fn(&mut BlockWorld<'_, W>, BlockPos, BlockState),
+    /// Runs once somebody has poured water into the block.
+    pub waterlogged: fn(&mut BlockWorld<'_, W>, BlockPos),
     /// A player right clicked the block. Returns whether the block used the
     /// click, as doors do by opening; if not, the held item gets it.
     pub interact: fn(&mut BlockWorld<'_, W>, BlockPos, BlockState, &Actor<'_>) -> bool,
@@ -59,14 +94,23 @@ pub struct Behaviour<W: Host> {
     pub landed: Option<Landing<W>>,
     /// A grounded entity has its feet in this block, at this height above the base.
     pub stood_on: Option<Standing<W>>,
+    /// Some of an arrow or a trident is in this block, on its own turn.
+    pub arrow_inside: Option<ArrowInside<W>>,
+    /// Ticks a button stays in once pressed. Zero for anything else.
+    pub press_ticks: u32,
     /// A projectile struck this block's collision shape.
-    pub projectile_hit: Option<fn(&mut BlockWorld<'_, W>, BlockPos, BlockState)>,
+    pub projectile_hit: Option<ProjectileImpact<W>>,
     /// An effect entities get from touching a block's interior.
     pub interior_effect: Option<InteriorEffect<W>>,
     /// Another block took this one's place, given the state that went and
     /// whether a piston moved it. Only writes that notify neighbours, or a
     /// piston's, get here.
     pub after_replacement: fn(&mut BlockWorld<'_, W>, BlockPos, BlockState, bool),
+    /// This block has gone, whatever took its place and whoever wrote it.
+    pub gone: fn(&mut BlockWorld<'_, W>, BlockPos),
+    /// The old block must notify its support even when a command defers
+    /// the neighbours of the edited position.
+    pub notify_support_on_edit: bool,
     /// Lets blocks that connect diagonally reshape, as redstone wire does up
     /// and down steps. Takes the write's flags and remaining ripple budget.
     pub reshape_diagonals: fn(&mut BlockWorld<'_, W>, BlockPos, BlockState, u32, u32),
@@ -74,8 +118,8 @@ pub struct Behaviour<W: Host> {
     pub power: fn(&BlockWorld<'_, W>, BlockPos, BlockState, Direction) -> u8,
     /// The part of that power which passes on through a conductor there.
     pub strong_power: fn(&BlockWorld<'_, W>, BlockPos, BlockState, Direction) -> u8,
-    /// What a comparator behind the block reads.
-    pub comparator_output: fn(&BlockWorld<'_, W>, BlockPos, BlockState) -> u8,
+    /// What a comparator reads, given the direction from the comparator to the block.
+    pub comparator_output: fn(&BlockWorld<'_, W>, BlockPos, BlockState, Direction) -> u8,
     /// A block event the block queued came up, with its type and data.
     /// Returns whether clients should hear of it.
     pub block_event: fn(&mut BlockWorld<'_, W>, BlockPos, BlockState, u8, u8) -> bool,
@@ -101,9 +145,14 @@ impl<W: Host> InsideEffect<W> {
 pub enum InsideAction<W: Host> {
     Damage(glowberry_data::DamageKind, f32),
     BerryBush { prickly: bool },
+    Wither,
     Extinguish(fn(&mut BlockWorld<'_, W>, BlockPos)),
     Lava,
 }
+
+pub type ArrowInside<W> = fn(&mut BlockWorld<'_, W>, BlockPos, BlockState);
+
+pub type ProjectileImpact<W> = fn(&mut BlockWorld<'_, W>, BlockPos, BlockState, ProjectileHit);
 
 pub type Precipitate<W> =
     fn(&mut BlockWorld<'_, W>, BlockPos, BlockState, Precipitation, &mut <W as Host>::Random);
@@ -151,12 +200,14 @@ impl<W: Host> Behaviour<W> {
     /// Places its default state, survives anywhere and ignores its neighbours.
     pub const DEFAULT: Self = Self {
         family: super::vanilla::Family::Plain,
+        place_through_entities: false,
         placement: default_placement,
         replaceable: default_replaceable,
         supported: |_, _, _| true,
         reshape: |_, update| update.state,
         generation: None,
         after_place: |_, _, _| {},
+        waterlogged: |_, _| {},
         interact: |_, _, _, _| false,
         interact_item: |_, _, _, _, _, _| false,
         use_item: |_, _, _, _| None,
@@ -168,6 +219,8 @@ impl<W: Host> Behaviour<W> {
         schedule_neighbour_ticks: |_, _| {},
         scheduled_tick: |_, _, _| {},
         after_replacement: |_, _, _, _| {},
+        gone: |_, _| {},
+        notify_support_on_edit: false,
         reshape_diagonals: |_, _, _, _, _| {},
         power: |_, _, _, _| 0,
         strong_power: |_, _, _, _| 0,
@@ -177,6 +230,8 @@ impl<W: Host> Behaviour<W> {
         precipitation: None,
         landed: None,
         stood_on: None,
+        arrow_inside: None,
+        press_ticks: 0,
         projectile_hit: None,
         interior_effect: None,
     };
@@ -195,9 +250,22 @@ pub fn default_replaceable<W: Host>(context: &Placing<'_, '_, W>, state: BlockSt
 /// Targeted actions handled by the game thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ItemAction {
+    KnowledgeBook,
+    DebugStick,
+    Horn,
+    Spyglass,
     SpawnEgg,
     /// Applies the stack’s custom name to a mob.
     NameTag,
+    ToggleGrowth,
+    /// Refreshes water breathing while the wearer’s eyes are in air.
+    StoreBreath,
+    /// Hangs the entity with the item’s name on the clicked face.
+    Hang,
+    /// Lays a cushion where the click landed.
+    Cushion,
+    /// Stands an End crystal on obsidian or bedrock.
+    Crystal,
 }
 
 /// Placement and targeted item actions registered by item id.
@@ -210,6 +278,8 @@ pub enum ItemPlacement {
     OnWater(BlockId),
     /// Places its block.
     Block(BlockId),
+    /// Places a block or acts on a targeted entity.
+    BlockAction(BlockId, ItemAction),
     /// Torches, signs, banners, heads and coral fans: upright on the floor
     /// (or hanging, for hanging signs), or the wall form against a wall.
     UprightOrWall {

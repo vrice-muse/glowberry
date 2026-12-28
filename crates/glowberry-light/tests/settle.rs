@@ -177,11 +177,15 @@ fn prelit_chunks_match_fresh_light_including_pre_drain_edits() {
 
     // Simulate finish_generated_shapes editing blocks right before drain().
     let mut final_blocks = blocks;
+    // An out-of-bounds notification must not consume the column's first edit.
+    prelit.engine.block_changed(8, 64, 8);
     let pre_edits = [
         (8, 52, 8, state("air")),
         (0, 20, 0, state("water")),
+        (8, 46, 8, state("glowstone")),
         (15, 25, 15, state("glowstone")),
         (16, 25, 15, state("stone")),
+        (16, 44, 15, state("oak_slab[type=bottom]")),
         (-1, 10, 5, state("oak_slab[type=top]")),
     ];
     for &(x, y, z, st) in &pre_edits {
@@ -223,6 +227,242 @@ fn prelit_chunks_match_fresh_light_including_pre_drain_edits() {
                     theirs.saved_layer(channel, index).map(|l| l.to_nibbles()),
                     "saved_layer {channel:?} section {index} of ({cx}, {cz})"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn prelight_region_matches_fresh_3x3_including_corner_light() {
+    let palette: Vec<BlockState> = PALETTE.iter().map(|s| state(s)).collect();
+    let mut rng = Rng(0xA5A5_5A5A_1234_5678);
+    let mut blocks = Vec::new();
+    for x in -16..32 {
+        for z in -16..32 {
+            blocks.push((x, 0, z, state("stone")));
+        }
+    }
+    for _ in 0..3000 {
+        let (x, y, z) = (rng.next(48) - 16, rng.next(40) + 1, rng.next(48) - 16);
+        blocks.push((x, y, z, palette[rng.next(palette.len() as u32) as usize]));
+    }
+    // Roof over (0, 0), (0, -1) and (-1, 0) at y = 50, open sky only in diagonal (-1, -1)
+    // so light must cross (-1, -1) -> (0, -1) -> (0, 0) to reach the centre corner.
+    for x in -16..16 {
+        for z in -16..16 {
+            if !(x < 0 && z < 0) {
+                blocks.push((x, 50, z, state("stone")));
+            }
+            for y in 42..50 {
+                blocks.push((x, y, z, state("air")));
+            }
+        }
+    }
+    // Solid wall on (-1, 0)'s east face at y 42..50 so the only path into (0, 0) is via (0, -1).
+    for y in 42..50 {
+        for z in 0..16 {
+            blocks.push((-1, y, z, state("stone")));
+        }
+    }
+
+    let mut fresh = build(&blocks);
+    fresh.light_all();
+    assert!(
+        fresh.level(0, 48, 0).1 >= 12,
+        "corner sky light from diagonal (-1, -1) should reach (0, 48, 0)"
+    );
+
+    let mut staged = build(&blocks);
+    let mut region_chunks: [Option<common::TestChunk>; 9] = std::array::from_fn(|i| {
+        let cx = (i % 3) as i32 - 1;
+        let cz = (i / 3) as i32 - 1;
+        staged.chunks.0.remove(&(cx, cz))
+    });
+    let mut worker = glowberry_light::Relighter::new(staged.height);
+    let no_borders: [Option<&glowberry_light::BorderFaces>; 9] = [None; 9];
+    let sampled_full = {
+        let mut refs: [Option<&mut common::TestChunk>; 9] =
+            region_chunks.each_mut().map(Option::as_mut);
+        worker
+            .prelight_region(&mut refs, &no_borders, 1, None, |centre| {
+                centre.light.clone()
+            })
+            .1
+    };
+
+    // Inside `sample_centre`, the centre matches the fully loaded 3x3.
+    for y in -16..80 {
+        for z in 0..16 {
+            for x in 0..16 {
+                assert_eq!(
+                    (
+                        sampled_full.level(glowberry_light::Channel::Block, x, y, z),
+                        sampled_full.level(glowberry_light::Channel::Sky, x, y, z),
+                    ),
+                    fresh.level(x as i32, y, z as i32),
+                    "sampled prelit centre (block, sky) at {x} {y} {z}"
+                );
+            }
+        }
+    }
+
+    // After `prelight_region` returns, ALL nine chunks (including the centre)
+    // must hold only their pure isolated prelight, never retaining cross-chunk light.
+    let mut isolated_ref = build(&blocks);
+    for (slot, (cx, cz)) in [(4, (0, 0)), (1, (0, -1))] {
+        let mut isolated_only = isolated_ref.chunks.0.remove(&(cx, cz)).unwrap();
+        worker.prelight(&mut isolated_only);
+        let after = region_chunks[slot].as_ref().unwrap();
+        assert!(after.light.is_prelit());
+        assert!(!after.light.is_lit());
+        for y in -16..80 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    for ch in glowberry_light::Channel::BOTH {
+                        assert_eq!(
+                            after.light.level(ch, x, y, z),
+                            isolated_only.light.level(ch, x, y, z),
+                            "chunk ({cx}, {cz}) retained cross-chunk {ch:?} light at {x} {y} {z}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Thresholded surface sampling (min_level = 9, y_range = 46..=50) must match
+    // fresh 3x3 for the `max(sky, block) > 8` predicate on every voxel in range.
+    let sampled_surface = {
+        let mut refs: [Option<&mut common::TestChunk>; 9] =
+            region_chunks.each_mut().map(Option::as_mut);
+        worker
+            .prelight_region(&mut refs, &no_borders, 9, Some((46, 50)), |centre| {
+                let mut out = Vec::new();
+                for y in 46..=50 {
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            let sky = centre.light.level(glowberry_light::Channel::Sky, x, y, z);
+                            let blk = centre.light.level(glowberry_light::Channel::Block, x, y, z);
+                            out.push((x, y, z, sky.max(blk) > 8));
+                        }
+                    }
+                }
+                out
+            })
+            .1
+    };
+    for (x, y, z, got) in sampled_surface {
+        let (blk, sky) = fresh.level(x as i32, y, z as i32);
+        assert_eq!(
+            got,
+            sky.max(blk) > 8,
+            "thresholded surface predicate at {x} {y} {z}"
+        );
+    }
+
+    // Missing-diagonal case: (-1, -1) already left slots, leaving only its
+    // BorderFaces snapshot. Corner sky light must still flow (-1,-1) -> (0,-1) -> (0,0).
+    let mut with_border = build(&blocks);
+    let mut diag = with_border.chunks.0.remove(&(-1, -1)).unwrap();
+    worker.prelight(&mut diag);
+    let diag_border = glowberry_light::BorderFaces::extract(&diag, with_border.height);
+    let mut wire = Vec::new();
+    diag_border.write(&mut wire);
+    let mut slice = wire.as_slice();
+    let decoded = glowberry_light::BorderFaces::read(with_border.height, &mut slice).unwrap();
+    assert!(slice.is_empty());
+
+    let mut region_without_diag: [Option<common::TestChunk>; 9] = std::array::from_fn(|i| {
+        let cx = (i % 3) as i32 - 1;
+        let cz = (i / 3) as i32 - 1;
+        with_border.chunks.0.remove(&(cx, cz))
+    });
+    assert!(region_without_diag[0].is_none());
+    let mut borders: [Option<&glowberry_light::BorderFaces>; 9] = [None; 9];
+    borders[0] = Some(&decoded);
+    let sampled_border = {
+        let mut refs: [Option<&mut common::TestChunk>; 9] =
+            region_without_diag.each_mut().map(Option::as_mut);
+        worker
+            .prelight_region(&mut refs, &borders, 1, None, |centre| centre.light.clone())
+            .1
+    };
+    for y in -16..80 {
+        for z in 0..16 {
+            for x in 0..16 {
+                assert_eq!(
+                    sampled_border.level(glowberry_light::Channel::Sky, x, y, z),
+                    fresh.level(x as i32, y, z as i32).1,
+                    "border-seeded sampled sky at {x} {y} {z}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn prelight_region_orphan_emitter_removal_matches_fresh() {
+    // Diagonal (-1, -1) emits block light that reaches centre (0, 0) through (-1, 0),
+    // then the emitter is removed at promotion (as with unsupported glow lichen).
+    // Because `prelight_region` restores the centre to isolated prelight, final light
+    // after draining all nine chunks matches a fresh relight with no orphaned glow.
+    let mut blocks = Vec::new();
+    for x in -16..32 {
+        for z in -16..32 {
+            blocks.push((x, 0, z, state("stone")));
+            blocks.push((x, 20, z, state("stone")));
+        }
+    }
+    blocks.push((-1, 10, -1, state("glowstone")));
+
+    let mut staged = build(&blocks);
+    let mut region_chunks: [Option<common::TestChunk>; 9] = std::array::from_fn(|i| {
+        let cx = (i % 3) as i32 - 1;
+        let cz = (i / 3) as i32 - 1;
+        staged.chunks.0.remove(&(cx, cz))
+    });
+    let mut worker = glowberry_light::Relighter::new(staged.height);
+    let no_borders: [Option<&glowberry_light::BorderFaces>; 9] = [None; 9];
+    {
+        let mut refs: [Option<&mut common::TestChunk>; 9] =
+            region_chunks.each_mut().map(Option::as_mut);
+        worker.prelight_region(&mut refs, &no_borders, 1, None, |_| ());
+    }
+
+    // Load centre first and drain, then promote diagonal with its emitter removed.
+    let mut world = World::new(0, 64);
+    for (i, chunk) in region_chunks.into_iter().enumerate() {
+        let cx = (i % 3) as i32 - 1;
+        let cz = (i / 3) as i32 - 1;
+        world.chunks.0.insert((cx, cz), chunk.unwrap());
+        world.order.push((cx, cz));
+    }
+    world.engine.chunk_loaded(0, 0);
+    world.run();
+
+    // Remove the glowstone at (-1, 10, -1) as promotion post-processing does.
+    world.set_raw(-1, 10, -1, state("air"));
+    world.engine.block_changed(-1, 10, -1);
+    for &(cx, cz) in &world.order {
+        if (cx, cz) != (0, 0) {
+            world.engine.chunk_loaded(cx, cz);
+        }
+    }
+    world.run();
+
+    blocks.push((-1, 10, -1, state("air")));
+    let mut fresh = build(&blocks);
+    fresh.light_all();
+    for &(cx, cz) in &world.order {
+        for y in -16..80 {
+            for z in cz * 16..cz * 16 + 16 {
+                for x in cx * 16..cx * 16 + 16 {
+                    assert_eq!(
+                        world.level(x, y, z),
+                        fresh.level(x, y, z),
+                        "orphaned light at {x} {y} {z}"
+                    );
+                }
             }
         }
     }

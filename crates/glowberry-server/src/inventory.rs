@@ -360,23 +360,14 @@ pub trait MenuSlots {
     fn on_slot_changed(&mut self, _slot: usize) {}
 }
 
-/// Same item, same count, same components. Patches are interned, so equal
-/// components share an allocation.
+/// Same item, same count, same components.
 pub fn same_stack(a: &ItemStack, b: &ItemStack) -> bool {
-    a.count() == b.count() && same_kind(a, b)
+    a == b
 }
 
 /// Same item and components, whatever the count. Empty stacks are all alike.
 pub fn same_kind(a: &ItemStack, b: &ItemStack) -> bool {
-    if a.is_empty() || b.is_empty() {
-        return a.is_empty() && b.is_empty();
-    }
-    a.item() == b.item()
-        && match (a.patch(), b.patch()) {
-            (None, None) => true,
-            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-            _ => false,
-        }
+    a.same_kind(b)
 }
 
 pub fn with_count(stack: &ItemStack, count: i32) -> ItemStack {
@@ -640,7 +631,7 @@ fn clone_full<M: MenuSlots + ?Sized>(menu: &mut M, carried: &mut ItemStack, slot
 }
 
 /// Q over a slot: throws one item (button 0) or the whole stack (button 1).
-/// On a crafting result slot, crafts once and throws the whole result stack.
+/// Results are indivisible. Ctrl+Q repeats while the menu offers the same item.
 fn throw<M: MenuSlots + ?Sized>(
     menu: &mut M,
     result: &mut ClickResult,
@@ -662,12 +653,24 @@ fn throw<M: MenuSlots + ?Sized>(
         return;
     }
     if menu.is_result(slot) {
-        let Some(target) = menu.finish_result(target, TakeMode::Single) else {
-            return;
-        };
-        menu.set(slot, ItemStack::EMPTY);
-        result.take(menu, target.item(), target.count());
-        menu.throw(target);
+        let item = target.item();
+        // Bound a faulty recipe that keeps returning its own ingredients.
+        for _ in 0..1024 {
+            let Some(drop) = menu.finish_result(target, TakeMode::Single) else {
+                break;
+            };
+            menu.set(slot, ItemStack::EMPTY);
+            result.take(menu, drop.item(), drop.count());
+            menu.throw(drop);
+            if button == 0 || !menu.can_take(slot) {
+                break;
+            }
+            let next = menu.get(slot);
+            if next.is_empty() || next.item() != item {
+                break;
+            }
+            target = next.clone();
+        }
         return;
     }
     let count = if button == 0 { 1 } else { target.count() };
@@ -705,7 +708,10 @@ fn gather<M: MenuSlots + ?Sized>(
                 continue;
             }
             let source = menu.get(from);
-            if !same_kind(source, carried) || (skip_full && source.count() == full) {
+            if !same_kind(source, carried) || (skip_full && source.count() == full)
+                // A slot which refuses the remainder can only be emptied whole.
+                || (source.count() > full - carried.count() && !menu.accepts(from, source))
+            {
                 continue;
             }
             let mut source = source.clone();
@@ -809,9 +815,8 @@ fn finish_drag<M: MenuSlots + ?Sized>(
         let before = target.count();
         let cap = max_size(&source).min(menu.limit(slot, &source));
         let after = (share + before).min(cap);
-        if drag.spread != Spread::Full {
-            left -= after - before;
-        }
+        // Creative fills every slot, but still subtracts what fitted from the cursor.
+        left -= after - before;
         menu.set(slot, with_count(&source, after));
         menu.on_slot_changed(slot);
     }
@@ -1203,6 +1208,11 @@ impl Inventory {
         &self.inner.slots[slot]
     }
 
+    /// What the player has on, from the head down.
+    pub fn worn(&self) -> [ItemStack; 4] {
+        std::array::from_fn(|i| self.slot(ARMOUR.start + i).clone())
+    }
+
     pub fn set_slot(&mut self, slot: usize, stack: ItemStack) {
         self.inner.slots[slot] = stack;
     }
@@ -1575,6 +1585,25 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_q_stops_when_sticks_turn_into_a_button() {
+        let mut inv = joined();
+        inv.set_slot(1, stack("minecraft:oak_planks", 3));
+        inv.set_slot(3, stack("minecraft:oak_planks", 2));
+        inv.refresh_result();
+        let q = click(ContainerInput::Throw, 0, 1, &[], &ItemStack::EMPTY);
+        let result = inv.click(&q, &mut |_| {});
+        let sticks = stack("minecraft:stick", 4);
+        assert_eq!(result.output, Some((sticks.item(), 8)));
+        assert_eq!(
+            inv.take_thrown().iter().map(look).collect::<Vec<_>>(),
+            [look(&sticks); 2]
+        );
+        assert_eq!(inv.slot(1).count(), 1);
+        assert!(inv.slot(3).is_empty());
+        assert_eq!(inv.slot(RESULT).item().name(), "minecraft:oak_button");
+    }
+
+    #[test]
     fn right_click_picks_up_the_bigger_half() {
         let mut inventory = joined();
         inventory.inner.slots[9] = stack("stone", 5);
@@ -1671,7 +1700,7 @@ mod tests {
         );
         assert_eq!(look(&inventory.carried), look(&stack("stone", 7)));
 
-        // Creative middle drag paints full stacks and leaves the cursor intact.
+        // Creative middle drag fills both stacks even when the cursor runs out.
         inventory.set_creative_mode(true);
         inventory.carried = stack("dirt", 5);
         for (slot, button) in [(-999, 8), (12, 9), (13, 9), (-999, 10)] {
@@ -1691,7 +1720,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [look(&stack("dirt", 64)); 2]
         );
-        assert_eq!(look(&inventory.carried), look(&stack("dirt", 5)));
+        assert!(inventory.carried.is_empty());
     }
 
     #[test]

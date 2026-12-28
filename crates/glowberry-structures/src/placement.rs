@@ -35,6 +35,10 @@ use crate::{
     start::{Bounds, Start},
 };
 
+/// About as far out as vanilla looks at a chunk, well past the edge of the
+/// world. A command can search from the last integer.
+const FURTHEST: i32 = 2_097_000;
+
 /// What a start may ask about ground that hasn't been generated yet.
 pub trait Terrain {
     /// One above the highest block the terrain's estimate of a column has
@@ -46,6 +50,10 @@ pub trait Terrain {
     fn biome_with_previous(&self, cell: [i32; 3], _last: &mut Option<u16>) -> u16 {
         self.biome(cell)
     }
+    /// The only biome of a world with one, such as a flat world.
+    fn single_biome(&self) -> Option<u16> {
+        None
+    }
     fn sea_level(&self) -> i32;
     fn min_y(&self) -> i32 {
         glowberry_features::value::OVERWORLD.min_y
@@ -53,6 +61,10 @@ pub trait Terrain {
     /// The highest block the terrain's generator fills.
     fn top_y(&self) -> i32 {
         glowberry_features::value::OVERWORLD.max_y
+    }
+    /// A flat world's layers can start below its generation range.
+    fn column_bottom(&self) -> i32 {
+        self.min_y()
     }
     /// The terrain's estimate of a whole column, from the bottom of the
     /// world up.
@@ -201,58 +213,134 @@ pub struct Structures {
     total_pieces: AtomicUsize,
 }
 
+/// The cells `ring` steps from the middle one, in X then Z order.
+fn perimeter(ring: i32) -> impl Iterator<Item = (i32, i32)> {
+    (-ring..=ring).flat_map(move |x| {
+        let step = if x.abs() == ring { 1 } else { 2 * ring };
+        (-ring..=ring)
+            .step_by(step.max(1) as usize)
+            .map(move |z| (x, z))
+    })
+}
+
+fn in_nether(tag: TagKey) -> bool {
+    let nether = tags::worldgen_biome::IS_NETHER;
+    tag.ids().iter().any(|&biome| nether.contains(biome))
+}
+
+impl Terrain for glowberry_terrain::End {
+    fn height(&self, _: Heightmap, x: i32, z: i32) -> i32 {
+        self.base_column(x, z)
+            .iter()
+            .rposition(|b| matches!(b, Estimate::Solid))
+            .map_or(0, |y| y as i32 + 1)
+    }
+    fn biome(&self, [x, _, z]: [i32; 3]) -> u16 {
+        self.biome_at_quart(x, z)
+    }
+    fn column_may_have_biome(&self, x: i32, z: i32, tag: TagKey) -> bool {
+        tag.contains(self.biome_at_quart(x, z))
+    }
+    fn sea_level(&self) -> i32 {
+        0
+    }
+    fn min_y(&self) -> i32 {
+        0
+    }
+    fn top_y(&self) -> i32 {
+        127
+    }
+    fn column(&self, x: i32, z: i32) -> Box<[Estimate]> {
+        Box::new(self.base_column(x, z))
+    }
+    fn is_cold(&self, _: u16, _: [i32; 3]) -> bool {
+        false
+    }
+}
+
+pub(crate) fn in_end(tag: TagKey) -> bool {
+    tag.ids()
+        .iter()
+        .any(|&biome| tags::worldgen_biome::IS_END.contains(biome))
+}
+
+fn in_overworld(tag: TagKey) -> bool {
+    !tag.ids().is_empty() && !in_nether(tag) && !in_end(tag)
+}
+
 impl Structures {
     /// The structures this crate places block for block. A world never
     /// gets a start it can't build: vanilla would take the saved start as
     /// done and leave the structure out for good.
     pub fn overworld(seed: i64) -> Self {
-        Self::new(seed, false, false)
+        Self::new(seed, seed, false, in_overworld)
     }
 
-    /// Classic flat has a single biome and only one random spread set.
-    pub fn flat_villages(seed: i64, biome: u16) -> Self {
-        let mut structures = Self::overworld(seed);
-        structures.rings.clear();
-        structures
-            .sets
-            .retain(|s| bake::set(usize::from(s.index)).id == "minecraft:villages");
-        for tag in &mut structures.biomes {
-            if tag.is_some_and(|tag| !tag.contains(biome)) {
-                *tag = None;
-            }
+    /// The structures of a world with one biome everywhere.
+    pub fn single_biome(seed: i64, biome: u16) -> Self {
+        Self::new(seed, seed, false, |tag| tag.contains(biome))
+    }
+
+    /// The structures of a flat world: every set `biome` allows, or only
+    /// those also named in `sets`. Flat worlds place their strongholds the
+    /// same whatever the seed.
+    pub fn flat(seed: i64, biome: u16, sets: Option<&[Box<str>]>) -> Self {
+        let mut structures = Self::new(seed, 0, false, |tag| tag.contains(biome));
+        if let Some(sets) = sets {
+            let named = |set: u16| {
+                let id = bake::set(usize::from(set)).id;
+                sets.iter().any(|name| **name == *id)
+            };
+            structures.sets.retain(|set| named(set.index));
+            structures.rings.retain(|(set, _)| named(*set));
         }
         structures
     }
 
+    /// Whether nothing can ever start.
+    pub fn is_empty(&self) -> bool {
+        self.sets.is_empty() && self.rings.is_empty()
+    }
+
+    /// The ids of the sets that can start something here.
+    pub fn sets(&self) -> impl Iterator<Item = &'static str> {
+        let rings = self.rings.iter().map(|(index, _)| *index);
+        self.sets
+            .iter()
+            .map(|set| set.index)
+            .chain(rings)
+            .map(|index| bake::set(usize::from(index)).id)
+    }
+
+    /// Only sets with biomes on the End islands.
+    pub fn end(seed: i64) -> Self {
+        Self::new(seed, seed, false, in_end)
+    }
+
     /// The Nether's structures, under the same rule.
     pub fn nether(seed: i64) -> Self {
-        Self::new(seed, false, true)
+        Self::new(seed, seed, false, in_nether)
     }
 
     /// Every overworld structure whose start is worked out, placed or not,
     /// for checking starts against vanilla.
     pub fn with_unbuilt(seed: i64) -> Self {
-        Self::new(seed, true, false)
+        Self::new(seed, seed, true, in_overworld)
     }
 
     /// As [`Self::with_unbuilt`], for the Nether.
     pub fn nether_with_unbuilt(seed: i64) -> Self {
-        Self::new(seed, true, true)
+        Self::new(seed, seed, true, in_nether)
     }
 
-    fn new(seed: i64, unbuilt: bool, nether: bool) -> Self {
-        let nether_biomes = tags::worldgen_biome::IS_NETHER;
-        // A structure belongs to the dimension its biomes are in. One of
-        // another dimension could never pass its biome check here, so it
-        // is left with no biomes and never worked out.
+    /// `has_any` says whether the dimension has any of a tag's biomes. A
+    /// structure without one could never pass its biome check here, so it
+    /// is left with no biomes and never worked out.
+    fn new(seed: i64, ring_seed: i64, unbuilt: bool, has_any: impl Fn(TagKey) -> bool) -> Self {
         let biomes: Box<[Option<TagKey>]> = bake::structures()
             .map(|structure| match (structure.kind(), structure.biomes()) {
                 (Kind::Unsupported, _) => None,
-                (_, Biomes::Tag(tag)) => {
-                    let biomes = tag.ids();
-                    let of_nether = biomes.iter().any(|&biome| nether_biomes.contains(biome));
-                    (!biomes.is_empty() && of_nether == nether).then_some(tag)
-                }
+                (_, Biomes::Tag(tag)) => has_any(tag).then_some(tag),
                 (_, Biomes::List(_)) => panic!("{} lists its biomes", structure.id()),
             })
             .collect();
@@ -287,7 +375,7 @@ impl Structures {
         let rings = bake::sets()
             .enumerate()
             .filter(|(_, set)| set.rings.is_some() && enabled(set))
-            .map(|(index, set)| (index as u16, Rings::new(seed, set.rings.unwrap())))
+            .map(|(index, set)| (index as u16, Rings::new(ring_seed, set.rings.unwrap())))
             .collect();
         let has_adapted = bake::sets().filter(|set| enabled(set)).any(|set| {
             set.structures.iter().any(|member| {
@@ -536,12 +624,14 @@ impl Structures {
 
     /// A map searches successive squares of the placement grid. Within
     /// each perimeter it takes the first usable start in X then Z order.
-    /// Vanilla trades target a single grid. A custom tag spanning grids
-    /// searches them in set order within each ring.
+    /// A tag can span several grids, as `#minecraft:dolphin_located` does.
+    /// Each grid then offers one start per ring and the nearest is taken.
     ///
     /// Resume after a spent start. For jigsaws only check the root here.
     /// The caller checks saved starts before assembling a new village,
     /// then verifies that the chosen member of the set matches the tag.
+    /// Resuming across several grids passes over the cells before the
+    /// spent start in all of them.
     pub fn exploration_candidate(
         &self,
         terrain: &impl Terrain,
@@ -552,74 +642,111 @@ impl Structures {
         let sets: Vec<_> = self
             .sets
             .iter()
-            .filter(|set| {
-                bake::set(usize::from(set.index))
-                    .structures
-                    .iter()
-                    .any(|member| {
-                        self.biomes[usize::from(member.structure)].is_some()
-                            && target
-                                .structures
-                                .contains(&bake::structure(usize::from(member.structure)).id())
-                    })
-            })
+            .filter(|set| self.may_start(usize::from(set.index), target.structures))
             .collect();
+        let skip = *checked;
         let mut index = 0;
         for ring in 0..=target.radius {
+            let mut best: Option<(i64, (i32, i32), usize)> = None;
             for set in &sets {
                 let cells = (8 * ring).max(1) as usize;
-                if index + cells <= *checked {
-                    index += cells;
+                let first = index;
+                index += cells;
+                if index <= skip {
                     continue;
                 }
                 let spacing = set.spread.spacing;
-                for x in -ring..=ring {
-                    let mut z = -ring;
-                    while z <= ring {
+                let found = perimeter(ring)
+                    .zip(first + 1..)
+                    .filter(|&(_, index)| index > skip)
+                    .find_map(|((x, z), index)| {
                         let cell = (from.0 + x * spacing, from.1 + z * spacing);
-                        z += if x.abs() == ring { 1 } else { 2 * ring };
-                        index += 1;
-                        if index <= *checked {
-                            continue;
-                        }
-                        *checked = index;
                         let chunk = self.candidate(&set.spread, cell);
-                        if !self.passes_frequency_and_exclusion(&set.spread, chunk) {
-                            continue;
-                        }
-                        for member in bake::set(usize::from(set.index)).structures {
-                            let i = usize::from(member.structure);
-                            let Some(tag) = self.biomes[i] else { continue };
-                            let definition = bake::structure(i);
-                            if !target.structures.contains(&definition.id()) {
-                                continue;
-                            }
-                            let fits = match definition.kind() {
-                                Kind::Jigsaw(settings) => {
-                                    pieces::jigsaw::fits(terrain, chunk, self.seed, settings, tag)
-                                }
-                                _ => self
-                                    .start_at(terrain, set.index, chunk)
-                                    .is_some_and(|start| target.structures.contains(&start.id())),
-                            };
-                            if fits {
-                                return Some(chunk);
-                            }
-                        }
-                    }
+                        let near = [chunk.0, chunk.1].map(|n| (-FURTHEST..=FURTHEST).contains(&n));
+                        (near == [true; 2] && self.fits(terrain, set, chunk, target.structures))
+                            .then_some((chunk, index))
+                    });
+                let Some((chunk, index)) = found else {
+                    continue;
+                };
+                let (dx, dz) = (i64::from(chunk.0 - from.0), i64::from(chunk.1 - from.1));
+                let distance = dx * dx + dz * dz;
+                if best.is_none_or(|(least, ..)| distance < least) {
+                    best = Some((distance, chunk, index));
                 }
             }
+            if let Some((_, chunk, index)) = best {
+                *checked = index;
+                return Some(chunk);
+            }
         }
+        *checked = index;
         None
+    }
+
+    /// Whether set `index` has one of `structures` that can start here.
+    fn may_start(&self, index: usize, structures: &[&str]) -> bool {
+        bake::set(index).structures.iter().any(|member| {
+            self.biomes[usize::from(member.structure)].is_some()
+                && structures.contains(&bake::structure(usize::from(member.structure)).id())
+        })
+    }
+
+    fn fits(
+        &self,
+        terrain: &impl Terrain,
+        set: &SpreadSet,
+        chunk: (i32, i32),
+        structures: &[&str],
+    ) -> bool {
+        if !self.passes_frequency_and_exclusion(&set.spread, chunk) {
+            return false;
+        }
+        bake::set(usize::from(set.index))
+            .structures
+            .iter()
+            .any(|member| {
+                let i = usize::from(member.structure);
+                let Some(tag) = self.biomes[i] else {
+                    return false;
+                };
+                let definition = bake::structure(i);
+                if !structures.contains(&definition.id()) {
+                    return false;
+                }
+                match definition.kind() {
+                    Kind::Jigsaw(settings) => {
+                        pieces::jigsaw::fits(terrain, chunk, self.seed, settings, tag)
+                    }
+                    _ => self
+                        .start_at(terrain, set.index, chunk)
+                        .is_some_and(|start| structures.contains(&start.id())),
+                }
+            })
+    }
+
+    /// The chunk of the closest of `structures` that is placed in
+    /// concentric rings around the origin, as strongholds are.
+    pub fn nearest_in_rings(
+        &self,
+        terrain: &impl Terrain,
+        from: [i32; 2],
+        structures: &[&str],
+    ) -> Option<(i32, i32)> {
+        let (_, rings) = self
+            .rings
+            .iter()
+            .find(|(set, _)| self.may_start(usize::from(*set), structures))?;
+        let [x, z] = rings.nearest(from, terrain.single_biome(), |pos, last| {
+            terrain.biome_with_previous(pos, last)
+        })?;
+        Some((x >> 4, z >> 4))
     }
 
     /// Block coordinates of the closest stronghold in this dimension.
     pub fn nearest_stronghold(&self, terrain: &impl Terrain, from: [i32; 2]) -> Option<[i32; 2]> {
-        self.rings
-            .iter()
-            .find(|(set, _)| bake::set(usize::from(*set)).id == "minecraft:strongholds")?
-            .1
-            .nearest(from, |pos, last| terrain.biome_with_previous(pos, last))
+        let (x, z) = self.nearest_in_rings(terrain, from, &["minecraft:stronghold"])?;
+        Some([x * 16, z * 16])
     }
 
     /// Every structure that starts in `chunk`, in the registry's order.
@@ -834,4 +961,57 @@ fn concurrent_start_lookups_compute_once() {
         single.calls.load(Ordering::SeqCst),
         "concurrent lookups should compute the candidate only once"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn searches_past_the_last_chunk_find_nothing() {
+    struct Plains(u16);
+
+    impl Terrain for Plains {
+        fn height(&self, _: Heightmap, _: i32, _: i32) -> i32 {
+            64
+        }
+        fn biome(&self, _: [i32; 3]) -> u16 {
+            self.0
+        }
+        fn sea_level(&self) -> i32 {
+            63
+        }
+        fn column(&self, _: i32, _: i32) -> Box<[Estimate]> {
+            vec![Estimate::Air; 384].into_boxed_slice()
+        }
+        fn is_cold(&self, _: u16, _: [i32; 3]) -> bool {
+            false
+        }
+    }
+
+    let tag = TagKey::lookup(
+        "minecraft:worldgen/biome",
+        "minecraft:has_structure/village_plains",
+    );
+    let plains = Plains(tag.unwrap().ids()[0]);
+    let structures = Structures::overworld(42);
+    let target = glowberry_data::villagers::MapTarget {
+        structures: &["minecraft:village_plains"],
+        decoration: "",
+        radius: 3,
+        zoom: 0,
+        skip_known: false,
+    };
+    let search = |x: i32, z: i32| {
+        structures.exploration_candidate(&plains, (x >> 4, z >> 4), target, &mut 0)
+    };
+    // The second is past the edge of the world, where vanilla still looks.
+    assert!(search(0, 0).is_some());
+    assert!(search(-30_000_100, -30_000_100).is_some());
+    for (x, z) in [
+        (1 << 30, 0),
+        (2_147_480_000, 0),
+        (i32::MAX, i32::MAX),
+        (i32::MIN, 0),
+        (i32::MIN, i32::MAX),
+    ] {
+        assert_eq!(search(x, z), None, "{x} {z}");
+    }
 }

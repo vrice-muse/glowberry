@@ -1,6 +1,7 @@
 //! A menu and automation both address the live slots by entity id. Pending
 //! loot becomes ordinary contents on the first access, including a break.
 use super::{Game, Player};
+use crate::game::tables::{Cast, Stage, Who};
 use crate::{
     block::BlockWorld,
     entity::{BOATS, CARTS, Slot, intersects, mob::block_at, riding::Cargo},
@@ -14,7 +15,7 @@ use crate::{
 };
 use glowberry_data::Aabb;
 use glowberry_data::property::Direction;
-use glowberry_nbt::{Compound, Tag};
+use glowberry_nbt::Compound;
 use glowberry_protocol::{item::ItemStack, packets::block::BlockPos};
 use glowberry_terrain::random::Rng as _;
 use smallvec::SmallVec;
@@ -70,44 +71,78 @@ impl Game {
             .then_some(slot)
     }
 
-    pub(super) fn unpack_vehicle(&mut self, slot: Slot, luck: f32) {
-        let pos = block_at(self.entities.identity(slot).2);
+    /// Fills the vehicle from its table, and says whether its slots can be
+    /// used. One whose table was stopped keeps it for the next try.
+    /// `opener` is the index of the player who opens it, if one does.
+    #[must_use]
+    pub(super) fn unpack_vehicle(&mut self, slot: Slot, opener: Option<usize>) -> bool {
+        let gone = self.entities.removed(slot);
+        let at = self.entities.identity(slot).2;
+        let pos = block_at(at);
+        let opener = opener.map(|index| &self.players[index]);
         let cargo = self.entities.cargo_mut(slot);
-        if cargo.kind.is_none() || cargo.data().and_then(|n| n.str("LootTable")).is_none() {
-            return;
+        if cargo.kind.is_none() {
+            return true;
         }
-        let Some(Tag::String(table)) = cargo.data_mut().remove("LootTable") else {
-            return;
+        let pending = cargo.data().and_then(|data| {
+            let seed = data.long("LootTableSeed").unwrap_or_default();
+            Some((data.str("LootTable")?.to_owned(), seed))
+        });
+        let Some((table, seed)) = pending else {
+            return true;
         };
-        let seed = cargo
-            .data_mut()
-            .remove("LootTableSeed")
-            .and_then(|tag| tag.as_long())
-            .unwrap_or_default();
+        let (machine, now) = (opener.is_none(), self.world.game_time());
+        if machine && !gone && cargo.retry.holds_back(&table, now) {
+            return false;
+        }
         let mut sequence = loot::Draw::new(&self.world, &table);
-        loot::fill_container(
-            &table,
-            seed,
-            &loot::Breaking {
-                state: self.world.block(pos),
-                pos,
-                tool: &ItemStack::EMPTY,
-                metadata: None,
-                breaker: true,
-                luck,
-                explosion_radius: None,
-                block_at: &|at| self.world.block(at),
-            },
-            &mut sequence,
-            cargo.slots_mut(),
-            &mut Default::default(),
-        );
+        let breaking = loot::Breaking {
+            state: self.world.block(pos),
+            pos,
+            tool: &ItemStack::EMPTY,
+            metadata: None,
+            breaker: true,
+            luck: opener.map_or(0., Player::luck),
+            explosion_radius: None,
+            block_at: &|at| self.world.block(at),
+            stage: Stage::when(|| {
+                let cast = Cast {
+                    this: opener.map(Who::Player),
+                    players: &self.players,
+                    ..Cast::default()
+                };
+                Stage::new(cast).at(at)
+            })
+            .map(|stage| (&self.world, stage)),
+        };
+        let maps = Default::default();
+        let slots = cargo.slots_mut();
+        let mut filled = loot::fill_container(&table, seed, &breaking, &mut sequence, slots, &maps);
+        if filled.is_err() && gone {
+            // There is no next try for this one, so it is vanilla's.
+            let own = loot::Breaking {
+                stage: None,
+                ..breaking
+            };
+            filled = loot::fill_container(&table, seed, &own, &mut sequence, slots, &maps);
+        }
+        if filled.is_err() {
+            if machine {
+                cargo.retry.stopped(&table, now);
+            }
+            return false;
+        }
+        let data = cargo.data_mut();
+        data.remove("LootTable");
+        data.remove("LootTableSeed");
         if seed == 0 {
             sequence.commit(&mut self.world, &table);
         }
+        true
     }
 
     pub(super) fn open_vehicle(&mut self, index: usize, slot: Slot) {
+        let spectator = self.players[index].game_mode == super::GameMode::Spectator;
         if let Some(table) = self
             .entities
             .cargo(slot)
@@ -115,6 +150,10 @@ impl Game {
             .and_then(|nbt| nbt.str("LootTable"))
             .map(str::to_owned)
         {
+            if spectator {
+                self.players[index].refuse_loot();
+                return;
+            }
             self.trigger(
                 index,
                 "minecraft:player_generates_container_loot",
@@ -124,7 +163,9 @@ impl Game {
                 },
             );
         }
-        self.unpack_vehicle(slot, self.players[index].effects.luck());
+        if !self.unpack_vehicle(slot, Some(index)) {
+            return;
+        }
         self.close_open_container(index, false);
         let (id, _, pos) = self.entities.identity(slot);
         let cargo = self.entities.cargo(slot);
@@ -145,7 +186,9 @@ impl Game {
             cargo,
             &mut Player::sink(&player.out),
         ));
-        self.anger_piglins_near_player(index, true);
+        if !spectator {
+            self.anger_piglins_near_player(index, true);
+        }
     }
 
     pub(super) fn container_vehicles(&self, at: BlockPos) -> SmallVec<[Slot; 2]> {
@@ -183,8 +226,7 @@ impl Game {
             .block_random
             .next_int_below(vehicles.len() as i32);
         let slot = vehicles[index as usize];
-        self.unpack_vehicle(slot, 0.);
-        Some(slot)
+        self.unpack_vehicle(slot, None).then_some(slot)
     }
 
     pub(super) fn push_to_vehicle(&mut self, hopper: Container, at: BlockPos) -> bool {
@@ -237,7 +279,9 @@ impl Game {
             return;
         }
         let [x, y, z] = cart.pos;
-        self.unpack_vehicle(slot, 0.);
+        if !self.unpack_vehicle(slot, None) {
+            return;
+        }
         let above = block_at([x, y + 1., z]);
         if let Some(source) = Container::at(&self.world, &self.rules, above) {
             let target = self.entities.cargo_mut(slot);
@@ -247,10 +291,12 @@ impl Game {
                 let effects = level.effects;
                 self.apply_effects(effects);
             } else {
-                source.unpack(&mut self.world);
-                if pull_one(&mut self.world, source, |_, stack| {
-                    target.insert(stack) == 1
-                }) {
+                let ready = source.unpack(&mut self.world);
+                if ready
+                    && pull_one(&mut self.world, source, |_, stack| {
+                        target.insert(stack) == 1
+                    })
+                {
                     self.notify_container_changes();
                 }
             }
@@ -301,11 +347,8 @@ pub(super) fn pull_one(
     source: Container,
     mut insert: impl FnMut(&mut World, &ItemStack) -> bool,
 ) -> bool {
-    for &slot in source.slots(Direction::Down) {
-        let stack = source.get(world, slot);
-        if stack.is_empty() || !source.can_pull(Direction::Down, slot, stack) {
-            continue;
-        }
+    let mut slots = source.slots(Direction::Down);
+    while let Some((slot, stack)) = source.next_pull(world, &mut slots) {
         let one = stack.with_count(1);
         let rest = stack.with_count(stack.count() - 1);
         if insert(world, &one) {

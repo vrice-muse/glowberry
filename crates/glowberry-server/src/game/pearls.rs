@@ -109,6 +109,7 @@ impl Game {
             let _ = self.summon("minecraft:endermite", from, Compound::new());
         }
         let index = self.locate(conn).expect("online pearl owner");
+        self.players[index].vitals.fall_distance = 0.0;
         let index = if self.dimension() != here {
             self.change_dimension(index, here, pos, None, false)
         } else {
@@ -121,9 +122,7 @@ impl Game {
             );
             index
         };
-        let player = &mut self.players[index];
-        player.vitals.fall_distance = 0.0;
-        player.on_ground = false;
+        // Sculk only hears the pearl itself land.
         self.entity_sound_from("minecraft:entity.player.teleport", pos, 1.0, 1.0, 7);
         self.hurt(index, DamageKind::EnderPearl, 5.0);
     }

@@ -1,10 +1,7 @@
 //! Ordered replay of the block phase in tools/fire-probe.
+use crate::world::wait::Wait;
 use glowberry_block_updates::scheduled::TickStorage;
-use std::{
-    fmt::Write,
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{fmt::Write, path::Path};
 
 use glowberry_anvil::{Difficulty, RuleValue, gamerules::find_rule};
 use glowberry_data::{
@@ -21,7 +18,7 @@ use super::{
     redstone::Present,
 };
 use crate::{
-    block::{BlockWorld, Dispense, burning_at, flags},
+    block::{Dispense, burning_at, flags},
     block_entity::{BlockEntityData, StorageBlockEntity, StorageKind},
     entity::{FIREBALLS, TNT},
     world::{Dimension, Traced, chunk::ChunkPos},
@@ -64,12 +61,11 @@ fn reload(dir: &Path) -> Game {
     // Loading a chunk activates its relative delays. Keep time still
     // until both halves of the house are back.
     let clock = game.world.game_time();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut wait = Wait::new("the plot");
     for x in -1..=2 {
         for z in -1..=1 {
             while game.world.chunk(ChunkPos { x, z }).is_none() {
-                assert!(Instant::now() < deadline);
-                std::thread::sleep(Duration::from_millis(1));
+                wait.on_world(&game.world);
                 game.world.tick_at(clock);
             }
         }
@@ -79,7 +75,7 @@ fn reload(dir: &Path) -> Game {
 }
 
 fn light(game: &mut Game, pos: BlockPos) {
-    let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+    let mut level = blocks!(game);
     let state = burning_at(&level, pos).unwrap();
     level.set_block(pos, state, flags::DEFAULT);
     let effects = level.effects;
@@ -90,12 +86,7 @@ pub(super) fn step(game: &mut Game, tick: i64, random_tick: Option<BlockPos>) {
     game.world.tick();
     game.world.block_random = Legacy::new(42 + tick * 100003);
     game.world.begin_block_ticks();
-    let view = Present {
-        players: &game.players,
-        entities: &game.entities,
-    };
-    let mut level =
-        BlockWorld::new(&mut game.world, &game.rules, &mut game.changes).with_entities(&view);
+    let mut level = blocks!(game);
     assert!(level.run_block_ticks().is_none());
     if let Some(pos) = random_tick {
         let state = level.block(pos);
@@ -172,7 +163,7 @@ fn dispense(game: &mut Game, fields: &[&str]) {
     storage.items[0] = ItemStack::new(ItemId::from_name("fire_charge").unwrap(), 2, None);
     game.world
         .set_block_entity(pos, BlockEntityData::Storage(storage));
-    let mut level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes);
+    let mut level = blocks!(game);
     (level.behaviour(state).scheduled_tick)(&mut level, pos, state);
     let effects = level.effects;
     game.apply_effects(effects);
@@ -231,12 +222,7 @@ fn replay(input: &str) -> (String, String) {
                     _ => unreachable!(),
                 };
                 player.position = [2, 3, 4].map(|i| fields[i].parse().unwrap());
-                let view = Present {
-                    players: &game.players,
-                    entities: &game.entities,
-                };
-                let level = BlockWorld::new(&mut game.world, &game.rules, &mut game.changes)
-                    .with_entities(&view);
+                let level = blocks!(game);
                 assert_eq!(level.can_spread_fire(P), fields[5] == "true", "{line}");
             }
             "scatter" => scatter(&mut game, &fields),

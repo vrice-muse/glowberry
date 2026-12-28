@@ -4,24 +4,22 @@
 mod hive;
 #[cfg(test)]
 mod tests;
-pub(in crate::game) use hive::hive_data;
+#[cfg(test)]
+use hive::hive_data;
 
-use super::{
-    Game, Mob, Pursuit, Slot, StoredEntity, Target, distance_squared, hostile, nearest, nether,
-};
+use super::{Game, Mob, Pursuit, Slot, StoredEntity, Target, distance_squared, hostile, nearest};
 use crate::{
-    block::{self, BlockWorld},
+    block::{self},
     entity::{
         intersects,
         mob::{
-            approach_angle, block_at, heading, nether as neutral,
+            FlightGoal, TravelFluid, anger, approach_angle, block_at, heading,
             vanilla::bee::{self, Flight},
         },
     },
     game::{effects::Living, ray::Ray},
     world::World,
 };
-use glowberry_anvil::Difficulty;
 use glowberry_data::{
     Aabb, BlockState,
     property::{Direction, FACING},
@@ -60,6 +58,10 @@ enum Aim {
 /// Face the target before accelerating. Turning changes the direction of
 /// thrust, leaving the worker's momentum to carry it past a narrow gap.
 fn approach(mob: &mut Mob, to: [f64; 3], aim: Aim) {
+    if mob.ty.hooks.flight == Some(FlightGoal::Pollinate) && !mob.flags.no_gravity() {
+        mob.flags.set_no_gravity();
+        mob.sync.dirty = true;
+    }
     let [x, y, z] = mob.pos;
     let [dx, dy, dz] = [to[0] - x, to[1] - y, to[2] - z];
     let horizontal = dx.hypot(dz);
@@ -68,10 +70,10 @@ fn approach(mob: &mut Mob, to: [f64; 3], aim: Aim) {
         mob.head_yaw = mob.yaw;
     }
     mob.pitch = approach_angle(mob.pitch, (-dy).atan2(horizontal).to_degrees() as f32, 20.0);
-    let acceleration = 0.02
-        * mob
-            .registered_attribute("minecraft:flying_speed")
-            .unwrap_or_default();
+    let flying_speed = mob
+        .registered_attribute("minecraft:flying_speed")
+        .unwrap_or_default();
+    let acceleration = 0.02 * flying_speed;
     let speed = match aim {
         Aim::Waypoint(speed) => speed,
         // Workers slow to their pollination speed on the final approach.
@@ -88,85 +90,115 @@ fn approach(mob: &mut Mob, to: [f64; 3], aim: Aim) {
     };
     // From rest on the ground, vanilla moves 0.09 blocks at speed 0.3
     // and 0.04 at 0.2. Lift and forward thrust follow the same square.
+    // In the air, forward and vertical inputs of equal size are scaled back
+    // to unit length together, which caps the thrust of a fast flight.
     let push = if mob.on_ground {
         (mob.speed() * speed).powi(2)
     } else {
-        acceleration * speed
+        0.02 * (flying_speed * speed).min(std::f64::consts::FRAC_1_SQRT_2)
     };
     let (sin, cos) = f64::from(mob.yaw).to_radians().sin_cos();
     mob.vel[0] -= sin * push;
-    mob.vel[1] += dy.signum() * push;
+    // A bee level with its target pushes down, so one that lands runs along
+    // the ground instead of taking off again.
+    mob.vel[1] += if dy > 0.0 { push } else { -push };
     mob.vel[2] += cos * push;
 }
 
+/// An angry bee checks whether to start its attack on one goal update in
+/// every 20 ticks of its life. Until then it wanders as before.
+fn attack_check(mob: &Mob) -> bool {
+    mob.goal_update() && mob.ticks % 20 < 2
+}
+
 impl Game {
-    fn anger_bee(&mut self, slot: Slot, index: usize) {
-        let mob = self.entities.mob_mut(slot);
-        if bee::has(mob, bee::STUNG)
-            || mob.no_ai
-            || mob.health <= 0.0
-            || !hostile::attackable(&self.players[index])
-        {
-            return;
+    pub(crate) fn bee_hurt_by(&mut self, slot: Slot, index: usize) {
+        // A hit before the first turn hurts, but never starts retaliation.
+        if self.entities.mob(slot).ticks != 0 {
+            self.queue_neutral_anger(slot, index);
         }
-        let end = nether::anger_expiry(self.world.game_time(), &mut self.rng);
-        neutral::set_anger(mob, self.players[index].uuid.as_u128(), end);
-        mob.sync.dirty = true;
     }
 
-    pub(super) fn anger_bees(&mut self, [x, y, z]: [f64; 3], index: usize, radius: f64) {
+    pub(crate) fn alert_bees(&mut self, slot: Slot, index: usize) {
+        let pos = self.entities.mob(slot).pos;
+        for mate in self.nearby_bees(Some(slot), pos, 16.0) {
+            self.alert_neutral_mate(mate, index);
+        }
+    }
+
+    fn nearby_bees(
+        &self,
+        source: Option<Slot>,
+        [x, y, z]: [f64; 3],
+        radius: f64,
+    ) -> SmallVec<[Slot; 8]> {
         let bounds = Aabb {
             min: [x - radius, y - 6.0, z - radius],
             max: [x + radius, y + 6.0, z + radius],
         };
         let mut nearby = SmallVec::<[Slot; 8]>::new();
         self.entities.visit_sections(&bounds, |slot| {
-            if slot.is_mob() {
+            if Some(slot) != source && slot.is_mob() {
                 let mob = self.entities.mob(slot);
                 if mob.type_id.name() == bee::NAME
                     && intersects(&bounds, &mob.bbox())
-                    && neutral::anger(mob).is_none()
+                    && if source.is_some() {
+                        !self.neutral_mate_busy(mob)
+                    } else {
+                        anger(mob).is_none()
+                    }
                 {
                     nearby.push(slot);
                 }
             }
         });
-        for slot in nearby {
-            self.anger_bee(slot, index);
+        nearby
+    }
+
+    /// A bee takes its target as its anger starts, but its attack waits for
+    /// the next check. If the bee takes it on a check tick, that check only
+    /// counts the bee's current route as one to the player's block, so the
+    /// attack later keeps flying it. Another hit changes neither the
+    /// wait nor the attack, and nor does anger at a player it cannot target.
+    pub(crate) fn bee_anger_activated(&mut self, slot: Slot, index: usize) {
+        let acquired = self.acquire_on_activate(slot, index);
+        let mob = self.entities.mob_mut(slot);
+        if !acquired || bee::has(mob, bee::ATTACK) {
+            return;
+        }
+        bee::set_attack(mob, bee::ATTACK_TAKEN);
+        if attack_check(mob) {
+            mob.retarget_path(block_at(self.players[index].position));
         }
     }
 
     fn defend(&mut self, slot: Slot, flight: &mut Flight) -> bool {
-        let mob = self.entities.mob(slot);
-        let Some((who, until)) = neutral::anger(mob) else {
+        let range = self.entities.mob(slot).follow_range();
+        let Some(index) = self.neutral_player_target(slot, range) else {
+            bee::set_attack(self.entities.mob_mut(slot), 0);
             return false;
         };
-        let now = self.world.game_time();
-        let index = self.players.iter().position(|p| p.uuid.as_u128() == who);
-        if until <= now || index.is_some_and(|i| !hostile::attackable(&self.players[i])) {
-            let mob = self.entities.mob_mut(slot);
-            neutral::clear_anger(mob);
-            bee::set(mob, bee::ROLLING, false);
-            mob.sync.dirty = true;
-            return false;
-        }
-        let Some(index) = index else { return false };
-        if self.world.difficulty() == Difficulty::Peaceful {
-            return false;
-        }
         let victim = Living::Player(index);
-        let (_, eyes, bounds) = self.melee_target(victim);
+        let (target, eyes, bounds) = self.melee_target(victim);
         let mob = self.entities.mob_mut(slot);
         let close = distance_squared(mob.pos, eyes) < 4.0;
         bee::set(mob, bee::ROLLING, close);
         flight.progress = 0;
+        let start = !bee::has(mob, bee::ATTACKING);
+        if start {
+            if bee::has(mob, bee::ATTACK_TAKEN) || !attack_check(mob) {
+                bee::set_attack(mob, bee::ATTACK_WAITING);
+                self.wander_in_air(slot);
+                return true;
+            }
+            bee::set_attack(mob, bee::ATTACKING);
+        }
         if hostile::melee_reach(mob.bbox(), bounds, 0.8)
             && !Ray::between(mob.pos, eyes).hits_collision(&self.world)
             && self.strike_living(slot, victim, 2.0)
         {
+            self.clear_neutral_anger(slot);
             let mob = self.entities.mob_mut(slot);
-            neutral::clear_anger(mob);
-            bee::set(mob, bee::ROLLING, false);
             bee::set(mob, bee::STUNG, true);
             if !mob.flags.silent() {
                 self.entity_sound(
@@ -177,7 +209,17 @@ impl Game {
                 );
             }
         } else {
-            self.fly_to(slot, eyes, 1.4);
+            let mob = self.entities.mob_mut(slot);
+            mob.chase_melee(
+                &self.world,
+                &mut self.pathfinder,
+                target.feet,
+                start,
+                &mut self.rng,
+            );
+            if let Some(step) = mob.follow_path(&self.world, 1.4) {
+                approach(mob, step.point, Aim::Waypoint(1.4));
+            }
         }
         true
     }
@@ -210,10 +252,26 @@ impl Game {
     }
 
     pub(super) fn fly_bee(&mut self, slot: Slot, target: Option<Target>) -> bool {
-        let mob = self.entities.mob(slot);
+        let mob = self.entities.mob_mut(slot);
         if mob.health <= 0.0 || mob.no_ai {
-            self.entities.mob_mut(slot).reset_navigation();
+            mob.reset_navigation();
             return false;
+        }
+        // A bee has no sound variant. Its spare byte counts consecutive
+        // wet ticks independently of air supply and is never inherited.
+        let wet_ticks = if mob.travel_fluid(&self.world) == Some(TravelFluid::Water) {
+            mob.voice.saturating_add(1)
+        } else {
+            0
+        };
+        mob.voice = wet_ticks;
+        if wet_ticks > 20 {
+            self.damage_mob(slot, 1., "minecraft:drown", None, 0, false);
+            let mob = self.entities.mob_mut(slot);
+            if mob.health <= 0. {
+                mob.reset_navigation();
+                return false;
+            }
         }
         self.entities.mob_mut(slot).clear_drift();
         self.separate_bees(slot);
@@ -409,7 +467,9 @@ impl Game {
         if !self.world.block(plant).data().collision.boxes().is_empty() {
             destination[1] += 0.5;
         }
-        if distance_squared(mob.pos, destination) < 0.25 {
+        // Workers sharing a flower still gather nectar when a neighbour
+        // pushes them away from the centre, up to a block from the hover point.
+        if distance_squared(mob.pos, destination) < 1.0 {
             mob.reset_navigation();
             flight.hovering += 1;
             if flight.hovering.is_multiple_of(60) && !mob.flags.silent() {
@@ -434,7 +494,7 @@ impl Game {
     }
 
     fn pollinate_crops(&mut self, mut pos: BlockPos, flight: &mut Flight) {
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         for _ in 0..2 {
             pos = block::relative(pos, Direction::Down);
             if flight.crops < 10 && block::bee_growth(&mut level, pos) {

@@ -1,4 +1,4 @@
-use glowberry_data::{StaticRegistry, block, enchantments::Action};
+use glowberry_data::{StaticRegistry, block, enchantments::Action, game_event};
 use glowberry_protocol::{
     encode,
     item::ItemStack,
@@ -11,11 +11,14 @@ use smallvec::SmallVec;
 
 use super::{Game, Player, effects::Living};
 use crate::{
-    block::{BlockWorld, flags},
+    block::flags,
     enchantments::{self, FEET, HEAD, MAIN},
     entity::{Entities, Slot, mob::block_at},
     vitals::DamageKind,
 };
+
+/// The widest ring of ice a pack's enchantment can leave.
+const MAX_FROST: f32 = 16.;
 
 const ATTRIBUTES: [(&str, u8, f64); 5] = [
     ("minecraft:mining_efficiency", MAIN, 0.0),
@@ -51,7 +54,9 @@ impl Player {
             return;
         }
         self.location_groups = groups;
-        self.send_effect_attributes(super::effects::AttributeUpdate::Movement);
+        if let Some(body) = self.attribute_packet("minecraft:movement_speed") {
+            self.send_bytes(body);
+        }
         let modifiers: SmallVec<[_; 2]> = self
             .location_modifiers("minecraft:movement_efficiency")
             .collect();
@@ -159,14 +164,30 @@ impl Living {
                 }
                 .at(&game.world, m.type_id.name(), m.pos, m.bbox(), m.vel)
             }
+            Self::Stand(slot) => {
+                let s = game.entities.stand(slot);
+                enchantments::Event {
+                    ground: s.grounded(),
+                    riding: s.vehicle != 0,
+                    tick: s.ticks.into(),
+                    ..Default::default()
+                }
+                .at(
+                    &game.world,
+                    crate::entity::stand::NAME,
+                    s.pos,
+                    s.bounds(),
+                    s.vel,
+                )
+            }
         }
     }
 
     pub(super) fn sound_source(self, game: &Game) -> i32 {
         match self {
             Self::Player(_) => 7,
-            Self::Mob(slot) if game.entities.mob(slot).ty.hostile.is_some() => 5,
-            Self::Mob(_) => 6,
+            Self::Mob(slot) => game.entities.mob(slot).sound_source(),
+            Self::Stand(_) => 6,
         }
     }
 }
@@ -206,7 +227,7 @@ impl Game {
         self.boot_effects(Living::Mob(slot), boots, movement, changed, replaced);
     }
 
-    fn boot_effects(
+    pub(super) fn boot_effects(
         &mut self,
         wearer: Living,
         boots: ItemStack,
@@ -223,6 +244,7 @@ impl Game {
             match wearer {
                 Living::Player(index) => self.players[index].location_groups,
                 Living::Mob(slot) => self.entities.mob(slot).effects.location_groups(),
+                Living::Stand(slot) => self.entities.stand(slot).effects.location_groups(),
             }
         };
         let mut evaluated = 0;
@@ -232,7 +254,8 @@ impl Game {
         for (level, effect) in enchantments::effects(&boots, FEET) {
             match effect.action {
                 Action::LocationWear(_) if changed || replaced => (),
-                Action::Frost(_) if replaced || (changed && matches!(wearer, Living::Mob(_))) => (),
+                Action::Frost(_)
+                    if replaced || (changed && !matches!(wearer, Living::Player(_))) => {}
                 Action::LocationAttribute(group, ..) if changed || replaced => {
                     context.event.active = previous & group != 0;
                 }
@@ -272,7 +295,7 @@ impl Game {
                         {
                             self.wear_equipment(index, 8, cost, 52)
                         }
-                        Living::Mob(slot) if self.wear_mob_armour(slot, 2, "feet", cost) => {
+                        Living::Mob(_) | Living::Stand(_) if self.wear_boots(wearer, cost) => {
                             next = 0;
                             speed = 0.;
                             efficiency = 0.;
@@ -281,8 +304,8 @@ impl Game {
                         _ => (),
                     }
                 }
-                Action::TickSound(sound, volume, min, max) => {
-                    let pitch = min + self.rng.next_f32() * (max - min);
+                Action::TickSound(sound, playback) => {
+                    let [volume, pitch] = playback.map(|p| p.sample(|| self.rng.next_f32()));
                     self.entity_sound_from(
                         sound,
                         [x, y, z],
@@ -291,7 +314,7 @@ impl Game {
                         wearer.sound_source(self),
                     );
                 }
-                Action::TickParticle(name, values) => {
+                Action::TickParticle(name, [height, scale], providers) => {
                     let Some(id) =
                         StaticRegistry::get("minecraft:particle_type").and_then(|r| r.id_of(name))
                     else {
@@ -300,19 +323,18 @@ impl Game {
                     let bounds = wearer.bounds(self);
                     let width = bounds.max[0] - bounds.min[0];
                     let mut offset = || f64::from(self.rng.next_f32() - 0.5) * width;
-                    let scale = values[1].value(level);
                     let packet = encode(&play::LevelParticles {
                         particle_id: id as i32,
                         override_limiter: false,
                         always_show: false,
                         uniform: false,
-                        position: [
-                            x + offset(),
-                            y + f64::from(values[0].value(level)),
-                            z + offset(),
+                        position: [x + offset(), y + f64::from(height), z + offset()],
+                        delta: [
+                            dx as f32 * scale,
+                            providers[0].sample(|| self.rng.next_f32()),
+                            dz as f32 * scale,
                         ],
-                        delta: [dx as f32 * scale, values[2].value(level), dz as f32 * scale],
-                        speed: values[3].value(level),
+                        speed: providers[1].sample(|| self.rng.next_f32()),
                         count: 0,
                     });
                     for viewer in &self.players {
@@ -333,16 +355,43 @@ impl Game {
                         .effects
                         .set_location(next, speed, efficiency);
                 }
+                Living::Stand(slot) => {
+                    self.entities
+                        .stand_mut(slot)
+                        .effects
+                        .set_location(next, speed, efficiency);
+                }
             }
+        }
+    }
+
+    fn wear_boots(&mut self, wearer: Living, cost: u16) -> bool {
+        match wearer {
+            Living::Player(_) => false,
+            Living::Mob(slot) => self.wear_mob_armour(slot, 2, "feet", cost),
+            Living::Stand(slot) => self.wear_stand_gear(slot, crate::entity::stand::FEET, cost),
         }
     }
 
     pub(super) fn wear_mob_armour(&mut self, slot: Slot, index: u8, name: &str, cost: u16) -> bool {
         let mob = self.entities.mob_mut(slot);
+        let id = mob.id;
+        let damage = |mob: &crate::entity::mob::Mob| {
+            (mob.equipment(name)).integer_component("minecraft:damage", Some(0))
+        };
+        let before = damage(mob);
         if !mob.wear_armour(name, cost, &mut self.rng) {
+            if damage(mob) != before {
+                let after = mob.equipment(name);
+                let slots = &[(index, after.public().into_owned())];
+                let body = encode(&play::SetEquipment {
+                    entity_id: id,
+                    slots,
+                });
+                self.broadcast_entity(id, body);
+            }
             return false;
         }
-        let id = mob.id;
         if let Some(&event) = [47, 48, 52, 51, 50, 49].get(usize::from(index)) {
             self.broadcast_entity(
                 id,
@@ -423,13 +472,13 @@ impl Game {
         self.frost_walk(self.players[index].position, radius);
     }
 
-    fn frost_walk(&mut self, position: [f64; 3], radius: f32) {
+    pub(super) fn frost_walk(&mut self, position: [f64; 3], radius: f32) {
         if radius <= 0.0 {
             return;
         }
         let centre = block_at(position);
-        let width = radius.ceil() as i32;
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let width = radius.min(MAX_FROST).ceil() as i32;
+        let mut level = blocks!(self);
         for z in centre.z - width..=centre.z + width {
             for x in centre.x - width..=centre.x + width {
                 if (f64::from(x) + 0.5 - position[0]).hypot(f64::from(z) + 0.5 - position[2])
@@ -486,10 +535,16 @@ impl Game {
                 .and_then(|age| state.with_str("age", age))
                 .unwrap_or(melted)
         };
-        let mut level = BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+        let mut level = blocks!(self);
         let next = if melts { advance(state) } else { state };
         if next != state {
             level.set_block(pos, next, flags::DEFAULT);
+            let event = if next == melted {
+                game_event::BLOCK_DESTROY
+            } else {
+                game_event::BLOCK_CHANGE
+            };
+            level.emit_machine_event(pos, event);
         }
         if next == melted {
             for neighbour in adjacent {

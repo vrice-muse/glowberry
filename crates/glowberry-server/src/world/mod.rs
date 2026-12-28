@@ -20,16 +20,24 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bench;
+pub(crate) mod catalysts;
 pub mod chunk;
 mod chunks;
+pub(crate) mod gateways;
 mod powers;
+pub(crate) mod springs;
+pub(crate) mod vibrations;
 pub use powers::{BeaconTick, ConduitTick};
+mod bonus_chest;
 mod claims;
+pub(crate) mod debug;
 mod dimension;
-#[cfg(feature = "embedded")]
+mod dragon_fight;
+#[cfg(any(test, feature = "embedded"))]
 pub(crate) mod embedded;
-mod end_exit;
-pub(crate) use end_exit::EXIT_CHUNKS;
+pub(crate) mod forced;
+pub(crate) use dragon_fight::{Aftermath, Fight, Stage, gateway_at};
+pub(crate) mod entity_homes;
 pub(crate) mod entity_storage;
 pub mod flat;
 pub(crate) mod fluid;
@@ -40,24 +48,36 @@ mod io;
 mod maps;
 pub(crate) use maps::{Maps, Search as MapSearch};
 mod command_storage;
+pub(crate) mod locate;
 mod lodestones;
 #[cfg(test)]
-mod packet_test;
+pub(crate) mod packet_test;
 pub mod palette;
 #[cfg(test)]
 mod parity_test;
 mod pipeline;
+pub(crate) mod poi;
 mod population;
 mod portals;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pregen;
+mod preset;
+pub(crate) mod raids;
 #[cfg(test)]
 mod save_test;
+pub(crate) mod schedule;
 pub(crate) mod scheduled;
 pub(crate) mod scoreboard;
-mod sequences;
+pub(crate) mod sequences;
+mod steps;
+mod stopwatches;
+pub(crate) mod structures;
+#[cfg(test)]
+pub(crate) mod wait;
 pub(crate) use glowberry_block_updates::sky;
 pub(crate) mod border;
+#[cfg(test)]
+mod monument_tests;
 mod spawn;
 mod storage;
 mod timing;
@@ -72,6 +92,7 @@ pub use view::View;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::host::Instant;
+use glowberry_data::spawns::Spot;
 use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasherDefault, Hasher},
@@ -89,12 +110,12 @@ use std::{
 use bytes::Bytes;
 use chunk::{Chunk, ChunkPos};
 use chunks::Chunks;
+use entity_homes::Homes;
 use entity_storage::{EntityRead, EntityWrite};
-use flat::FlatGenerator;
-use generation::{Nether, Overworld, Terrain};
+use generation::{Overworld, Terrain};
 use glowberry_anvil::{
-    Difficulty, GameRules, LevelData, PlayerData, RuleDef, RuleValue, WeatherData, WorldClocks,
-    WorldGenSettings, level::Spawn,
+    ClockState, Difficulty, GameRules, LevelData, PlayerData, RuleDef, RuleValue, WeatherData,
+    WorldClocks, WorldGenSettings, level::Spawn,
 };
 use glowberry_data::{
     BlockState, block,
@@ -104,25 +125,32 @@ use glowberry_data::{VERSION_NAME, WORLD_VERSION};
 use glowberry_light::{Channel, ChunkLight, Height, LightWorld, LitChunk, Relighter};
 use glowberry_protocol::{
     encode,
-    packets::{block::BlockPos, play::LightUpdate},
+    packets::{
+        block::BlockPos,
+        play::{GameMode, LightUpdate},
+    },
 };
 pub use io::PlayerRead;
-use io::{Io, LevelFile, Request};
+use io::{Arrival, Io, LevelFile, Request};
+use preset::Source;
 use tracing::{error, info};
 
 use crate::{
     block_entity::{
-        BlockEntityData, LocalPos, StorageBlockEntity, StorageKind,
+        BlockEntityData, LocalPos, StorageBlockEntity, StorageKind, TickerKind,
+        command::CommandBlock,
         furnace::{FurnaceKind, Tick as FurnaceTick},
+        structure::{self, StructureBlock},
         transfer::{HopperContents, hopper_facing},
     },
-    config::{Config, LevelType},
+    config::Config,
     entity::mob::MobRegistry,
 };
 
 /// Chunk positions hash with a rotate and a multiply: the light engine
 /// looks chunks up for every voxel it crosses a chunk border into. Entity
-/// ids use it too, for the lookups entity tracking makes each tick.
+/// ids use it too, for the lookups entity tracking makes each tick, and so
+/// do the cells of a path search.
 #[derive(Default)]
 pub struct ChunkHasher(u64);
 
@@ -183,7 +211,7 @@ impl LightWorld for Loaded<'_> {
 
 /// One step of a block update trace, including writes hidden from players.
 #[cfg(test)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Traced {
     Ticker(BlockPos),
     Set(BlockPos, BlockState),
@@ -192,15 +220,28 @@ pub(crate) enum Traced {
     Queued(usize),
     Eject([f64; 3], [f64; 3], glowberry_data::ItemId, i32),
     Sound(glowberry_protocol::packets::block::Sound),
+    NamedNote(BlockPos, Box<str>),
     Level(glowberry_protocol::packets::block::LevelEvent),
     Explosion([f64; 3], f32),
     Scheduled(BlockPos, u16, u32, i8),
+    Heard(u16, [f64; 3]),
+    /// The same with whoever did it and the block it is about, though only
+    /// while something listens.
+    Sent(
+        u16,
+        [f64; 3],
+        vibrations::Cause,
+        Option<glowberry_data::BlockState>,
+    ),
+    /// A player did something that an advancement may ask for.
+    Criterion(i32, Box<str>),
+    /// A command block or cart gives its command.
+    Command([f64; 3], Box<str>),
 }
 
 /// Changes produced by ticking world time and weather for one game tick.
 #[derive(Default)]
 pub struct TimeWeatherStep {
-    pub sync_time: bool,
     pub raining_changed: Option<bool>,
     pub rain_level: Option<f32>,
     pub thunder_level: Option<f32>,
@@ -213,17 +254,34 @@ pub struct TimeWeatherStep {
 struct LevelState {
     improved_carts: bool,
     level: LevelData,
-    /// The data packs found for this world, beyond the baked one.
     packs: crate::packs::Packs,
+    /// Where packs for every world are looked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    mods: std::borrow::Cow<'static, Path>,
+    /// Names the registry entries the packs supplied when the world opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    pack_entries: Option<[u8; 20]>,
+    functions: crate::packs::FunctionFiles,
+    /// Functions waiting for their game time.
+    schedule: schedule::Schedule,
     seed: i64,
     spawn: Spawn,
     flat: bool,
+    /// Whether the overworld is the debug world.
+    debug: bool,
+    /// The chunk that gets a chest of supplies when it is first made.
+    bonus_chest: Option<ChunkPos>,
+    /// The generators of the Nether and the End if either has another than
+    /// vanilla's usual one.
+    others: Option<Box<[Source; 2]>>,
     generate_structures: bool,
     #[cfg(not(target_arch = "wasm32"))]
     worldgen_threads: usize,
     game_rules: GameRules,
     fluid_sources: fluid::Sources,
-    clocks: WorldClocks,
+    clocks: Box<[ClockState]>,
+    clocks_extra: Option<Box<WorldClocks>>,
+    overworld_clock_id: usize,
     weather: WeatherData,
     board: scoreboard::Board,
     storage: command_storage::Storage,
@@ -237,28 +295,38 @@ struct LevelState {
     /// Player files read since the game thread last asked.
     players_read: Vec<PlayerRead>,
     maps: Maps,
+    structures: structures::Shelf,
     sequences: glowberry_nbt::Compound,
     sequences_changed: bool,
     save_sequences: bool,
+    /// Sequences a trade still drawing has a copy of, until something else
+    /// writes them.
+    held_sequences: smallvec::SmallVec<[&'static str; 1]>,
+    stopwatches: stopwatches::Stopwatches,
     /// The overworld's IO thread, which also keeps `level.dat` and the
     /// player files, so a save and the read after it stay in order.
     files: Sender<Request>,
     /// Held for as long as the world is open.
     #[cfg(not(target_arch = "wasm32"))]
-    _lock: Option<File>,
+    _lock: Option<SessionLock>,
 }
 
 pub enum InventoryTick {
     Furnace(FurnaceTick),
     Playlist,
+    /// A playing jukebox sends a beat every second.
+    Beat,
     SongEnded,
     Campfire([glowberry_protocol::item::ItemStack; 4]),
     Brewing,
     CraftEnded,
     Hopper(HopperTick),
     Hive,
+    Sensor,
+    Sculk,
     Beacon(BeaconTick),
     Conduit(ConduitTick),
+    Gateway,
     Idle,
 }
 
@@ -285,9 +353,6 @@ enum TickerStatus {
 }
 
 impl InventoryTicker {
-    /// A loaded chunk registers tickers in the iteration order of its fastutil
-    /// position map. Rebuild only the slot indices, including non-ticking block
-    /// entities because they affect collisions and when the table doubles.
     fn load_chunk(tickers: &mut Vec<Self>, pos: ChunkPos, chunk: &Chunk) {
         let entries = &chunk.block_entities;
         let mut ticking = entries.iter().filter(|entry| entry.data.ticks_in_order());
@@ -296,7 +361,20 @@ impl InventoryTicker {
             tickers.push(Self::for_entity(first.pos.world_pos(pos), &first.data));
             return;
         }
+        for local in Self::load_order(pos, chunk) {
+            if let Some(entry) = chunk.block_entity(local)
+                && entry.data.ticks_in_order()
+            {
+                tickers.push(Self::for_entity(entry.pos.world_pos(pos), &entry.data));
+            }
+        }
+    }
 
+    /// A loaded chunk registers its block entities in the iteration order of
+    /// its fastutil position map. Rebuild only the slot indices, including
+    /// non-ticking block entities because they affect collisions and when the
+    /// table doubles.
+    fn load_order(pos: ChunkPos, chunk: &Chunk) -> impl Iterator<Item = LocalPos> + use<> {
         // Empty containers and decorative blocks can have no stored data here.
         // Check each palette first and unpack only sections with block entities.
         let mut positions = smallvec::SmallVec::<[LocalPos; 32]>::new();
@@ -350,17 +428,15 @@ impl InventoryTicker {
                 slots = larger;
             }
         }
-        for index in slots.into_iter().rev().filter(|&i| i != u32::MAX) {
-            if let Some(entry) = chunk.block_entity(positions[index as usize])
-                && entry.data.ticks_in_order()
-            {
-                tickers.push(Self::for_entity(entry.pos.world_pos(pos), &entry.data));
-            }
-        }
+        let filled = slots.into_iter().rev().filter(|&i| i != u32::MAX);
+        filled.map(move |index| positions[index as usize])
     }
 
     fn for_entity(pos: BlockPos, data: &BlockEntityData) -> Self {
         let mut ticker = Self::new(pos);
+        if matches!(data, BlockEntityData::Sensor(sensor) if sensor.flight().is_none()) {
+            ticker.status = TickerStatus::Sleeping;
+        }
         if let BlockEntityData::Storage(storage) = data
             && matches!(
                 &*storage.items,
@@ -481,6 +557,14 @@ pub(crate) struct Heart {
     pub pulse: u8,
 }
 
+/// The body of an entity that everybody else can stand on and walks into. It
+/// is filed again after each of its moves.
+pub(crate) struct SolidBody {
+    pub id: i32,
+    filed: i64,
+    pub bounds: glowberry_data::Aabb,
+}
+
 /// One dimension of a world: its chunks, light, pending ticks and IO.
 /// Cumulative work counters the embedded host reads for /metrics.
 #[derive(Clone, Copy, Default)]
@@ -498,6 +582,7 @@ pub(crate) struct WorldPerf {
 pub struct World {
     dimension: Dimension,
     height: Height,
+    sea_level: i32,
     #[cfg(not(target_arch = "wasm32"))]
     dir: PathBuf,
     chunks: Chunks,
@@ -505,8 +590,8 @@ pub struct World {
     inventory_tickers: Vec<InventoryTicker>,
     ticking_inventories: bool,
     inventories_pending: bool,
-    /// Loaded monster spawners, which count down while a player is near.
-    spawner_tickers: Vec<BlockPos>,
+    /// Loaded spawners, which act while a player is near.
+    nbt_tickers: Vec<(BlockPos, TickerKind)>,
     /// Blocks pistons are moving, in the order they set off, which is the
     /// order they advance and arrive in.
     pub(crate) moving_blocks: Vec<BlockPos>,
@@ -516,8 +601,14 @@ pub struct World {
     /// Open sign editors only. Removing the block revokes the edit even if
     /// another sign takes its place in the same tick.
     pub(crate) sign_editors: HashMap<BlockPos, (i32, bool)>,
+    /// Command blocks whose command has yet to finish, each with the number
+    /// of its run. Replacing the block takes it off, so the run can't pass
+    /// its result to the block that comes after it.
+    pub(crate) running_commands: Vec<(BlockPos, u32)>,
     pub(crate) open_inventories: OpenInventories,
     pub(crate) shulker_lids: Vec<(BlockPos, u8)>,
+    /// Bodies that other entities stand on.
+    pub(crate) solid_bodies: Vec<SolidBody>,
     /// Deactivation sounds for block changes, including plain replacements.
     pub(crate) removed_beacons: Vec<BlockPos>,
     /// Containers whose contents changed, for the comparators reading them.
@@ -532,6 +623,8 @@ pub struct World {
     light: Relighter,
     /// Requested but still waiting on IO, generation or lighting.
     loading: HashSet<ChunkPos>,
+    /// Edges that left the world while an adjacent load was in flight.
+    departing: HashMap<ChunkPos, Vec<population::DepartedFace>>,
     /// Chunks that have come back from the IO thread, ever.
     arrived: u64,
     /// Perf counters for the host (cumulative + last tick), mc-gonyo.
@@ -543,9 +636,10 @@ pub struct World {
     /// Recent surface-class edits and chunk loads/unloads for the path cache.
     surface_changes: crate::entity::physics::ChangeLog,
     io: Io,
+    homes: Homes,
     mobs: Arc<MobRegistry>,
     pub block_rules: Arc<crate::block::Rules>,
-    overworld: Option<Arc<generation::Overworld>>,
+    overworld: Option<Arc<Overworld>>,
     /// The staged generator, for pregeneration in a recorded order.
     staged: Option<Arc<dyn generation::Staged>>,
     /// Game time in ticks, as `level.dat` stores it. Every open dimension
@@ -562,13 +656,26 @@ pub struct World {
     /// Block changes and block events in the order they happened.
     #[cfg(test)]
     pub(crate) trace: Option<Vec<Traced>>,
+    /// Surface animal-light columns seen by population at promotion, before
+    /// `finish_generating` drops `GenerationData`.
+    #[cfg(test)]
+    population_surface_lit: HashMap<ChunkPos, [bool; 256]>,
+    step_triggers: steps::Triggers,
+    listeners: vibrations::Listeners,
+    catalysts: catalysts::Catalysts,
+    springs: springs::Springs,
+    /// Whose doing the events of the moment are.
+    cause: vibrations::Cause,
     /// Loaded daylight detectors, which look at the sky once a second.
     daylight_detectors: Vec<BlockPos>,
     pub(crate) hearts: Vec<Heart>,
     portals: portals::Portals,
     pub(crate) lodestones: lodestones::Lodestones,
+    pub(crate) forced: forced::Forced,
     pub(crate) claims: claims::Claims,
-    end_exit: end_exit::Exit,
+    pub(crate) raids: raids::Raids,
+    /// The End's dragon, where there is an End to have one.
+    pub(crate) fight: Option<Box<Fight>>,
     /// Only non-empty entity chunks and read errors need a game-thread reply.
     entities_read: Vec<(ChunkPos, Result<Box<EntityRead>, ()>)>,
     /// `None` while the game thread is working in another dimension.
@@ -582,6 +689,11 @@ impl World {
 
     pub(crate) fn maps(&mut self) -> &mut Maps {
         &mut self.state_mut().maps
+    }
+
+    /// The structures players have saved.
+    pub(crate) fn structures(&mut self) -> &mut structures::Shelf {
+        &mut self.state_mut().structures
     }
 
     /// Opens the world folder `config.world`, creating a world of
@@ -598,7 +710,18 @@ impl World {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn open_with_packs(config: &Config, mobs: MobRegistry, mods: &Path) -> Result<Self, String> {
-        Self::open_with_content(config, mobs, mods, |_| Ok(()))
+        Self::open_with_content(config, mobs, mods, |files| {
+            let Some(overlay) = files else { return Ok(()) };
+            let dir = std::env::var_os("GLOWBERRY_DATA_DIR")
+                .ok_or("registry packs need the server's content loader or GLOWBERRY_DATA_DIR")?;
+            let base =
+                glowberry_bake::DirSource::new(Path::new(&dir)).map_err(|e| e.to_string())?;
+            glowberry_bake::open_memory(
+                &[glowberry_data::IMAGE],
+                &glowberry_bake::LayeredSource { base, overlay },
+            )
+            .map_err(|e| e.to_string())
+        })
     }
 
     /// Select packs under the world lock, before the first content lookup.
@@ -628,76 +751,104 @@ impl World {
         }
         // Before a new world is created or any chunk is made: a pack that
         // changes world generation has to stop this here.
+        let folders = crate::packs::Folders {
+            mods: mods.to_owned(),
+            world: dir.clone(),
+        };
         let crate::packs::Opened {
             packs,
             lists: pack_lists,
-            recipes,
-        } = crate::packs::open(mods, dir, saved.as_ref())?;
-        open(recipes)?;
-        let (mut level, terrain, seed) = match saved {
+            mut loaded,
+            carts,
+        } = crate::packs::open(&folders, saved.as_ref(), config)?;
+        let pack_entries = loaded.registries.id();
+        loaded.registries.open(open)?;
+        let functions = loaded.functions;
+        // The commands these can name tags in aren't there to check yet.
+        let mut missing = None;
+        let (tables, ()) = glowberry_data::reload::prepare(loaded.layers, loaded.below, || {
+            missing = glowberry_data::registries::check_tags().err();
+            crate::game::tables::check()
+        })
+        .map_err(|e| format!("can't load the data packs: {e}"))?;
+        if let Some(missing) = missing {
+            return Err(loaded.registries.blame(&missing));
+        }
+        if !tables.is_current() {
+            tables.install();
+            crate::memory::trim();
+        }
+        let (mut level, made) = match saved {
             Some(mut level) => {
+                level.set_game_type(config.game_mode as i32);
                 level.set_difficulty(config.difficulty);
-                let (terrain, seed) = existing_terrain(dir)?;
-                (level, terrain, seed)
+                (level, existing_generators(dir)?)
             }
-            None => create(dir, config)?,
+            None => create(dir, config, |level| {
+                if carts {
+                    crate::packs::improve_carts(level);
+                }
+                if let Some(lists) = &pack_lists {
+                    level.set_data_packs(&lists.enabled, &lists.disabled);
+                }
+            })?,
         };
+        let Generators {
+            terrain,
+            sources,
+            seed,
+            structures: generate_structures,
+        } = made;
         if let Some(lists) = pack_lists {
             level.set_data_packs(&lists.enabled, &lists.disabled);
         }
-        let overworld = match &terrain {
-            Terrain::Normal(overworld) => Some(overworld.clone()),
-            Terrain::Flat(_) | Terrain::Villages(_) | Terrain::Nether(_) | Terrain::End(_) => None,
-        };
+        let overworld = terrain.overworld();
+        let sea_level = terrain.sea_level();
         let staged = terrain.staged();
-        let flat = overworld.is_none();
         if let Some(staged) = &staged {
             staged.set_peaceful(level.difficulty() == Difficulty::Peaceful);
         }
         // Only a level.dat edited by hand lacks a spawn.
-        let spawn = level.spawn().unwrap_or_else(|| Spawn {
-            pos: match &terrain {
-                Terrain::Flat(flat) => [0, flat.surface_y(), 0],
-                Terrain::Villages(villages) => [0, villages.flat.surface_y(), 0],
-                Terrain::Normal(overworld) => spawn::find(&overworld.generator),
-                Terrain::Nether(_) | Terrain::End(_) => {
-                    unreachable!("a world opens in the overworld")
-                }
-            },
-            yaw: 0.0,
-            pitch: 0.0,
-        });
+        let spawn = level.spawn().unwrap_or_else(|| first_spawn(&terrain));
+        let mut unreadable = Vec::new();
         let game_rules = match GameRules::read(dir) {
             Ok(Some(rules)) => rules,
             Ok(None) => GameRules::new(WORLD_VERSION),
             Err(e) => {
+                unreadable.push("data/minecraft/game_rules.dat");
                 tracing::warn!("can't read game_rules.dat ({e}); using defaults");
                 GameRules::new(WORLD_VERSION)
             }
         };
-        let clocks = match WorldClocks::read(dir) {
+        let clocks_saved = match WorldClocks::read(dir) {
             Ok(Some(clocks)) => clocks,
             Ok(None) => WorldClocks::new(WORLD_VERSION),
             Err(e) => {
+                unreadable.push("data/minecraft/world_clocks.dat");
                 tracing::warn!("can't read world_clocks.dat ({e}); starting at 0");
                 WorldClocks::new(WORLD_VERSION)
             }
         };
+        let (clocks, clocks_extra) = Self::load_clock_states(clocks_saved);
+        let overworld_clock_id = Dimension::Overworld
+            .default_clock_id()
+            .expect("overworld has default clock") as usize;
         let weather = match WeatherData::read(dir) {
             Ok(Some(weather)) => weather,
             Ok(None) => WeatherData::new(WORLD_VERSION),
             Err(e) => {
+                unreadable.push("data/minecraft/weather.dat");
                 tracing::warn!("can't read weather.dat ({e}); starting clear");
                 WeatherData::new(WORLD_VERSION)
             }
         };
         let rain_level = if weather.raining { 1.0 } else { 0.0 };
         let thunder_level = if weather.thundering { 1.0 } else { 0.0 };
-        let sky_darken = sky::darken(clocks.overworld_ticks(), rain_level, thunder_level);
-        let generate_structures = WorldGenSettings::read(dir)
-            .ok()
-            .flatten()
-            .is_none_or(|settings| settings.generates_structures());
+        let sky_darken = sky::darken(
+            clocks[overworld_clock_id].total_ticks,
+            rain_level,
+            thunder_level,
+        );
         let dimension = Dimension::Overworld;
         let (sequences, save_sequences) = sequences::load(
             glowberry_anvil::world_state::read_saved_data(&dir.join(sequences::FILE))
@@ -708,23 +859,40 @@ impl World {
             tracing::warn!(%error, "cannot read map ids, disabling map extension");
             i32::MAX
         });
+        let mut homes = Homes::new(dimension);
+        homes.regions = glowberry_anvil::RegionOptions {
+            compression: config.region_compression,
+            sync: config.sync_chunk_writes,
+        };
         let io = Io::start(
             dir.to_owned(),
             dimension,
             terrain,
+            seed,
             config.worldgen_threads,
             mobs.clone(),
+            homes.clone(),
+            #[cfg(test)]
+            config.inline_io,
         );
+        for file in unreadable {
+            io.send(Request::Protect(file));
+        }
         let state = LevelState {
             improved_carts: crate::packs::improved_carts(&level),
             seed,
             spawn,
-            flat,
+            flat: sources[0].is_flat(),
+            debug: sources[0] == Source::Debug,
+            bonus_chest: bonus_chest::planned(&level),
+            others: preset::others(sources),
             generate_structures,
             worldgen_threads: config.worldgen_threads,
             fluid_sources: fluid::Sources::from_rules(&game_rules),
             game_rules,
             clocks,
+            clocks_extra,
+            overworld_clock_id,
             weather,
             storage: command_storage::Storage::open(dir),
             board: scoreboard::Board::load(|path| {
@@ -747,11 +915,28 @@ impl World {
             sequences,
             save_sequences,
             sequences_changed: false,
+            held_sequences: Default::default(),
+            stopwatches: stopwatches::Stopwatches::load(
+                glowberry_anvil::world_state::read_saved_data(&dir.join(stopwatches::FILE))
+                    .map(|saved| saved.map(|(data, _)| data)),
+            ),
             maps: Maps::new(last_map, io.requests()),
+            structures: structures::Shelf::new(io.requests()),
             files: io.requests(),
             _lock: Some(lock),
             level,
             packs,
+            mods: if mods == Path::new(crate::packs::MODS_DIR) {
+                Path::new(crate::packs::MODS_DIR).into()
+            } else {
+                mods.to_owned().into()
+            },
+            pack_entries,
+            functions,
+            schedule: schedule::Schedule::load(
+                glowberry_anvil::world_state::read_saved_data(&dir.join(schedule::FILE))
+                    .map(|saved| saved.map(|(data, _)| data)),
+            ),
         };
         let mut world = Self::empty(
             dimension,
@@ -759,11 +944,12 @@ impl World {
             io,
             mobs,
             Arc::new(crate::block::Rules::vanilla()),
-            portals::Portals::read(dir, dimension),
+            Default::default(),
+            homes,
         );
-        world.claims = claims::Claims::read(dir, dimension);
-        world.lodestones = lodestones::Lodestones::read(dir, dimension);
+        world.read_landmarks();
         world.overworld = overworld;
+        world.sea_level = sea_level;
         world.staged = staged;
         world.time = state.level.time();
         world.state = Some(Box::new(state));
@@ -786,7 +972,10 @@ impl World {
             pitch: 0.0,
         };
         let level = LevelData::new("bench", VERSION_NAME, WORLD_VERSION, spawn);
-        let clocks = WorldClocks::new(WORLD_VERSION);
+        let (clocks, clocks_extra) = Self::load_clock_states(WorldClocks::new(WORLD_VERSION));
+        let overworld_clock_id = Dimension::Overworld
+            .default_clock_id()
+            .expect("overworld has default clock") as usize;
         let weather = WeatherData::new(WORLD_VERSION);
         let game_rules = GameRules::new(WORLD_VERSION);
         let state = LevelState {
@@ -794,12 +983,17 @@ impl World {
             seed,
             spawn,
             flat: false,
+            debug: false,
+            bonus_chest: None,
+            others: None,
             generate_structures: structures,
             worldgen_threads: 0,
             fluid_sources: fluid::Sources::from_rules(&game_rules),
             game_rules,
-            sky_darken: sky::darken(clocks.overworld_ticks(), 0.0, 0.0),
+            sky_darken: sky::darken(clocks[overworld_clock_id].total_ticks, 0.0, 0.0),
             clocks,
+            clocks_extra,
+            overworld_clock_id,
             weather,
             board: Default::default(),
             storage: Default::default(),
@@ -812,11 +1006,18 @@ impl World {
             sequences: Default::default(),
             save_sequences: true,
             sequences_changed: false,
+            held_sequences: Default::default(),
+            stopwatches: Default::default(),
             maps: Maps::new(-1, io.requests()),
+            structures: structures::Shelf::new(io.requests()),
             files: io.requests(),
             _lock: None,
             level,
             packs: Default::default(),
+            mods: Path::new(crate::packs::MODS_DIR).into(),
+            pack_entries: None,
+            functions: Default::default(),
+            schedule: Default::default(),
         };
         let mut world = Self::empty(
             dimension,
@@ -825,6 +1026,7 @@ impl World {
             Arc::new(MobRegistry::vanilla()),
             Arc::new(crate::block::Rules::vanilla()),
             portals::Portals::default(),
+            Homes::new(dimension),
         );
         world.staged = Some(overworld.clone());
         world.overworld = Some(overworld);
@@ -836,22 +1038,24 @@ impl World {
     /// worldgen threads. Call it on the dimension the game thread is in.
     pub fn open_dimension(&self, dimension: Dimension) -> Self {
         let state = self.state();
-        let terrain = match dimension {
-            Dimension::Overworld => unreachable!("the overworld opens with the world"),
-            Dimension::Nether => {
-                Terrain::Nether(Arc::new(Nether::new(state.seed, state.generate_structures)))
-            }
-            Dimension::End => Terrain::End(Arc::new(generation::End::new(state.seed))),
+        let source = match (&state.others, dimension) {
+            (_, Dimension::Overworld) => unreachable!("the overworld opens with the world"),
+            (None, _) => &Source::OWN,
+            (Some(others), Dimension::Nether) => &others[0],
+            (Some(others), Dimension::End) => &others[1],
         };
+        let terrain = source.terrain(dimension, state.seed, state.generate_structures);
         info!(dimension = dimension.id(), "opening a dimension");
-        #[cfg(feature = "embedded")]
+        #[cfg(any(test, feature = "embedded"))]
         if let Some(files) = self.io.files() {
             let mut world = Self::in_memory(
                 files,
                 dimension,
                 terrain,
+                state.seed,
                 self.mobs.clone(),
                 self.block_rules.clone(),
+                self.homes.in_dimension(dimension),
             );
             world.time = self.time;
             return world;
@@ -861,12 +1065,17 @@ impl World {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let staged = terrain.staged();
+            let sea_level = terrain.sea_level();
             let io = Io::start(
                 self.dir.clone(),
                 dimension,
                 terrain,
+                state.seed,
                 state.worldgen_threads,
                 self.mobs.clone(),
+                self.homes.in_dimension(dimension),
+                #[cfg(test)]
+                self.io.is_inline(),
             );
             let mut world = Self::empty(
                 dimension,
@@ -874,14 +1083,15 @@ impl World {
                 io,
                 self.mobs.clone(),
                 self.block_rules.clone(),
-                portals::Portals::read(&self.dir, dimension),
+                Default::default(),
+                self.homes.in_dimension(dimension),
             );
-            world.claims = claims::Claims::read(&self.dir, dimension);
-            world.lodestones = lodestones::Lodestones::read(&self.dir, dimension);
+            world.read_landmarks();
             if dimension == Dimension::End {
-                world.end_exit = end_exit::Exit::read(&self.dir);
+                world.fight = Fight::open(&self.dir, state.seed);
             }
             world.staged = staged;
+            world.sea_level = sea_level;
             world.time = self.time;
             world
         }
@@ -894,22 +1104,26 @@ impl World {
         mobs: Arc<MobRegistry>,
         block_rules: Arc<crate::block::Rules>,
         portals: portals::Portals,
+        homes: Homes,
     ) -> Self {
         Self {
             dimension,
             height: dimension.height(),
+            sea_level: 63,
             #[cfg(not(target_arch = "wasm32"))]
             dir,
             chunks: Chunks::new(io.saves()),
             inventory_tickers: Vec::new(),
             ticking_inventories: false,
             inventories_pending: false,
-            spawner_tickers: Vec::new(),
+            nbt_tickers: Vec::new(),
             moving_blocks: Vec::new(),
             handling_tick: false,
             open_inventories: OpenInventories::default(),
             shulker_lids: Vec::new(),
+            solid_bodies: Vec::new(),
             sign_editors: HashMap::new(),
+            running_commands: Vec::new(),
             removed_beacons: Vec::new(),
             container_changes: Vec::new(),
             brush_previews: Vec::new(),
@@ -919,12 +1133,14 @@ impl World {
             ),
             light: Relighter::new(dimension.height()),
             loading: HashSet::new(),
+            departing: HashMap::new(),
             arrived: 0,
             perf: WorldPerf::default(),
             block_revision: 0,
             path_changes: Default::default(),
             surface_changes: Default::default(),
             io,
+            homes,
             mobs,
             block_rules,
             overworld: None,
@@ -937,12 +1153,21 @@ impl World {
             torch_toggles: Vec::new(),
             #[cfg(test)]
             trace: None,
+            #[cfg(test)]
+            population_surface_lit: HashMap::new(),
+            step_triggers: steps::Triggers::default(),
+            listeners: vibrations::Listeners::default(),
+            catalysts: Default::default(),
+            springs: Default::default(),
+            cause: vibrations::Cause::default(),
             daylight_detectors: Vec::new(),
             hearts: Vec::new(),
             portals,
             claims: Default::default(),
+            raids: Default::default(),
             lodestones: Default::default(),
-            end_exit: end_exit::Exit::IDLE,
+            forced: Default::default(),
+            fight: None,
             entities_read: Vec::new(),
             state: None,
         }
@@ -1003,31 +1228,83 @@ impl World {
         self.state().seed
     }
 
+    pub(super) fn load_clock_states(
+        saved: WorldClocks,
+    ) -> (Box<[ClockState]>, Option<Box<WorldClocks>>) {
+        let known = glowberry_data::world_clocks();
+        let clocks = known.iter().map(|id| saved.state(id)).collect();
+        let extra = saved.has_extra(known).then(|| Box::new(saved));
+        (clocks, extra)
+    }
+
     pub fn game_time(&self) -> i64 {
         self.time
     }
 
-    pub fn end_time(&self) -> i64 {
-        self.state().clocks.end_ticks()
+    pub fn clocks(&self) -> &[ClockState] {
+        &self.state().clocks
+    }
+
+    pub fn clock(&self, id: u32) -> ClockState {
+        self.state().clocks[id as usize]
+    }
+
+    pub fn set_clock_ticks(&mut self, id: u32, ticks: i64) {
+        let clock = &mut self.state_mut().clocks[id as usize];
+        clock.total_ticks = ticks.max(0);
+        clock.partial_tick = 0.0;
+    }
+
+    pub fn add_clock_ticks(&mut self, id: u32, delta: i64) -> i64 {
+        let clock = &mut self.state_mut().clocks[id as usize];
+        clock.total_ticks = clock.total_ticks.saturating_add(delta).max(0);
+        clock.total_ticks
+    }
+
+    pub fn set_clock_paused(&mut self, id: u32, paused: bool) -> bool {
+        let clock = &mut self.state_mut().clocks[id as usize];
+        if clock.paused == paused {
+            return false;
+        }
+        clock.paused = paused;
+        true
+    }
+
+    pub fn set_clock_rate(&mut self, id: u32, rate: f32) -> bool {
+        let clock = &mut self.state_mut().clocks[id as usize];
+        if clock.rate == rate {
+            return false;
+        }
+        clock.rate = rate;
+        true
     }
 
     pub fn day_time(&self) -> i64 {
-        self.state().clocks.overworld_ticks()
+        let state = self.state();
+        state.clocks[state.overworld_clock_id].total_ticks
     }
 
+    #[cfg(test)]
     pub fn set_day_time(&mut self, ticks: i64) {
-        self.state_mut().clocks.set_overworld_ticks(ticks.max(0));
-    }
-
-    pub fn add_day_time(&mut self, delta: i64) {
-        let clocks = &mut self.state_mut().clocks;
-        let next = clocks.overworld_ticks().saturating_add(delta).max(0);
-        clocks.set_overworld_ticks(next);
+        let id = self.state().overworld_clock_id as u32;
+        self.set_clock_ticks(id, ticks);
     }
 
     #[cfg(test)]
     pub(crate) fn set_cart_experiment(&mut self, enabled: bool) {
-        self.state_mut().improved_carts = enabled;
+        let state = self.state_mut();
+        state.improved_carts = enabled;
+        let mut features = vec![glowberry_nbt::Tag::string("minecraft:vanilla")];
+        if enabled {
+            features.push(glowberry_nbt::Tag::string(
+                "minecraft:minecart_improvements",
+            ));
+        }
+        state.level.data.insert("enabled_features", features);
+    }
+
+    pub fn has_feature(&self, feature: &str) -> bool {
+        crate::packs::has_feature(&self.state().level, feature)
     }
 
     pub fn cart_speed_limit(&self) -> Option<f64> {
@@ -1061,7 +1338,6 @@ impl World {
         self.has_weather() && self.state().weather.raining
     }
 
-    #[cfg(test)]
     pub fn is_thundering(&self) -> bool {
         self.has_weather() && self.state().weather.thundering
     }
@@ -1075,8 +1351,65 @@ impl World {
         self.rain_level() * self.thunder_level() > 0.9
     }
 
+    /// The packs' function files, once.
+    pub(crate) fn take_functions(&mut self) -> crate::packs::FunctionFiles {
+        std::mem::take(&mut self.state_mut().functions)
+    }
+
     pub fn packs(&self) -> &crate::packs::Packs {
         &self.state().packs
+    }
+
+    /// Where to look for data packs. `None` for a world held in memory.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pack_folders(&self) -> Option<crate::packs::Folders> {
+        (!self.dir.as_os_str().is_empty()).then(|| crate::packs::Folders {
+            mods: self.state().mods.clone().into_owned(),
+            world: self.dir.clone(),
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn saved_packs(&self) -> crate::packs::Saved {
+        crate::packs::saved(&self.state().level)
+    }
+
+    /// Takes note of what a look through the folders found.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_packs(&mut self, packs: crate::packs::Packs) {
+        self.state_mut().packs = packs;
+    }
+
+    /// Which packs are on, for the next save of `level.dat`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_pack_lists(&mut self, lists: &crate::packs::Lists) {
+        let level = &mut self.state_mut().level;
+        level.set_data_packs(&lists.enabled, &lists.disabled);
+    }
+
+    /// Names the packs' registry entries in use, which a reload can't replace.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pack_entries(&self) -> Option<[u8; 20]> {
+        self.state().pack_entries
+    }
+
+    /// Has the furnaces look their recipes up again after a reload.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn refresh_recipes(&mut self) {
+        self.chunks.refresh_recipes();
+    }
+
+    /// Ends a storm at once, without the usual fade.
+    #[cfg(test)]
+    pub fn clear_skies(&mut self) {
+        self.set_weather(0, 0, false, false);
+        let state = self.state_mut();
+        (state.rain_level, state.thunder_level) = (0., 0.);
+    }
+
+    #[cfg(test)]
+    pub fn set_rain_level(&mut self, level: f32) {
+        self.state_mut().rain_level = level;
     }
 
     pub fn rain_level(&self) -> f32 {
@@ -1111,15 +1444,21 @@ impl World {
         self.save_file(LevelFile::Weather(self.state().weather.clone()));
     }
 
-    /// Advances the overworld day/night clock and weather cycle by one tick.
-    pub fn step_time_and_weather(&mut self) -> TimeWeatherStep {
-        let time = self.time;
+    /// Darkens the sky for the overworld clock and the current weather.
+    pub fn settle_sky(&mut self) {
         let state = self.state_mut();
-        let hour = state.clocks.overworld_ticks();
-        if state.game_rules.advance_time() {
-            state.clocks.advance();
-        }
+        let hour = state.clocks[state.overworld_clock_id].total_ticks;
+        state.sky_darken = sky::darken(hour, state.rain_level, state.thunder_level);
+    }
 
+    /// Advances the world clocks and overworld weather cycle by one tick.
+    pub fn step_time_and_weather(&mut self) -> TimeWeatherStep {
+        let state = self.state_mut();
+        if state.game_rules.advance_time() {
+            for clock in &mut state.clocks {
+                clock.advance();
+            }
+        }
         let weather = &mut state.weather;
         if state.game_rules.advance_weather() {
             if weather.clear_weather_time > 0 {
@@ -1159,20 +1498,37 @@ impl World {
             (state.rain_level + if weather.raining { 0.01 } else { -0.01 }).clamp(0.0, 1.0);
         state.thunder_level =
             (state.thunder_level + if weather.thundering { 0.01 } else { -0.01 }).clamp(0.0, 1.0);
-        // Vanilla settles the sky's light before it moves the clock on.
-        state.sky_darken = sky::darken(hour, state.rain_level, state.thunder_level);
-
-        TimeWeatherStep {
-            sync_time: time % 20 == 0,
+        let step = TimeWeatherStep {
             raining_changed: ((prev_rain > 0.2) != (state.rain_level > 0.2))
                 .then_some(state.rain_level > 0.2),
             rain_level: (state.rain_level != prev_rain).then_some(state.rain_level),
             thunder_level: (state.thunder_level != prev_thunder).then_some(state.thunder_level),
-        }
+        };
+        // Vanilla settles the sky's light after advancing the world clocks.
+        self.settle_sky();
+        step
     }
 
     pub fn difficulty(&self) -> Difficulty {
         self.state().level.difficulty()
+    }
+
+    pub fn default_game_mode(&self) -> GameMode {
+        GameMode::from_id(self.state().level.game_type()).unwrap_or(GameMode::Survival)
+    }
+
+    pub fn set_default_game_mode(&mut self, mode: GameMode) {
+        self.state_mut().level.set_game_type(mode as i32);
+        self.save_level();
+    }
+
+    pub fn hardcore(&self) -> bool {
+        self.state().level.hardcore()
+    }
+
+    pub fn set_difficulty_locked(&mut self, locked: bool) {
+        self.state_mut().level.set_difficulty_locked(locked);
+        self.save_level();
     }
 
     pub fn difficulty_locked(&self) -> bool {
@@ -1183,7 +1539,7 @@ impl World {
     /// dimensions through [`Self::difficulty_changed`].
     pub fn set_difficulty(&mut self, difficulty: Difficulty) {
         self.state_mut().level.set_difficulty(difficulty);
-        self.difficulty_changed(difficulty);
+        self.difficulty_changed(self.difficulty());
         self.save_level();
     }
 
@@ -1195,18 +1551,18 @@ impl World {
     }
 
     /// Whether the client should treat this as a superflat world, which
-    /// moves its horizon and void fog.
+    /// moves its horizon and void fog. It goes by the overworld, whichever
+    /// dimension the player is in.
     pub fn is_flat(&self) -> bool {
-        self.dimension == Dimension::Overworld && self.state().flat
+        self.state().flat
+    }
+
+    pub fn is_debug(&self) -> bool {
+        self.state().debug
     }
 
     pub fn sea_level(&self) -> i32 {
-        match self.dimension {
-            Dimension::Overworld if self.state().flat => -63,
-            Dimension::Overworld => 63,
-            Dimension::Nether => 32,
-            Dimension::End => 0,
-        }
+        self.sea_level
     }
 
     /// Advances game time, installs chunks the IO thread has finished and
@@ -1217,6 +1573,7 @@ impl World {
 
     fn begin_tick(&mut self, time: i64) {
         self.time = time;
+        self.listeners.begin_tick(time);
         // Commands can enter a parked dimension before its own tick.
         if let Some(state) = self.state.as_mut() {
             state.border_time[self.dimension as usize] = time;
@@ -1230,9 +1587,19 @@ impl World {
         self.tick_with(time, io::Io::next_loaded);
     }
 
-    fn tick_with(&mut self, time: i64, mut next: impl FnMut(&io::Io) -> Option<io::Loaded>) {
+    fn tick_with(&mut self, time: i64, next: impl FnMut(&io::Io) -> Option<io::Loaded>) {
         self.begin_tick(time);
-        #[cfg(feature = "embedded")]
+        self.install_chunks(next);
+    }
+
+    /// The part of a tick a frozen world still needs: the chunks that have
+    /// arrived, and light.
+    pub fn stand_still(&mut self) {
+        self.install_chunks(io::Io::next_loaded);
+    }
+
+    fn install_chunks(&mut self, mut next: impl FnMut(&io::Io) -> Option<io::Loaded>) {
+        #[cfg(any(test, feature = "embedded"))]
         {
             let (jobs, writes) = self.io.drive();
             self.perf.worldgen_jobs += jobs;
@@ -1244,6 +1611,16 @@ impl World {
         self.perf.light_edits_last_tick = 0;
         #[cfg(not(target_arch = "wasm32"))]
         let start = Instant::now();
+        #[cfg(not(target_arch = "wasm32"))]
+        let budget = LIGHT_BUDGET;
+        // Which chunks a test sees on a tick can't depend on how long the
+        // ones before them took to light.
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        let budget = if self.io.is_inline() {
+            Duration::MAX
+        } else {
+            budget
+        };
         #[cfg(target_arch = "wasm32")]
         let mut batches = 0usize;
         loop {
@@ -1255,10 +1632,17 @@ impl World {
                         pos,
                         mut chunk,
                         entities,
-                        promote,
+                        arrival,
                     } => {
-                        if promote || !matches!(entities, Ok(None)) {
-                            entity_chunks.push((pos, entities, promote));
+                        if let Some(mut faces) = self.departing.remove(&pos)
+                            && arrival == Arrival::Decorated
+                        {
+                            // One that came back answers for itself.
+                            faces.retain(|face| !self.chunks.contains_key(&face.wall));
+                            chunk.apply_departed_faces(pos, &faces);
+                        }
+                        if arrival != Arrival::Saved || !matches!(entities, Ok(None)) {
+                            entity_chunks.push((pos, entities, arrival));
                         }
                         if let Some(ticks) = &mut chunk.ticks {
                             ticks.activate(self.time);
@@ -1271,9 +1655,8 @@ impl World {
                             {
                                 storage
                                     .last_transfer_tick
-                                    .set((self.time as u16).wrapping_sub(2));
-                                running_clock |=
-                                    storage.activate_cooldown(self.time.saturating_sub(1));
+                                    .set((self.inventory_clock() as u16).wrapping_sub(1));
+                                running_clock |= storage.activate_cooldown(self.inventory_clock());
                             } else if let BlockEntityData::Display(d) = &mut entry.data {
                                 d.contents.activate(self.inventory_clock());
                                 running_clock |= d.contents.playing();
@@ -1282,8 +1665,7 @@ impl World {
                                 running_clock |= !hive.occupants().is_empty();
                             }
                         }
-                        chunk.saved_block_clocks_at =
-                            running_clock.then(|| self.time.saturating_sub(1));
+                        chunk.saved_block_clocks_at = running_clock.then(|| self.inventory_clock());
                         let [
                             has_hopper,
                             has_daylight,
@@ -1311,19 +1693,17 @@ impl World {
                                 let mut hopper = StorageBlockEntity::new(StorageKind::Hopper);
                                 hopper
                                     .last_transfer_tick
-                                    .set((self.time as u16).wrapping_sub(2));
-                                hopper.activate_cooldown(self.time.saturating_sub(1));
+                                    .set((self.inventory_clock() as u16).wrapping_sub(1));
+                                hopper.activate_cooldown(self.inventory_clock());
                                 chunk.set_block_entity(local, BlockEntityData::Storage(hopper));
                             }
                         }
                         InventoryTicker::load_chunk(&mut self.inventory_tickers, pos, &chunk);
-                        self.spawner_tickers.extend(
-                            chunk
-                                .block_entities
-                                .iter()
-                                .filter(|entry| is_spawner_entity(&entry.data))
-                                .map(|entry| entry.pos.world_pos(pos)),
-                        );
+                        self.nbt_tickers
+                            .extend(chunk.block_entities.iter().filter_map(|entry| {
+                                let kind = ticker_kind(&entry.data)?;
+                                Some((entry.pos.world_pos(pos), kind))
+                            }));
                         if has_heart {
                             chunk.block_positions(pos, block::CREAKING_HEART.block(), |pos| {
                                 self.hearts.push(Heart {
@@ -1332,6 +1712,12 @@ impl World {
                                 });
                             });
                         }
+                        if arrival != Arrival::Decorated {
+                            self.step_triggers.load(&self.block_rules, pos, &chunk);
+                        }
+                        self.listeners.load(&self.block_rules, pos, &chunk);
+                        self.catalysts.load(&self.block_rules, pos, &chunk);
+                        self.springs.load(&self.block_rules, pos, &chunk);
                         if has_daylight {
                             chunk.block_positions(pos, block::DAYLIGHT_DETECTOR.block(), |at| {
                                 self.daylight_detectors.push(at);
@@ -1350,17 +1736,24 @@ impl World {
                         } else {
                             self.portals.chunk_loaded_without_portals(pos);
                         }
+                        if glowberry_data::swaps() != 0 {
+                            // It may have been read before the last reload.
+                            chunk.refresh_recipes();
+                        }
                         self.chunks.insert(pos, chunk);
                         pos
                     }
                     io::Loaded::Failed(pos) => {
+                        self.departing.remove(&pos);
                         let empty = Chunk::empty_in(self.height);
                         // Shown empty, so no portal in it can be a way out.
                         self.portals.chunk_loaded(pos, &empty);
+                        self.step_triggers.load(&self.block_rules, pos, &empty);
                         self.chunks.insert_failed(pos, Box::new(empty));
                         pos
                     }
                     io::Loaded::Cancelled(pos) => {
+                        self.departing.remove(&pos);
                         self.loading.remove(&pos);
                         continue;
                     }
@@ -1391,9 +1784,15 @@ impl World {
                     break;
                 }
             }
-            for &(pos, _, promote) in &entity_chunks {
-                if promote {
+            if self.departing.is_empty() && self.departing.capacity() != 0 {
+                self.departing = HashMap::new();
+            }
+            for &(pos, _, arrival) in &entity_chunks {
+                if arrival == Arrival::Decorated {
                     self.finish_generated_shapes(pos);
+                    // Shape updates also write directly into this chunk.
+                    self.step_triggers
+                        .load(&self.block_rules, pos, &self.chunks[&pos]);
                 }
             }
             // The first pass also settles any edits from the previous tick.
@@ -1403,13 +1802,18 @@ impl World {
             self.perf.light_chunks += count as u64;
             self.perf.light_chunks_last_tick += count as u64;
             timing::LIGHT.measure(|| self.light.drain(&mut Loaded(&mut self.chunks)));
-            for (pos, mut entities, promote) in entity_chunks {
-                if promote {
+            for (pos, mut entities, arrival) in entity_chunks {
+                if arrival != Arrival::Saved {
                     if let Ok(read) = &mut entities {
                         let chunk = self.chunks.get_mut(&pos).unwrap();
                         let spawned = storage::has_spawned(chunk);
                         let (mut entries, counts) = storage::proto_entities(chunk, &self.mobs);
                         if !spawned && self.overworld.is_some() {
+                            #[cfg(test)]
+                            {
+                                let cols = population::surface_animal_light(&self.chunks[&pos]);
+                                self.population_surface_lit.insert(pos, cols);
+                            }
                             entries.extend(self.generated_mobs(pos));
                         }
                         if !entries.is_empty() {
@@ -1432,7 +1836,7 @@ impl World {
                             }
                         }
                     }
-                    storage::finish_generating(self.chunks.get_mut(&pos).unwrap());
+                    self.finish_generated_chunk(pos);
                 }
                 if let Some(entities) = entities.transpose() {
                     self.entities_read.push((pos, entities));
@@ -1446,9 +1850,21 @@ impl World {
                 }
             }
             #[cfg(not(target_arch = "wasm32"))]
-            if count < LIGHT_BATCH_SIZE || start.elapsed() >= LIGHT_BUDGET {
+            if count < LIGHT_BATCH_SIZE || start.elapsed() >= budget {
                 break;
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn population_surface_lit(&self, pos: ChunkPos) -> Option<&[bool; 256]> {
+        self.population_surface_lit.get(&pos)
+    }
+
+    fn finish_generated_chunk(&mut self, pos: ChunkPos) {
+        storage::finish_generating(self.chunks.get_mut(&pos).unwrap());
+        if self.dimension == Dimension::Overworld && self.state().bonus_chest == Some(pos) {
+            self.place_bonus_chest(pos);
         }
     }
 
@@ -1586,6 +2002,13 @@ impl World {
         std::mem::take(&mut self.state_mut().players_read)
     }
 
+    pub fn deferred_players(&self) -> impl Iterator<Item = &PlayerData> {
+        self.state()
+            .players_read
+            .iter()
+            .filter_map(|read| read.data.as_ref().ok()?.as_ref())
+    }
+
     /// Retry the join next tick without reading the file again.
     pub fn defer_join(&mut self, read: PlayerRead) {
         self.state_mut().players_read.push(read);
@@ -1627,6 +2050,7 @@ impl World {
     pub fn add_test_chunk(&mut self, pos: ChunkPos, biome: u16) {
         let mut chunk = Chunk::empty_in(self.height);
         chunk.fill_biome(biome);
+        self.step_triggers.load(&self.block_rules, pos, &chunk);
         self.chunks.insert(pos, Box::new(chunk));
         self.light.chunk_loaded(pos.x, pos.z);
     }
@@ -1640,8 +2064,43 @@ impl World {
         std::mem::take(&mut self.entities_read)
     }
 
-    pub fn save_entities(&self, pos: ChunkPos, write: EntityWrite) {
-        self.io.send(Request::SaveEntities(pos, Box::new(write)));
+    /// Hands the IO thread a pass of entity writes. `live` has the UUID of
+    /// everything that is still about, in any dimension: the IO thread keeps
+    /// the last stored copy of those, whatever the writes leave out.
+    pub fn save_entities(&self, writes: Vec<(ChunkPos, EntityWrite)>, live: Vec<u128>) {
+        let pass = self.homes.sent();
+        self.io.send(Request::BeginEntities(live, pass));
+        for (pos, write) in writes {
+            self.io.send(Request::SaveEntities(pos, Box::new(write)));
+        }
+        self.io.send(Request::EndEntities);
+    }
+
+    /// Tells the IO thread it has every write of full save `save`.
+    pub fn entities_saved(&self, save: u64) {
+        self.io.send(Request::EntitiesSaved(save));
+    }
+
+    /// What the IO threads of every dimension know about stored entities.
+    pub fn homes(&self) -> &Homes {
+        &self.homes
+    }
+
+    pub fn probe_entities(&self, pos: ChunkPos) -> std::sync::mpsc::Receiver<bool> {
+        let (reply, result) = std::sync::mpsc::channel();
+        self.io.send(Request::ProbeEntities(pos, reply));
+        result
+    }
+
+    #[cfg(test)]
+    pub fn crash_io(&self) {
+        self.io.send(Request::Crash);
+    }
+
+    /// Holds the IO thread up until the returned sender is dropped.
+    #[cfg(test)]
+    pub fn pause_io(&self) -> std::sync::mpsc::Sender<()> {
+        self.io.pause()
     }
 
     pub fn is_loading(&self, pos: ChunkPos) -> bool {
@@ -1650,6 +2109,12 @@ impl World {
 
     pub fn has_entity_chunk(&self, pos: ChunkPos) -> bool {
         self.chunks.contains_key(&pos) && !self.chunks.is_failed(&pos)
+    }
+
+    /// Whether the chunk at `pos` is an empty stand-in for a stored one that
+    /// can't be read. Nothing put there is ever saved.
+    pub fn failed_to_load(&self, pos: ChunkPos) -> bool {
+        self.chunks.is_failed(&pos)
     }
 
     pub fn block_revision(&self) -> u64 {
@@ -1750,6 +2215,14 @@ impl World {
         self.precipitation_in(pos, self.biome([pos.x, pos.y, pos.z]))
     }
 
+    /// Whether a biome is cold enough for snow at a height.
+    pub(crate) fn is_cold(&self, biome: u16, at: [i32; 3]) -> bool {
+        match &self.overworld {
+            Some(overworld) => overworld.generator.is_cold(biome, at),
+            None => is_cold(biome, at, self.sea_level),
+        }
+    }
+
     fn precipitation_in(&self, pos: BlockPos, biome: u16) -> Option<crate::block::Precipitation> {
         use crate::block::Precipitation;
         let at = [pos.x, pos.y, pos.z];
@@ -1757,12 +2230,7 @@ impl World {
         if !climate.precipitation {
             return None;
         }
-        let cold = if let Some(overworld) = &self.overworld {
-            overworld.generator.is_cold(biome, at)
-        } else {
-            flat_is_cold(biome, at)
-        };
-        Some(if cold {
+        Some(if self.is_cold(biome, at) {
             Precipitation::Snow
         } else {
             Precipitation::Rain
@@ -1814,12 +2282,27 @@ impl World {
         ((self.regional_difficulty(pos) - 2.0) * 0.5).clamp(0.0, 1.0)
     }
 
+    /// How much of the moon is lit.
+    fn moon(&self) -> f32 {
+        let phase = self.day_time().div_euclid(24_000).rem_euclid(8) as usize;
+        [1.0, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75][phase]
+    }
+
+    /// Looks over the spot an animal turns up at, for the look it takes on.
+    pub(crate) fn with_spot(&self, pos: [i32; 3], look: impl FnOnce(&Spot<'_>)) {
+        let [x, y, z] = pos;
+        look(&Spot {
+            biome: self.biome(pos),
+            moon: self.moon(),
+            inside: &|id| self.inside_structure(BlockPos { x, y, z }, id),
+        });
+    }
+
     pub(crate) fn regional_difficulty(&self, pos: ChunkPos) -> f32 {
         let difficulty = self.difficulty();
         let days = self.day_time();
         let age_bonus = ((days as f32 - 72_000.0) / 1_440_000.0).clamp(0.0, 1.0) * 0.25;
-        let phase = days.div_euclid(24_000).rem_euclid(8) as usize;
-        let moon = [1.0_f32, 0.75, 0.5, 0.25, 0.0, 0.25, 0.5, 0.75][phase];
+        let moon = self.moon();
         let inhabited = self.loaded(pos).map_or(0, |chunk| chunk.inhabited_time);
         let local = (inhabited as f32 / 3_600_000.0).clamp(0.0, 1.0);
         let local = match difficulty {
@@ -1852,7 +2335,52 @@ impl World {
     /// Raw fixture edits discard any drops.
     #[cfg(test)]
     pub fn set_block(&mut self, pos: BlockPos, state: BlockState) -> Option<BlockState> {
-        self.set_block_with_drops(pos, state, |_| {})
+        self.set_block_with_drops(pos, state, false, |_| {})
+    }
+
+    /// Changes the biome of every block of the chunk `at` between two corners
+    /// that has one `takes` accepts. Returns how many changed. A section where
+    /// none do isn't touched.
+    pub(crate) fn fill_biomes(
+        &mut self,
+        at: ChunkPos,
+        min: BlockPos,
+        max: BlockPos,
+        biome: u16,
+        takes: impl Fn(u16) -> bool,
+    ) -> usize {
+        let bottom = self.min_y();
+        let within = |low: i32, high: i32, start: i32| {
+            (low - start).clamp(0, 16) as usize..(high + 1 - start).clamp(0, 16) as usize
+        };
+        let mut count = 0;
+        for section in 0..self.loaded(at).map_or(0, |chunk| chunk.sections.len()) {
+            let cells = || {
+                let zs = within(min.z, max.z, at.z * 16);
+                let xs = within(min.x, max.x, at.x * 16);
+                within(min.y, max.y, bottom + section as i32 * 16).flat_map(move |y| {
+                    let xs = xs.clone();
+                    zs.clone()
+                        .flat_map(move |z| xs.clone().map(move |x| palette::section_index(x, y, z)))
+                })
+            };
+            let changes = |old: u16| old != biome && takes(old);
+            let biomes = &self.chunks.get(&at).expect("a loaded chunk").sections[section].biomes;
+            let changed = cells().filter(|&cell| changes(biomes.get(cell))).count();
+            if changed == 0 {
+                continue;
+            }
+            count += changed;
+            let mut entries = std::array::from_fn(|cell| biomes.get(cell));
+            for cell in cells() {
+                if changes(entries[cell]) {
+                    entries[cell] = biome;
+                }
+            }
+            let chunk = self.chunks.get_mut(&at).expect("a loaded chunk");
+            chunk.sections[section].biomes = palette::Biomes::from_entries(&entries);
+        }
+        count
     }
 
     /// Sets a block and queues its light, which settles on the next tick.
@@ -1867,6 +2395,7 @@ impl World {
         &mut self,
         pos: BlockPos,
         state: BlockState,
+        quiet: bool,
         mut drop_item: impl FnMut(glowberry_protocol::item::ItemStack),
     ) -> Option<BlockState> {
         if !(self.height.min_y..self.height.max_y()).contains(&pos.y) {
@@ -1896,6 +2425,9 @@ impl World {
             if !glowberry_light::lights_alike(old, state) {
                 self.light.block_changed(pos.x, pos.y, pos.z);
             }
+            if self.springs.changed(&self.block_rules, pos, old, state) {
+                springs::hold(chunk, pos, self.time);
+            }
             self.block_revision = self.block_revision.wrapping_add(1);
             // Vanilla only notifies navigating mobs when the collision shape changes.
             if self.path_changes.is_watching() && old.data().collision != state.data().collision {
@@ -1910,6 +2442,11 @@ impl World {
             }
         }
         if old.block() != state.block() {
+            self.step_triggers
+                .changed(&self.block_rules, at, old, state);
+            self.listeners.changed(&self.block_rules, pos, old, state);
+            self.catalysts
+                .changed(&self.block_rules, pos, old.block(), state.block());
             if state.block() == block::CREAKING_HEART.block() {
                 self.hearts.push(Heart {
                     pos,
@@ -1928,6 +2465,16 @@ impl World {
                 let removed = chunk.remove_block_entity(local);
                 if let Some(kind) = state.block().data().block_entity_type() {
                     match kind.name() {
+                        "minecraft:sculk_sensor"
+                        | "minecraft:calibrated_sculk_sensor"
+                        | "minecraft:sculk_shrieker" => chunk.set_block_entity(
+                            local,
+                            BlockEntityData::Sensor(vibrations::Sensor::new(state)),
+                        ),
+                        catalysts::ID => chunk
+                            .set_block_entity(local, BlockEntityData::Catalyst(Default::default())),
+                        springs::ID => chunk
+                            .set_block_entity(local, BlockEntityData::Spring(Default::default())),
                         "minecraft:decorated_pot"
                         | "minecraft:shelf"
                         | "minecraft:chiseled_bookshelf"
@@ -1938,7 +2485,31 @@ impl World {
                             chunk
                                 .set_block_entity(local, BlockEntityData::from_nbt(Box::new(data)));
                         }
-                        "minecraft:brushable_block" | "minecraft:beacon" | "minecraft:conduit" => {
+                        "minecraft:command_block" => chunk.set_block_entity(
+                            local,
+                            BlockEntityData::Command(Box::new(CommandBlock::new(state.block()))),
+                        ),
+                        structure::STRUCTURE => {
+                            let mode = structure::mode(state);
+                            chunk.set_block_entity(
+                                local,
+                                BlockEntityData::Structure(Box::new(StructureBlock::new(mode))),
+                            );
+                        }
+                        structure::INSTANCE => chunk
+                            .set_block_entity(local, BlockEntityData::Instance(Default::default())),
+                        structure::TEST => chunk.set_block_entity(
+                            local,
+                            BlockEntityData::Test(Box::new(structure::TestBlock::new(state))),
+                        ),
+                        structure::JIGSAW => chunk.set_block_entity(
+                            local,
+                            BlockEntityData::Jigsaw(Box::new(structure::Jigsaw::new())),
+                        ),
+                        "minecraft:brushable_block"
+                        | "minecraft:beacon"
+                        | "minecraft:conduit"
+                        | gateways::ID => {
                             let data = glowberry_nbt::Compound::new()
                                 .with("id", kind.name())
                                 .with("x", pos.x)
@@ -1946,6 +2517,22 @@ impl World {
                                 .with("z", pos.z);
                             chunk
                                 .set_block_entity(local, BlockEntityData::from_nbt(Box::new(data)));
+                        }
+                        "minecraft:trial_spawner" | "minecraft:vault" => {
+                            let data = glowberry_nbt::Compound::new().with("id", kind.name());
+                            chunk.set_block_entity(
+                                local,
+                                BlockEntityData::Unmodelled(Box::new(data)),
+                            );
+                            let ticker = if kind.name() == "minecraft:vault" {
+                                TickerKind::Vault
+                            } else {
+                                TickerKind::TrialSpawner
+                            };
+                            let entry = (pos, ticker);
+                            if !self.nbt_tickers.contains(&entry) {
+                                self.nbt_tickers.push(entry);
+                            }
                         }
                         "minecraft:lectern" => {
                             chunk.set_block_entity(local, BlockEntityData::Lectern(Box::default()))
@@ -1960,6 +2547,7 @@ impl World {
                 if !self.sign_editors.is_empty() {
                     self.sign_editors.remove(&pos);
                 }
+                self.running_commands.retain(|(at, _)| *at != pos);
                 if state == block::END_PORTAL {
                     chunk.set_block_entity(local, BlockEntityData::EndPortal);
                 }
@@ -1977,8 +2565,17 @@ impl World {
                 {
                     self.remove_inventory_ticker(pos);
                 }
-                if state == block::BEACON
+                if state
+                    .get(glowberry_data::property::SCULK_SENSOR_PHASE)
+                    .is_some()
+                    || state.block() == block::SCULK_SHRIEKER.block()
+                {
+                    let mut ticker = InventoryTicker::new(pos);
+                    ticker.status = TickerStatus::Sleeping;
+                    self.inventory_tickers.push(ticker);
+                } else if state == block::BEACON
                     || state.block() == block::CONDUIT.block()
+                    || state == block::END_GATEWAY
                     || (state.block() == block::JUKEBOX.block()
                         && state.get(HAS_RECORD) == Some(true))
                 {
@@ -1987,7 +2584,7 @@ impl World {
                 // Player breaks and explosions take their contents before
                 // this point. A plain replacement still returns the food.
                 if let Some(BlockEntityData::Display(d)) = removed {
-                    for stack in d.into_items(self) {
+                    for stack in d.into_items(pos, self) {
                         drop_item(stack);
                     }
                 } else if let Some(BlockEntityData::Campfire(fire)) = removed {
@@ -2009,7 +2606,9 @@ impl World {
         }
         if old != state {
             self.claims.block_changed(pos, old, state);
-            self.fluid_block_changed(pos, old, state);
+            if !quiet {
+                self.fluid_block_changed(pos, old, state);
+            }
         }
         Some(old)
     }
@@ -2021,7 +2620,7 @@ impl World {
     }
 
     pub fn nearest_stronghold(&self, from: BlockPos) -> Option<BlockPos> {
-        self.overworld.as_ref()?.nearest_stronghold(from)
+        self.staged.as_ref()?.nearest_stronghold(from)
     }
 
     pub fn block_entity(&self, pos: BlockPos) -> Option<&crate::block_entity::BlockEntity> {
@@ -2049,6 +2648,8 @@ impl World {
             hive.activate(self.inventory_clock());
         } else if let BlockEntityData::Display(d) = &mut data {
             d.contents.activate(self.inventory_clock());
+        } else if let BlockEntityData::Jigsaw(jigsaw) = &mut data {
+            jigsaw.settle(self.block(pos));
         }
         if let Some(chunk) = self.chunks.get_mut(&ChunkPos::of_block(pos)) {
             if data.ticks_in_order() {
@@ -2076,8 +2677,10 @@ impl World {
             if matches!(&data, BlockEntityData::Moving(_)) {
                 self.moving_blocks.push(pos);
             }
-            if is_spawner_entity(&data) && !self.spawner_tickers.contains(&pos) {
-                self.spawner_tickers.push(pos);
+            if let Some(kind) = ticker_kind(&data)
+                && !self.nbt_tickers.contains(&(pos, kind))
+            {
+                self.nbt_tickers.push((pos, kind));
             }
             self.sign_editors.remove(&pos);
             if !self.open_inventories.is_empty()
@@ -2087,6 +2690,25 @@ impl World {
                 self.shulker_lids.retain(|(at, _)| *at != pos);
             }
             chunk.set_block_entity(local, data);
+        }
+    }
+
+    /// Has a block entity take on other data. Whoever has it open goes on
+    /// looking at it.
+    pub fn rewrite_block_entity(&mut self, pos: BlockPos, data: BlockEntityData) {
+        let open = self.open_inventories.blocks.remove(&pos);
+        let editor = self.sign_editors.remove(&pos);
+        let moving = self.moving_blocks.len();
+        self.set_block_entity(pos, data);
+        // One already on its way keeps its turn.
+        if self.moving_blocks[..moving].contains(&pos) {
+            self.moving_blocks.truncate(moving);
+        }
+        if let Some(open) = open {
+            self.open_inventories.blocks.insert(pos, open);
+        }
+        if let Some(editor) = editor {
+            self.sign_editors.insert(pos, editor);
         }
     }
 
@@ -2122,38 +2744,78 @@ impl World {
             .saturating_sub(i64::from(self.inventories_pending))
     }
 
-    /// The loaded monster spawners, dropping any that were broken or whose
-    /// chunk has gone.
-    pub fn spawner_positions(&mut self) -> Vec<BlockPos> {
+    /// The loaded spawners and vaults, dropping any that were broken or whose chunk has
+    /// gone.
+    pub fn nbt_ticker_positions(&mut self) -> Vec<(BlockPos, TickerKind)> {
         // Only looking: a chunk handed out to change is copied first if a
         // save is waiting for it.
         let chunks = &self.chunks;
-        self.spawner_tickers.retain(|&pos| {
+        self.nbt_tickers.retain(|&(pos, kind)| {
             LocalPos::from_block(pos)
                 .zip(chunks.get(&ChunkPos::of_block(pos)))
-                .is_some_and(|(local, chunk)| chunk.spawner_nbt(local).is_some())
+                .is_some_and(|(local, chunk)| chunk.ticker_nbt(local, kind).is_some())
         });
-        self.spawner_tickers.clone()
+        self.nbt_tickers.clone()
     }
 
-    /// A spawner's saved NBT, to read.
-    pub fn spawner_nbt(&self, pos: BlockPos) -> Option<&glowberry_nbt::Compound> {
+    /// The saved NBT of a spawner or vault, to read.
+    pub fn ticker_nbt(&self, pos: BlockPos, kind: TickerKind) -> Option<&glowberry_nbt::Compound> {
         let local = LocalPos::from_block(pos)?;
         self.chunks
             .get(&ChunkPos::of_block(pos))?
-            .spawner_nbt(local)
+            .ticker_nbt(local, kind)
     }
 
-    /// A spawner's saved NBT, to change, marking its chunk for saving.
-    pub fn spawner_nbt_mut(&mut self, pos: BlockPos) -> Option<&mut glowberry_nbt::Compound> {
+    /// The saved NBT of a spawner or vault, to change, marking its chunk
+    /// for saving.
+    pub fn ticker_nbt_mut(
+        &mut self,
+        pos: BlockPos,
+        kind: TickerKind,
+    ) -> Option<&mut glowberry_nbt::Compound> {
         let local = LocalPos::from_block(pos)?;
         let at = ChunkPos::of_block(pos);
-        self.chunks.get(&at)?.spawner_nbt(local)?;
-        self.chunks.get_mut(&at)?.spawner_nbt_mut(local)
+        self.chunks.get(&at)?.ticker_nbt(local, kind)?;
+        self.chunks.get_mut(&at)?.ticker_nbt_mut(local, kind)
+    }
+
+    /// The same NBT for something not worth saving a chunk over, or nothing
+    /// if the save under way has yet to copy the chunk. What's written here
+    /// reaches the disk when a real change next takes the chunk there.
+    pub fn ticker_nbt_quietly(
+        &mut self,
+        pos: BlockPos,
+        kind: TickerKind,
+    ) -> Option<&mut glowberry_nbt::Compound> {
+        let local = LocalPos::from_block(pos)?;
+        self.chunks
+            .get_mut_ready(&ChunkPos::of_block(pos))?
+            .ticker_nbt_quietly(local, kind)
     }
 
     pub(crate) fn wake_inventory_at(&mut self, pos: BlockPos) {
         Self::register_inventory(&mut self.inventory_tickers, InventoryTicker::new(pos));
+    }
+
+    /// A catalyst takes its turn after the charged ones that were there first.
+    fn wake_catalyst(&mut self, pos: BlockPos) {
+        let turn = self.catalysts.turn(pos);
+        let waiting = |ticker: &InventoryTicker| ticker.status != TickerStatus::Removed;
+        let tickers = &self.inventory_tickers;
+        // Indices have to stay put during a pass.
+        let place = (!self.ticking_inventories && tickers.iter().all(|t| t.pos() != pos))
+            .then(|| {
+                tickers
+                    .iter()
+                    .position(|t| waiting(t) && self.catalysts.turn(t.pos()) > turn)
+            })
+            .flatten();
+        match place {
+            Some(index) => self
+                .inventory_tickers
+                .insert(index, InventoryTicker::new(pos)),
+            None => self.wake_inventory_at(pos),
+        }
     }
 
     fn register_inventory(tickers: &mut Vec<InventoryTicker>, entry: InventoryTicker) {
@@ -2182,7 +2844,9 @@ impl World {
     }
 
     pub fn inventory_active(&self, index: usize) -> bool {
-        self.inventory_tickers[index].status == TickerStatus::Active
+        let ticker = &self.inventory_tickers[index];
+        ticker.status == TickerStatus::Active
+            && !self.forced.still(ChunkPos::of_block(ticker.pos()))
     }
 
     pub fn sleep_inventory(&mut self, index: usize) {
@@ -2238,6 +2902,15 @@ impl World {
             trace.push(Traced::Ticker(pos));
         }
         let hopper = match &entry.data {
+            BlockEntityData::Sensor(_) => return Some(InventoryTick::Sensor),
+            BlockEntityData::Catalyst(_) => return Some(InventoryTick::Sculk),
+            BlockEntityData::Gateway(gateway) => {
+                return Some(if gateway.tick() {
+                    InventoryTick::Gateway
+                } else {
+                    InventoryTick::Idle
+                });
+            }
             BlockEntityData::Display(d) if d.contents.playing() => {
                 use crate::block_entity::display::Contents;
                 let Contents::Disc {
@@ -2248,8 +2921,14 @@ impl World {
                 else {
                     unreachable!()
                 };
-                if clock.elapsed(self.inventory_clock()) < song.duration {
-                    return Some(InventoryTick::Idle);
+                // The first beat comes on the turn after the disc goes in.
+                let elapsed = clock.elapsed(self.inventory_clock());
+                if elapsed < song.duration {
+                    return Some(if elapsed % 20 == 0 {
+                        InventoryTick::Beat
+                    } else {
+                        InventoryTick::Idle
+                    });
                 }
                 let BlockEntityData::Display(d) =
                     &mut self.chunks.get_mut(&at)?.block_entity_mut(local)?.data
@@ -2401,13 +3080,11 @@ impl World {
 
     /// The chunk if it is loaded. If not, starts loading it.
     pub fn chunk(&mut self, pos: ChunkPos) -> Option<&Chunk> {
-        if !self.chunks.contains_key(&pos) {
-            if self.loading.insert(pos) {
-                self.io.send(Request::Load(pos));
-            }
-            return None;
+        let chunk = self.chunks.get(&pos);
+        if chunk.is_none() && self.loading.insert(pos) {
+            self.io.send(Request::Load(pos, self.live_diagonals(pos)));
         }
-        self.chunks.get(&pos)
+        chunk
     }
 
     pub fn loaded_chunks(&self) -> usize {
@@ -2419,24 +3096,67 @@ impl World {
         self.loading.len()
     }
 
+    /// Blocks until every requested chunk has been installed, without
+    /// advancing game time.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn wait_for_chunks(&mut self) {
+        let mut wait = wait::Wait::new("the chunks asked for");
+        while self.waiting_chunks() != 0 {
+            if self.io.is_inline() {
+                wait.on_world(self);
+                self.tick_at(self.time);
+                continue;
+            }
+            let mut first = self.io.wait_loaded();
+            assert!(
+                first.is_some(),
+                "IO thread closed with {} chunk(s) still loading",
+                self.waiting_chunks()
+            );
+            self.tick_with(self.time, |io| first.take().or_else(|| io.next_loaded()));
+        }
+    }
+
     /// How many chunks have been installed since the world opened.
     pub fn arrived_chunks(&self) -> u64 {
         self.arrived
     }
 
-    /// Unloads every chunk `keep` says no one needs, saving those that changed.
+    /// A large fill can leave megabytes of scratch until the next restart.
+    /// Only release it on pause, after the tick sent light updates. Queued
+    /// edits and loads are separate from the changed masks on live chunks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn release_idle_light(&mut self) {
+        if self.chunks.is_empty() && !self.light.has_work() {
+            self.light = Relighter::new(self.height);
+        }
+    }
+
+    /// Unloads every chunk `keep` says no one needs, saving those that
+    /// changed.
     pub fn unload_unless(&mut self, mut keep: impl FnMut(ChunkPos) -> bool) {
         let unload: Vec<_> = self.chunks.keys().filter(|&p| !keep(p)).collect();
-        for pos in unload {
+        for &pos in &unload {
             self.ticking.remove(&pos);
+            self.step_triggers.unload(pos);
+            self.listeners.unload(pos);
+            self.catalysts.unload(pos);
+            self.keep_departing_faces(pos);
             self.chunks.unload(pos, self.time);
             self.block_revision = self.block_revision.wrapping_add(1);
             let change = crate::entity::physics::TerrainChange::Chunk(pos);
             self.path_changes.push(change, self.time);
             self.surface_changes.push(change, self.time);
         }
+        if !unload.is_empty() && self.staged.is_some() {
+            self.io.send(Request::Unloaded(unload));
+        }
         self.inventory_tickers
             .retain(|t| self.chunks.contains_key(&ChunkPos::of_block(t.pos())));
+        self.springs.unload(|at| self.chunks.contains_key(&at));
+        // A chunk back before the next tick lists its own again.
+        self.nbt_tickers
+            .retain(|&(pos, _)| self.chunks.contains_key(&ChunkPos::of_block(pos)));
         self.hearts
             .retain(|h| self.chunks.contains_key(&ChunkPos::of_block(h.pos)));
         self.daylight_detectors
@@ -2450,6 +3170,28 @@ impl World {
             .retain(|(pos, _)| self.chunks.contains_key(&ChunkPos::of_block(*pos)));
     }
 
+    /// Makes an entity's body solid until its next turn, or lets it go.
+    pub(crate) fn set_solid(&mut self, id: i32, bounds: Option<glowberry_data::Aabb>) {
+        if bounds.is_some() || !self.solid_bodies.is_empty() {
+            self.solid_bodies.retain(|body| body.id != id);
+        }
+        let filed = self.game_time();
+        let body = bounds.map(|bounds| SolidBody { id, filed, bounds });
+        self.solid_bodies.extend(body);
+    }
+
+    /// Forgets the bodies of entities that have gone.
+    pub(crate) fn sweep_solid_bodies(&mut self) {
+        if self.solid_bodies.is_empty() {
+            return;
+        }
+        let now = self.game_time();
+        self.solid_bodies.retain(|body| body.filed == now);
+        if self.solid_bodies.is_empty() {
+            self.solid_bodies = Vec::new();
+        }
+    }
+
     /// Begins a save of this dimension as it stands, as vanilla's autosave
     /// and `save-all` do: every changed chunk will be written as it is now,
     /// whatever happens to it next. Nothing is copied yet. That is
@@ -2460,6 +3202,12 @@ impl World {
         let chunks = self.chunks.begin_save(self.time);
         self.save_landmarks();
         info!(dimension = self.dimension.id(), chunks, "saving the world");
+    }
+
+    /// Whether the save under way still has chunks to hand over.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn is_saving(&self) -> bool {
+        self.chunks.is_saving()
     }
 
     /// Hands the IO thread the next few chunks of the save under way. The
@@ -2477,7 +3225,7 @@ impl World {
     /// level's files too. Until then the game stands still, as vanilla's
     /// does for `save-all flush`.
     pub fn flush_save(&mut self) -> std::sync::mpsc::Receiver<()> {
-        #[cfg(feature = "embedded")]
+        #[cfg(any(test, feature = "embedded"))]
         if self.io.is_inline() {
             while self.chunks.is_saving() {
                 self.continue_save();
@@ -2508,13 +3256,29 @@ impl World {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_landmarks(&mut self) {
+        let protect = |file| self.io.send(Request::Protect(file));
+        self.portals = portals::Portals::read(&self.dir, self.dimension, protect);
+        self.claims = claims::Claims::read(&self.dir, self.dimension, protect);
+        self.lodestones = lodestones::Lodestones::read(&self.dir, self.dimension, protect);
+        self.raids = raids::Raids::read(&self.dir, self.dimension, protect);
+        self.forced = forced::Forced::read(&self.dir, self.dimension, protect);
+    }
+
     /// Queue the dimension's changed landmark files in save order. The
     /// End's fight state travels with its own chunks, even on shutdown.
     fn save_landmarks(&mut self) {
-        self.save_end_exit();
+        self.save_fight();
         if let Some(data) = self.lodestones.snapshot() {
             self.io
                 .send(Request::SaveDimensionData(lodestones::FILE, data));
+        }
+        if let Some(data) = self.forced.snapshot() {
+            self.io.send(Request::SaveDimensionData(forced::FILE, data));
+        }
+        if let Some(data) = self.raids.snapshot() {
+            self.io.send(Request::SaveDimensionData(raids::FILE, data));
         }
         if let Some(blocks) = self.portals.take_unsaved() {
             self.io.send(Request::SavePortals(blocks));
@@ -2530,9 +3294,29 @@ impl World {
         if self.state().save_sequences && std::mem::take(&mut self.state_mut().sequences_changed) {
             self.save_file(LevelFile::Sequences(self.state().sequences.clone()));
         }
+        if let Some(data) = self.state_mut().schedule.unsaved() {
+            self.save_file(LevelFile::SavedData(schedule::FILE, data));
+        }
+        if let Some(data) = self.state_mut().stopwatches.unsaved() {
+            self.save_file(LevelFile::SavedData(stopwatches::FILE, data));
+        }
         let state = self.state();
         self.save_file(LevelFile::GameRules(Box::new(state.game_rules.clone())));
-        self.save_file(LevelFile::Clocks(Box::new(state.clocks.clone())));
+        let mut clocks = state
+            .clocks_extra
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| WorldClocks {
+                data: glowberry_nbt::Compound::new(),
+                data_version: WORLD_VERSION,
+            });
+        clocks.sync_from(
+            glowberry_data::world_clocks()
+                .iter()
+                .copied()
+                .zip(state.clocks.iter().copied()),
+        );
+        self.save_file(LevelFile::Clocks(Box::new(clocks)));
         self.save_file(LevelFile::Weather(state.weather.clone()));
         state
             .board
@@ -2555,14 +3339,30 @@ impl World {
         self.save_file(LevelFile::Level(level));
     }
 
-    /// Whether nothing here is loaded or on its way, so the dimension can
-    /// be closed.
+    /// Whether `dimension`, which is closed, was saved with forced chunks.
+    pub fn has_forced_chunks(&self, dimension: Dimension) -> bool {
+        #[cfg(any(test, feature = "embedded"))]
+        if let Some(files) = self.io.files() {
+            return !Self::embedded_forced(&files, dimension).chunks().is_empty();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        // A closed dimension can't save. Opening it reads the file again
+        // and registers any failure with its own IO thread.
+        return !forced::Forced::read(&self.dir, dimension, |_| {})
+            .chunks()
+            .is_empty();
+        #[cfg(target_arch = "wasm32")]
+        unreachable!("this build only has embedded worlds")
+    }
+
+    /// Whether nothing here is loaded, on its way or forced to stay, so the
+    /// dimension can be closed.
     pub fn is_idle(&self) -> bool {
-        #[cfg(feature = "embedded")]
+        #[cfg(any(test, feature = "embedded"))]
         if self.io.has_loans() {
             return false;
         }
-        self.chunks.is_empty() && self.loading.is_empty()
+        self.chunks.is_empty() && self.loading.is_empty() && self.forced.chunks().is_empty()
     }
 
     /// Saves everything and waits for it to reach the disk.
@@ -2611,9 +3411,22 @@ impl World {
 const BRAND: &str = "glowberry";
 
 fn random_range(min: i32, max: i32) -> i32 {
-    let span = (max - min).max(1) as u64;
+    let span = (max - min + 1) as u64;
     let rand = crate::host::entropy().unwrap_or(0) % span;
     min + rand as i32
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SessionLock(File);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        // A forked child may still have the same open file until exec.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error,"could not release session.lock");
+        }
+    }
 }
 
 /// Takes `session.lock` so a second Glowberry can't open the same world.
@@ -2621,7 +3434,7 @@ fn random_range(min: i32, max: i32) -> i32 {
 /// This doesn't keep vanilla out: Java takes POSIX record locks and std takes
 /// `flock` locks, which Linux keeps apart.
 #[cfg(not(target_arch = "wasm32"))]
-fn lock(dir: &Path) -> Result<File, String> {
+fn lock(dir: &Path) -> Result<SessionLock, String> {
     let path = dir.join("session.lock");
     let mut file = OpenOptions::new()
         .create(true)
@@ -2635,131 +3448,179 @@ fn lock(dir: &Path) -> Result<File, String> {
     file.write_all("\u{2603}".as_bytes())
         .and_then(|()| file.set_len(3))
         .map_err(|e| format!("writing {}: {e}", path.display()))?;
-    Ok(file)
+    Ok(SessionLock(file))
 }
 
 /// Creates a world in `dir`: its generator settings first, so a world with a
-/// `level.dat` always has them, then `level.dat` with the spawn.
+/// `level.dat` always has them, then `level.dat` with the spawn. `packs` notes
+/// the new world's packs and features before it is first saved.
 #[cfg(not(target_arch = "wasm32"))]
-fn create(dir: &Path, config: &Config) -> Result<(LevelData, Terrain, i64), String> {
-    // Vanilla chooses a seed across the full signed 64-bit range.
-    let seed = config
-        .seed
-        .unwrap_or_else(|| crate::host::entropy().expect("the OS has no random numbers") as i64);
-    let (terrain, settings, spawn) = new_terrain(config, seed);
-    settings
-        .write(dir)
-        .map_err(|e| format!("writing world_gen_settings.dat: {e}"))?;
+fn create(
+    dir: &Path,
+    config: &Config,
+    packs: impl FnOnce(&mut LevelData),
+) -> Result<(LevelData, Generators), String> {
+    let saved = read_settings(dir)?;
+    let resumed = saved.is_some();
+    let (generators, settings) = match saved {
+        // A start that was cut short. The world is already settled on these.
+        Some(saved) => saved,
+        None => {
+            // Vanilla chooses a seed across the full signed 64-bit range.
+            let seed = config.seed.unwrap_or_else(|| {
+                crate::host::entropy().expect("the OS has no random numbers") as i64
+            });
+            let (generators, settings) = new_generators(config, seed)?;
+            settings
+                .write(dir)
+                .map_err(|e| format!("writing world_gen_settings.dat: {e}"))?;
+            (generators, settings)
+        }
+    };
     let name = dir
         .file_name()
         .map_or("world".into(), |n| n.to_string_lossy());
-    let mut level = LevelData::new(&name, VERSION_NAME, WORLD_VERSION, spawn);
-    level.set_difficulty(config.difficulty);
+    let mut level = generators.new_level(&name, config, &settings);
+    if generators.is_debug() {
+        let mut rules = GameRules::new(WORLD_VERSION);
+        let mut clocks = WorldClocks::new(WORLD_VERSION);
+        debug::stand_still(&mut rules, &mut clocks);
+        rules
+            .write(dir)
+            .and_then(|()| clocks.write(dir))
+            .map_err(|e| format!("writing the debug world's rules: {e}"))?;
+    }
+    packs(&mut level);
     level.mark_saved(0, BRAND);
     level
         .write(dir)
         .map_err(|e| format!("writing level.dat: {e}"))?;
-    info!(path = %dir.display(), kind = ?config.level_type, seed, "created a new world");
-    Ok((level, terrain, seed))
+    let seed = generators.seed;
+    if resumed {
+        tracing::warn!(
+            path = %dir.display(),
+            seed,
+            "finished creating a world with the generator settings it already had"
+        );
+    } else {
+        info!(path = %dir.display(), kind = ?config.level_type, seed, "created a new world");
+    }
+    Ok((level, generators))
 }
 
-fn flat_is_cold(biome: u16, at: [i32; 3]) -> bool {
+/// Whether water freezes at a block of this biome, in a world without noise
+/// terrain to ask.
+fn is_cold(biome: u16, at: [i32; 3], sea_level: i32) -> bool {
     use glowberry_terrain::Temperature;
     static TEMPERATURE: std::sync::LazyLock<Temperature> =
         std::sync::LazyLock::new(Temperature::new);
     glowberry_data::BiomeClimate::get(biome).is_some_and(|climate| {
-        Temperature::cold(TEMPERATURE.at(climate.temperature, climate.frozen, at, -63))
+        Temperature::cold(TEMPERATURE.at(climate.temperature, climate.frozen, at, sea_level))
     })
 }
 
-fn new_terrain(config: &Config, seed: i64) -> (Terrain, WorldGenSettings, Spawn) {
-    let (terrain, overworld, spawn) = match config.level_type {
-        LevelType::Flat => {
-            let flat = FlatGenerator::classic();
-            let spawn = [0, flat.surface_y(), 0];
-            (
-                Terrain::flat(flat.clone(), seed, config.generate_structures),
-                flat.settings(),
-                spawn,
-            )
-        }
-        LevelType::Normal => {
-            let generator = Arc::new(Overworld::new(seed, config.generate_structures));
-            let spawn = spawn::find(&generator.generator);
-            let overworld = WorldGenSettings::normal_overworld();
-            (Terrain::Normal(generator), overworld, spawn)
-        }
-    };
-    let settings = WorldGenSettings::new(seed, overworld, WORLD_VERSION)
-        .with_structures(config.generate_structures);
-    (
-        terrain,
-        settings,
-        Spawn {
-            pos: spawn,
-            yaw: 0.0,
-            pitch: 0.0,
-        },
-    )
+/// How a world makes its chunks, with the overworld's generator ready.
+struct Generators {
+    terrain: Terrain,
+    sources: preset::Sources,
+    seed: i64,
+    structures: bool,
 }
 
-/// The terrain an existing world was made with. A world without
+impl Generators {
+    fn new(sources: preset::Sources, seed: i64, structures: bool) -> Self {
+        Self {
+            terrain: sources[0].terrain(Dimension::Overworld, seed, structures),
+            sources,
+            seed,
+            structures,
+        }
+    }
+
+    fn is_debug(&self) -> bool {
+        self.sources[0] == Source::Debug
+    }
+
+    fn new_level(&self, name: &str, config: &Config, settings: &WorldGenSettings) -> LevelData {
+        let spawn = first_spawn(&self.terrain);
+        let mut level = LevelData::new(name, VERSION_NAME, WORLD_VERSION, spawn);
+        level.set_hardcore(config.hardcore);
+        level.set_game_type(config.game_mode as i32);
+        level.set_difficulty(config.difficulty);
+        if self.is_debug() {
+            level.set_difficulty_locked(true);
+        } else if settings.data.bool("bonus_chest") == Some(true) {
+            bonus_chest::plan(&mut level, spawn);
+        }
+        level
+    }
+
+    /// The generators an existing world was made with. Settings that ask for
+    /// others are for new worlds only.
+    fn saved(settings: &WorldGenSettings) -> Result<Self, String> {
+        let seed = settings
+            .seed()
+            .ok_or("world_gen_settings.dat has no seed")?;
+        let sources = preset::saved(settings)?;
+        Ok(Self::new(sources, seed, settings.generates_structures()))
+    }
+}
+
+fn first_spawn(terrain: &Terrain) -> Spawn {
+    Spawn {
+        pos: spawn::of(terrain),
+        yaw: 0.0,
+        pitch: 0.0,
+    }
+}
+
+/// The generators and settings the config asks for in a new world.
+fn new_generators(config: &Config, seed: i64) -> Result<(Generators, WorldGenSettings), String> {
+    let sources = preset::chosen(config)?;
+    let mut settings = preset::settings(&sources, seed, config.generate_structures);
+    settings.data.insert("bonus_chest", config.bonus_chest);
+    Ok((
+        Generators::new(sources, seed, config.generate_structures),
+        settings,
+    ))
+}
+
+/// The generators and settings saved in `dir`, if it has any.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_settings(dir: &Path) -> Result<Option<(Generators, WorldGenSettings)>, String> {
+    WorldGenSettings::read(dir)
+        .map_err(|e| format!("reading world_gen_settings.dat: {e}"))?
+        .map(|settings| {
+            let generators = Generators::saved(&settings)
+                .map_err(|e| format!("can't open {}: {e}", dir.display()))?;
+            Ok((generators, settings))
+        })
+        .transpose()
+}
+
+/// The generators of the world in `dir`. One without
 /// `world_gen_settings.dat` is one Glowberry made before it wrote one, which
 /// is classic flat.
 #[cfg(not(target_arch = "wasm32"))]
-fn existing_terrain(dir: &Path) -> Result<(Terrain, i64), String> {
-    let settings = match WorldGenSettings::read(dir) {
-        Ok(Some(settings)) => settings,
-        Ok(None) => return Ok((Terrain::Flat(FlatGenerator::classic()), 0)),
-        Err(e) => return Err(format!("reading world_gen_settings.dat: {e}")),
-    };
-    saved_terrain(dir, &settings)
-}
-
-fn saved_terrain(dir: &Path, settings: &WorldGenSettings) -> Result<(Terrain, i64), String> {
-    let seed = settings.seed().unwrap_or(0);
-    let unsupported = || {
-        format!(
-            "{} has an overworld generator Glowberry can't run yet; it only generates normal \
-             and flat worlds",
-            dir.display()
-        )
-    };
-    let generator = settings.overworld().ok_or_else(unsupported)?;
-    match generator.str("type") {
-        Some("minecraft:flat") => {
-            let flat = generator
-                .compound("settings")
-                .ok_or_else(unsupported)
-                .and_then(|s| {
-                    FlatGenerator::from_settings(s).map_err(|e| format!("{}: {e}", unsupported()))
-                })?;
-            Ok((
-                Terrain::flat(flat, seed, settings.generates_structures()),
-                seed,
-            ))
-        }
-        Some("minecraft:noise")
-            if generator.str("settings") == Some("minecraft:overworld")
-                && generator
-                    .compound("biome_source")
-                    .and_then(|b| b.str("preset"))
-                    == Some("minecraft:overworld") =>
-        {
-            let seed = settings
-                .seed()
-                .ok_or("world_gen_settings.dat has no seed")?;
-            let overworld = Overworld::new(seed, settings.generates_structures());
-            Ok((Terrain::Normal(Arc::new(overworld)), seed))
-        }
-        _ => Err(unsupported()),
+fn existing_generators(dir: &Path) -> Result<Generators, String> {
+    if let Some((generators, _)) = read_settings(dir)? {
+        return Ok(generators);
     }
+    let flat = flat::FlatGenerator::classic();
+    Ok(Generators {
+        terrain: Terrain::Quick(generation::Quick::Flat(flat.clone())),
+        sources: [Source::Flat(flat), Source::OWN, Source::OWN],
+        seed: 0,
+        structures: true,
+    })
 }
 
 /// Generate the portal room containing the spawner, without loading the
 /// entire stronghold and its generation halo into a running test world.
 #[cfg(test)]
 pub(crate) fn portal_room(seed: i64) -> (ChunkPos, Box<Chunk>, BlockPos) {
+    use generation::Staged;
+
     let generator = Overworld::new(seed, true);
     let origin = ChunkPos::of_block(
         generator
@@ -2803,25 +3664,30 @@ pub(crate) fn portal_room(seed: i64) -> (ChunkPos, Box<Chunk>, BlockPos) {
     (centre, chunk, spawner)
 }
 
-fn is_spawner_entity(data: &BlockEntityData) -> bool {
-    matches!(data, BlockEntityData::Unmodelled(nbt) if crate::block_entity::is_spawner(nbt))
+fn ticker_kind(data: &BlockEntityData) -> Option<TickerKind> {
+    match data {
+        BlockEntityData::Unmodelled(nbt) => TickerKind::of(nbt),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
 
     use glowberry_data::block;
     use glowberry_light::Channel;
 
     use super::*;
+    use crate::config::LevelType;
 
-    pub(super) fn scratch_world(name: &str, run: impl FnOnce(&mut World)) {
+    pub(crate) fn scratch_world(name: &str, run: impl FnOnce(&mut World)) {
         let dir = std::env::temp_dir().join(format!("glowberry-{name}-{}", std::process::id()));
         let config = Config {
             world: dir.clone(),
             level_type: LevelType::Flat,
             generate_structures: false,
+            inline_io: true,
             ..Config::default()
         };
         let mut world = World::open(&config).unwrap();
@@ -2835,6 +3701,46 @@ mod tests {
         run(&mut world);
         drop(world);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn weather_intervals_include_both_endpoints() {
+        // The first host draw for each seed selects one end of the interval.
+        use std::fmt::Write;
+        let mut observed = String::new();
+        scratch_world("weather-intervals", |world| {
+            for thunder in [false, true] {
+                for active in [false, true] {
+                    let seeds = if active {
+                        [15011, 4368]
+                    } else {
+                        [20956, 133966]
+                    };
+                    let [low, high] = seeds.map(|seed| {
+                        let weather = &mut world.state_mut().weather;
+                        weather.clear_weather_time = 0;
+                        weather.raining = active;
+                        weather.thundering = active;
+                        weather.rain_time = if thunder { 2 } else { 0 };
+                        weather.thunder_time = if thunder { 0 } else { 2 };
+                        crate::host::Host::new(Box::new(Default::default), seed)
+                            .run(|| world.step_time_and_weather());
+                        let weather = &world.state().weather;
+                        if thunder {
+                            weather.thunder_time
+                        } else {
+                            weather.rain_time
+                        }
+                    });
+                    let kind = if thunder { "thunder" } else { "rain" };
+                    writeln!(observed, "{kind} {active} {low} {high}").unwrap();
+                }
+            }
+        });
+        let expected = std::env::var_os("GLOWBERRY_WEATHER_TRACE")
+            .map(|path| fs::read_to_string(path).unwrap())
+            .unwrap_or_else(|| "rain false 12000 180000\nrain true 12000 24000\nthunder false 12000 180000\nthunder true 3600 15600\n".into());
+        assert_eq!(observed, expected);
     }
 
     #[test]
@@ -2941,13 +3847,11 @@ mod tests {
             world: dir.clone(),
             level_type: LevelType::Flat,
             generate_structures: false,
+            inline_io: true,
             ..Config::default()
         };
         let mut world = World::open(&config).unwrap();
-        while world.chunk(ChunkPos { x: 0, z: 0 }).is_none() {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            world.tick();
-        }
+        load_all(&mut world, &[ChunkPos { x: 0, z: 0 }]);
         let pos = BlockPos { x: 1, y: -60, z: 1 };
         let chest = BlockId::from_name("minecraft:chest")
             .unwrap()
@@ -2979,16 +3883,14 @@ mod tests {
             world: dir.clone(),
             level_type: LevelType::Flat,
             generate_structures: false,
+            inline_io: true,
             ..Config::default()
         };
         let mut world = World::open(&config).unwrap();
         let positions: Vec<_> = (-1..=1)
             .flat_map(|x| (-1..=1).map(move |z| ChunkPos { x, z }))
             .collect();
-        while positions.iter().any(|&p| world.chunk(p).is_none()) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            world.tick();
-        }
+        load_all(&mut world, &positions);
         let center = world.chunk(ChunkPos { x: 0, z: 0 }).unwrap();
         assert!(center.light.is_lit());
         // One sparse layer for the section holding the surface, with no
@@ -3006,7 +3908,11 @@ mod tests {
             world.set_block(BlockPos::new(5, -60, 5), block::TORCH),
             Some(block::AIR)
         );
+        // A held chunk keeps both edits before the tick and unsent masks
+        // afterwards, even though only the former count as lighting work.
+        world.release_idle_light();
         world.tick();
+        world.release_idle_light();
         let center = world.chunk(ChunkPos { x: 0, z: 0 }).unwrap();
         assert_eq!(center.light.level(Channel::Block, 5, -60, 5), 14);
         assert_eq!(center.light.level(Channel::Block, 5, -59, 7), 11);
@@ -3052,11 +3958,17 @@ mod tests {
     }
 
     /// Ticks until every chunk in `positions` has arrived.
+    #[track_caller]
     pub(super) fn load_all(world: &mut World, positions: &[ChunkPos]) {
-        let start = std::time::Instant::now();
-        while positions.iter().any(|&p| world.chunk(p).is_none()) {
-            assert!(start.elapsed().as_secs() < 600, "chunks never arrived");
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        let mut wait = wait::Wait::new("the chunks");
+        // Ask for all of them before the first tick, not up to the first gap.
+        while positions
+            .iter()
+            .filter(|&&p| world.chunk(p).is_none())
+            .count()
+            > 0
+        {
+            wait.on_world(world);
             world.tick();
         }
     }
@@ -3243,5 +4155,150 @@ mod tests {
         let generator = settings.overworld().unwrap();
         assert_eq!(generator.str("type"), Some("minecraft:flat"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A server killed between writing the generator settings and `level.dat`
+    /// goes on with the world it began.
+    #[test]
+    fn a_cut_short_creation_keeps_its_generator() {
+        let dir = temp_world("cut-short");
+        let config = |level_type, seed| Config {
+            world: dir.clone(),
+            level_type,
+            seed: Some(seed),
+            inline_io: true,
+            ..Config::default()
+        };
+        World::open(&config(LevelType::Debug, 901))
+            .unwrap()
+            .shutdown();
+        for file in ["level.dat", "level.dat_old"] {
+            let _ = fs::remove_file(dir.join(file));
+        }
+        let world = World::open(&config(LevelType::Flat, 777)).unwrap();
+        assert!(world.is_debug());
+        assert_eq!(world.state().seed, 901);
+        world.shutdown();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn generated_world_light_matches_fresh_relight() {
+        use glowberry_light::{Channel, ChunkLight, LightWorld, Relighter};
+
+        struct Fresh(HashMap<ChunkPos, Chunk>);
+
+        impl LightWorld for Fresh {
+            type Chunk = Chunk;
+            fn chunk(&self, x: i32, z: i32) -> Option<&Chunk> {
+                self.0.get(&ChunkPos { x, z })
+            }
+            fn chunk_mut(&mut self, x: i32, z: i32) -> Option<&mut Chunk> {
+                self.0.get_mut(&ChunkPos { x, z })
+            }
+        }
+
+        fn positions(radius: i32, spiral: bool) -> Vec<ChunkPos> {
+            let mut out: Vec<_> = (-radius..=radius)
+                .flat_map(|z| (-radius..=radius).map(move |x| ChunkPos { x, z }))
+                .collect();
+            if spiral {
+                out.sort_by_key(|p| p.x.abs().max(p.z.abs()));
+            }
+            out
+        }
+
+        // Check several seeds, worker counts, load orders and structure settings
+        // against a fresh Relighter over the exact same finished blocks.
+        // Seeds 1, 7 and 31337 cover promotion-time darkening (unsupported glow
+        // lichen removed by `finish_generated_shapes` in neighbours); diagonal
+        // `BorderFaces` seeding for population is checked by the real-worldgen
+        // replay in `world::population::tests`.
+        let radius = std::env::var("GLOWBERRY_FRESH_LIGHT_RADIUS")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(5);
+        let compare = radius - 2;
+        let cases = [
+            (1i64, 1usize, false, false),
+            (1, 2, false, false),
+            (7, 1, false, false),
+            (7, 2, false, false),
+            (31337, 1, false, false),
+            (31337, 2, false, false),
+            (42, 1, false, false),
+            (42, 2, false, true),
+            (2024, 3, true, false),
+            (12345, 2, true, false),
+        ];
+        for (seed, threads, spiral, structures) in cases {
+            let dir = temp_world(&format!(
+                "fresh-light-{seed}-{threads}-{spiral}-{structures}"
+            ));
+            let mut world = World::open(&Config {
+                world: dir.clone(),
+                level_type: LevelType::Normal,
+                generate_structures: structures,
+                worldgen_threads: threads,
+                seed: Some(seed),
+                ..Config::default()
+            })
+            .unwrap();
+            for pos in positions(radius, spiral) {
+                world.chunk(pos);
+            }
+            world.wait_for_chunks();
+            for _ in 0..5 {
+                world.tick();
+            }
+
+            let height = world.chunk(ChunkPos { x: 0, z: 0 }).unwrap().light.height();
+            let mut fresh = Fresh(HashMap::new());
+            let mut engine = Relighter::new(height);
+            for pos in positions(radius, false) {
+                let mut chunk = world.chunk(pos).unwrap().clone();
+                chunk.light = ChunkLight::new(height);
+                fresh.0.insert(pos, chunk);
+                engine.chunk_loaded(pos.x, pos.z);
+            }
+            engine.drain(&mut fresh);
+
+            let (min_y, max_y) = (
+                height.min_light_y(),
+                height.min_light_y() + 16 * height.light_sections() as i32,
+            );
+            let mut diffs = 0usize;
+            let mut first = None;
+            for pos in positions(compare, false) {
+                let actual = &world.chunk(pos).unwrap().light;
+                let expected = &fresh.0[&pos].light;
+                for y in min_y..max_y {
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            for channel in Channel::BOTH {
+                                let got = actual.level(channel, x, y, z);
+                                let want = expected.level(channel, x, y, z);
+                                if got != want {
+                                    diffs += 1;
+                                    if first.is_none() {
+                                        first = Some(format!(
+                                            "{channel:?} at {} {y} {}: world={got} fresh={want}",
+                                            pos.x * 16 + x as i32,
+                                            pos.z * 16 + z as i32
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            world.shutdown();
+            let _ = fs::remove_dir_all(&dir);
+            assert_eq!(
+                diffs, 0,
+                "seed={seed} threads={threads} spiral={spiral} structures={structures} radius={radius}: {diffs} voxel diffs (first: {first:?})"
+            );
+        }
     }
 }

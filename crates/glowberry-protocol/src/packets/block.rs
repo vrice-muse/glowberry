@@ -21,6 +21,10 @@ impl BlockPos {
         Self { x, y, z }
     }
 
+    pub const fn offset(self, [x, y, z]: [i32; 3]) -> Self {
+        Self::new(self.x + x, self.y + y, self.z + z)
+    }
+
     /// Vanilla's layout: 26 bits of x, 26 of z, then 12 of y.
     pub fn from_packed(packed: i64) -> Self {
         Self {
@@ -222,6 +226,189 @@ impl PickItemFromBlock {
     }
 }
 
+/// What sets off the command block a player has edited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandMode {
+    Chain,
+    Repeat,
+    Impulse,
+}
+
+/// `set_command_block`: an operator is done in the command block editor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetCommandBlock {
+    pub pos: BlockPos,
+    pub command: String,
+    pub mode: CommandMode,
+    pub track_output: bool,
+    pub conditional: bool,
+    pub always_active: bool,
+}
+
+impl SetCommandBlock {
+    pub(super) fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let pos = BlockPos::read(r)?;
+        let command = r.string(32767)?.to_owned();
+        let mode = match r.varint()? {
+            0 => CommandMode::Chain,
+            1 => CommandMode::Repeat,
+            2 => CommandMode::Impulse,
+            _ => return Err(DecodeError::Invalid("invalid command block mode")),
+        };
+        let flags = r.u8()?;
+        Ok(Self {
+            pos,
+            command,
+            mode,
+            track_output: flags & 1 != 0,
+            conditional: flags & 2 != 0,
+            always_active: flags & 4 != 0,
+        })
+    }
+}
+
+/// What a structure block does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StructureMode {
+    Save,
+    #[default]
+    Load,
+    Corner,
+    Data,
+}
+
+impl StructureMode {
+    pub const ALL: [Self; 4] = [Self::Save, Self::Load, Self::Corner, Self::Data];
+}
+
+/// What a player asked of a structure block beside changing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructureAction {
+    Update,
+    Save,
+    Load,
+    /// Work the size out from the corner blocks around.
+    Detect,
+}
+
+/// `set_structure_block`: an operator is done in the structure block editor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetStructureBlock {
+    pub pos: BlockPos,
+    pub action: StructureAction,
+    pub mode: StructureMode,
+    pub name: String,
+    pub offset: [i8; 3],
+    pub size: [i8; 3],
+    /// None, left to right, or front to back.
+    pub mirror: u8,
+    /// Quarter turns.
+    pub rotation: u8,
+    pub metadata: String,
+    pub integrity: f32,
+    pub seed: i64,
+    pub ignore_entities: bool,
+    pub show_air: bool,
+    pub show_bounds: bool,
+    pub strict: bool,
+}
+
+impl SetStructureBlock {
+    pub(super) fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        let pos = BlockPos::read(r)?;
+        let action = match r.varint()? {
+            0 => StructureAction::Update,
+            1 => StructureAction::Save,
+            2 => StructureAction::Load,
+            3 => StructureAction::Detect,
+            _ => return Err(DecodeError::Invalid("invalid structure block action")),
+        };
+        let mode = usize::try_from(r.varint()?)
+            .ok()
+            .and_then(|mode| StructureMode::ALL.get(mode).copied())
+            .ok_or(DecodeError::Invalid("invalid structure block mode"))?;
+        let name = r.string(32767)?.to_owned();
+        let mut triple = || Ok::<_, DecodeError>([r.u8()? as i8, r.u8()? as i8, r.u8()? as i8]);
+        let (offset, size) = (triple()?, triple()?);
+        let mirror = match r.varint()? {
+            mirror @ 0..=2 => mirror as u8,
+            _ => return Err(DecodeError::Invalid("invalid structure block mirror")),
+        };
+        // Any other turn is none, though any other mirror is refused.
+        let rotation = match r.varint()? {
+            rotation @ 0..=3 => rotation as u8,
+            _ => 0,
+        };
+        let metadata = r.string(128)?.to_owned();
+        let integrity = r.f32()?;
+        let seed = r.varlong()?;
+        let flags = r.u8()?;
+        Ok(Self {
+            pos,
+            action,
+            mode,
+            name,
+            offset,
+            size,
+            mirror,
+            rotation,
+            metadata,
+            integrity,
+            seed,
+            ignore_entities: flags & 1 != 0,
+            show_air: flags & 2 != 0,
+            show_bounds: flags & 4 != 0,
+            strict: flags & 8 != 0,
+        })
+    }
+}
+
+/// `set_jigsaw_block`: an operator is done in the jigsaw block editor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetJigsawBlock {
+    pub pos: BlockPos,
+    pub name: String,
+    pub target: String,
+    pub pool: String,
+    pub final_state: String,
+    pub joint: String,
+    pub selection_priority: i32,
+    pub placement_priority: i32,
+}
+
+impl SetJigsawBlock {
+    pub(super) fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            pos: BlockPos::read(r)?,
+            name: r.identifier()?.to_owned(),
+            target: r.identifier()?.to_owned(),
+            pool: r.identifier()?.to_owned(),
+            final_state: r.string(32767)?.to_owned(),
+            joint: r.string(32767)?.to_owned(),
+            selection_priority: r.varint()?,
+            placement_priority: r.varint()?,
+        })
+    }
+}
+
+/// `jigsaw_generate`: an operator tries a jigsaw block out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JigsawGenerate {
+    pub pos: BlockPos,
+    pub levels: i32,
+    pub keep_jigsaws: bool,
+}
+
+impl JigsawGenerate {
+    pub(super) fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            pos: BlockPos::read(r)?,
+            levels: r.varint()?,
+            keep_jigsaws: r.bool()?,
+        })
+    }
+}
+
 /// `pick_item_from_entity`: middle click on an entity.
 #[derive(Clone, Copy, Debug)]
 pub struct PickItemFromEntity {
@@ -245,6 +432,11 @@ pub struct PlayerInput(pub u8);
 impl PlayerInput {
     pub fn shift(self) -> bool {
         self.0 & 32 != 0
+    }
+
+    /// Forward and not back.
+    pub fn onwards(self) -> bool {
+        self.0 & 3 == 1
     }
 }
 
@@ -335,6 +527,8 @@ impl LevelEvent {
     pub const END_PORTAL_OPEN: i32 = 1038;
     pub const END_PORTAL_FRAME_FILL: i32 = 1503;
     pub const ENDER_EYE_SHATTER: i32 = 2003;
+    /// The green sparkle over a sniffer egg on moss.
+    pub const EGG_WARMED: i32 = 3009;
 }
 
 /// A registry sound attached to a moving entity.
@@ -374,6 +568,7 @@ pub struct Sound {
 impl Sound {
     pub const RECORDS: i32 = 2;
     pub const BLOCKS: i32 = 4;
+    pub const PLAYERS: i32 = 7;
 }
 
 impl Clientbound for Sound {
@@ -418,6 +613,125 @@ impl Clientbound for BlockEvent {
         out.put_u8(self.action);
         out.put_u8(self.param);
         out.put_varint(i32::from(self.block.0));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstanceAction {
+    Open,
+    Query,
+    Set,
+    Reset,
+    Save,
+    Export,
+    Run,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TestStatus {
+    #[default]
+    Cleared,
+    Running,
+    Finished,
+}
+
+#[derive(Debug)]
+pub struct InstanceEdit {
+    pub pos: BlockPos,
+    pub action: InstanceAction,
+    pub test: Option<Box<str>>,
+    pub size: [i32; 3],
+    pub rotation: u8,
+    pub ignore_entities: bool,
+    pub status: TestStatus,
+    pub error: Option<crate::nbt::Tag>,
+}
+
+impl InstanceEdit {
+    pub(super) fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        use InstanceAction::*;
+        let pos = BlockPos::read(r)?;
+        let action = match r.varint()? {
+            0 => Open,
+            1 => Query,
+            2 => Set,
+            3 => Reset,
+            4 => Save,
+            5 => Export,
+            6 => Run,
+            _ => return Err(DecodeError::Invalid("unknown test instance action")),
+        };
+        let test = r
+            .bool()?
+            .then(|| r.identifier().map(Box::from))
+            .transpose()?;
+        let size = [r.varint()?, r.varint()?, r.varint()?];
+        let rotation = match r.varint()? {
+            n @ 0..=3 => n as u8,
+            _ => return Err(DecodeError::Invalid("invalid test rotation")),
+        };
+        let ignore_entities = r.bool()?;
+        let status = match r.varint()? {
+            0 => TestStatus::Cleared,
+            1 => TestStatus::Running,
+            2 => TestStatus::Finished,
+            _ => return Err(DecodeError::Invalid("unknown test status")),
+        };
+        let error = if r.bool()? {
+            let mut bytes = r.bytes(r.remaining())?;
+            let text =
+                crate::nbt::read_network_slice(&mut bytes, crate::nbt::Limits::new(8192, 16))
+                    .map_err(|_| DecodeError::Invalid("invalid test error"))?;
+            if !bytes.is_empty() {
+                return Err(DecodeError::Invalid("trailing test error data"));
+            }
+            Some(text)
+        } else {
+            None
+        };
+        Ok(Self {
+            pos,
+            action,
+            test,
+            size,
+            rotation,
+            ignore_entities,
+            status,
+            error,
+        })
+    }
+}
+
+pub struct InstanceInfo {
+    pub description: crate::Text,
+    pub size: Option<[i32; 3]>,
+}
+
+pub struct TestHighlight {
+    pub absolute: BlockPos,
+    pub relative: BlockPos,
+}
+
+impl Clientbound for TestHighlight {
+    const ID: i32 = clientbound::GAME_TEST_HIGHLIGHT_POS;
+
+    fn write(&self, out: &mut BytesMut) {
+        out.put_i64(self.absolute.packed());
+        out.put_i64(self.relative.packed());
+    }
+}
+
+impl Clientbound for InstanceInfo {
+    const ID: i32 = clientbound::TEST_INSTANCE_BLOCK_STATUS;
+
+    fn write(&self, out: &mut BytesMut) {
+        self.description.to_nbt().write_network(out);
+        out.put_bool(self.size.is_some());
+        if let Some(size) = self.size {
+            for side in size {
+                out.put_varint(side);
+            }
+        }
     }
 }
 

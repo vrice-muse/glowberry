@@ -15,6 +15,8 @@ use std::{
 use glowberry_bake::{DirSource, JarSource, LayeredSource, MemorySource, Source, Spec};
 use glowberry_data::{SERVER_JAR_SHA1, VERSION_NAME};
 
+/// How many of the images packs can change. They come first.
+const DATA: usize = 1;
 const IMAGES: &[Spec] = &[
     glowberry_data::IMAGE,
     glowberry_terrain::IMAGE,
@@ -69,7 +71,7 @@ pub fn open(
     eula: AcceptedEula,
     explicit_jar: Option<OsString>,
     linked: Option<&crate::LinkedBuild>,
-    recipes: Option<MemorySource>,
+    packs: Option<MemorySource>,
 ) -> Result<(), String> {
     let cache = cache_dir();
     jar::remove_stale_downloads(&cache);
@@ -81,7 +83,7 @@ pub fn open(
     if explicit_jar.is_none()
         && let Some(data) = env::var_os("GLOWBERRY_DATA_DIR")
     {
-        return open_generated(&images, Path::new(&data), linked, recipes);
+        return open_generated(&images, Path::new(&data), linked, packs);
     }
 
     let requested = explicit_jar.or_else(|| env::var_os("GLOWBERRY_SERVER_JAR"));
@@ -92,19 +94,19 @@ pub fn open(
             ModZip::identity(linked.content_digest),
         )
     });
-    let id = recipes.as_ref().map_or(id, |pack| {
-        LayeredSource::<JarSource<fs::File>, MemorySource>::identity(id, pack.id())
-    });
-    glowberry_bake::check_pinned(&images, IMAGES, id, || {
-        open_jar(
-            eula,
-            &cache,
-            requested.as_deref().map(Path::new),
-            linked,
-            recipes,
-        )
-    })
-    .map_err(|e| e.to_string())
+    let requested = requested.as_deref().map(Path::new);
+    let check = |specs, id, packs| {
+        glowberry_bake::check_pinned(&images, specs, id, || {
+            open_jar(eula, &cache, requested, linked, packs)
+        })
+        .map_err(|e| e.to_string())
+    };
+    let Some(packs) = packs else {
+        return check(IMAGES, id, None);
+    };
+    let with_packs = LayeredSource::<JarSource<fs::File>, MemorySource>::identity(id, packs.id());
+    check(&IMAGES[DATA..], id, None)?;
+    check(&IMAGES[..DATA], with_packs, Some(packs))
 }
 
 /// Keep the jar reader's stack off the cached startup path.
@@ -115,36 +117,33 @@ fn open_jar(
     cache: &Path,
     requested: Option<&Path>,
     linked: Option<&crate::LinkedBuild>,
-    recipes: Option<MemorySource>,
+    packs: Option<MemorySource>,
 ) -> Result<Box<dyn Source>, glowberry_bake::Error> {
     let (file, path) = jar::get(eula, cache, requested).map_err(glowberry_bake::Error::new)?;
     let base = jar::source(cache, file, &path).map_err(glowberry_bake::Error::new)?;
-    layered(base, linked, recipes).map_err(|e| glowberry_bake::Error::new(e.to_string()))
+    layered(base, linked, packs).map_err(|e| glowberry_bake::Error::new(e.to_string()))
 }
 
 fn layered<B: Source + 'static>(
     base: B,
     linked: Option<&crate::LinkedBuild>,
-    recipes: Option<MemorySource>,
+    packs: Option<MemorySource>,
 ) -> io::Result<Box<dyn Source>> {
-    fn with_recipes<S: Source + 'static>(
-        base: S,
-        recipes: Option<MemorySource>,
-    ) -> Box<dyn Source> {
-        match recipes {
+    fn with_packs<S: Source + 'static>(base: S, packs: Option<MemorySource>) -> Box<dyn Source> {
+        match packs {
             Some(overlay) => Box::new(LayeredSource { base, overlay }),
             None => Box::new(base),
         }
     }
     Ok(match linked {
-        Some(linked) => with_recipes(
+        Some(linked) => with_packs(
             LayeredSource {
                 base,
                 overlay: mod_zip(linked)?,
             },
-            recipes,
+            packs,
         ),
-        None => with_recipes(base, recipes),
+        None => with_packs(base, packs),
     })
 }
 
@@ -153,7 +152,7 @@ fn open_generated(
     images: &Path,
     data: &Path,
     linked: Option<&crate::LinkedBuild>,
-    recipes: Option<MemorySource>,
+    packs: Option<MemorySource>,
 ) -> Result<(), String> {
     let source = DirSource::new(data).map_err(|e| e.to_string())?;
     let version = source.json("version.json").map_err(|e| e.to_string())?;
@@ -164,8 +163,16 @@ fn open_generated(
             data.display(),
         ));
     }
-    let source = layered(source, linked, recipes).map_err(|e| e.to_string())?;
-    glowberry_bake::check(images, IMAGES, source.as_ref()).map_err(|e| e.to_string())
+    let check = |specs, base, packs| {
+        let source = layered(base, linked, packs).map_err(|e| e.to_string())?;
+        glowberry_bake::check(images, specs, source.as_ref()).map_err(|e| e.to_string())
+    };
+    let Some(packs) = packs else {
+        return check(IMAGES, source, None);
+    };
+    check(&IMAGES[DATA..], source, None)?;
+    let source = DirSource::new(data).map_err(|e| e.to_string())?;
+    check(&IMAGES[..DATA], source, Some(packs))
 }
 
 pub fn require_eula() -> Result<AcceptedEula, String> {

@@ -21,7 +21,6 @@ const STATS: [ScaledAttribute; 3] = [
 const SLIME_HOP: Hop = Hop {
     delay_factor: 1,
     jump_per_size: 0.0,
-    lava_jump: None,
     smallest_attacker: 2,
     damage_bonus: 0.0,
     jump: [
@@ -32,12 +31,13 @@ const SLIME_HOP: Hop = Hop {
         "minecraft:entity.slime.squish_small",
         "minecraft:entity.slime.squish",
     ],
+    laden_land: "",
+    random_size: true,
 };
 
 const MAGMA_HOP: Hop = Hop {
     delay_factor: 4,
     jump_per_size: 0.1,
-    lava_jump: Some((0.22, 0.05)),
     smallest_attacker: 1,
     damage_bonus: 2.0,
     jump: ["minecraft:entity.magma_cube.jump"; 2],
@@ -45,6 +45,8 @@ const MAGMA_HOP: Hop = Hop {
         "minecraft:entity.magma_cube.squish_small",
         "minecraft:entity.magma_cube.squish",
     ],
+    laden_land: "",
+    random_size: true,
 };
 
 pub(super) const SLIME: MobType = MobType {
@@ -60,7 +62,7 @@ pub(super) const SLIME: MobType = MobType {
     height: 0.52_f32 as f64,
     eye_height: 0.325_f32 as f64,
     speed: (0.2_f32 + 0.1_f32) as f64,
-    navigation: &navigation::FARM_GROUND,
+    navigation: &navigation::WILD_GROUND,
     follow_range: 16.0,
     panic_speed: 0.0,
     tempt_speed: 0.0,
@@ -70,12 +72,12 @@ pub(super) const SLIME: MobType = MobType {
             search_interval: 5,
             unseen_updates: 30,
             disguise: None,
+            min_range: 0.,
         },
         despawn: Despawn::MONSTER,
         melee: None,
         ranged: None,
         burns_in_daylight: false,
-        water_breathing: false,
         baby: None,
         armour: 0.0,
         experience: 1,
@@ -84,31 +86,20 @@ pub(super) const SLIME: MobType = MobType {
     food: None,
     tempt_item: None,
     tracking_range: 128.0,
-    fall_damage: true,
     descent_scale: None,
     appearance: None,
     voice: None,
     initial_state: [1, 0, 0, 0, 0],
-    sounds: &sounds!("slime"),
+    sounds: &MobSounds {
+        noises: |_| &Noises::NEUTRAL,
+        ..sounds!("slime", BLOCK)
+    },
     hooks: MobHooks {
+        comfort: Some(Comfort::Anywhere),
         scaled_attributes: &STATS,
         metadata: Some(|mob, values| values.push((18, EntityData::VarInt(size(mob))))),
-        read_field: Some(|mob, key, value| match key {
-            "Size" => {
-                let saved = value.as_int().unwrap_or(0);
-                set_size_byte(mob, saved.saturating_add(1));
-                true
-            }
-            "wasOnGround" => {
-                set_was_on_ground(mob, value.as_byte().unwrap_or(0) != 0);
-                true
-            }
-            _ => false,
-        }),
-        write_fields: Some(|mob, nbt| {
-            nbt.insert("Size", size(mob) - 1);
-            nbt.insert("wasOnGround", was_on_ground(mob));
-        }),
+        read_field: Some(read),
+        write_fields: Some(write),
         sound: Some(|mob, action| match action {
             MobSound::Hurt if size(mob) == 1 => "minecraft:entity.slime.hurt_small",
             MobSound::Death if size(mob) == 1 => "minecraft:entity.slime.death_small",
@@ -142,8 +133,12 @@ pub(super) const MAGMA_CUBE: MobType = MobType {
         ..SLIME.hostile.unwrap()
     }),
     natural_spawn: Some(NaturalSpawn::AnyLightMonster),
-    sounds: &sounds!("magma_cube"),
+    sounds: &MobSounds {
+        noises: |_| &Noises::NEUTRAL,
+        ..sounds!("magma_cube", BLOCK)
+    },
     hooks: MobHooks {
+        comfort: Some(Comfort::Anywhere),
         scaled_attributes: &[
             STATS[0],
             STATS[1],
@@ -158,10 +153,25 @@ pub(super) const MAGMA_CUBE: MobType = MobType {
         }),
         attack: Some(AttackGoal::Hop(&MAGMA_HOP)),
         fire_immune: true,
+        lava_leap: Some(|mob| 0.22 + 0.05 * f64::from(size(mob))),
         ..SLIME.hooks
     },
     ..SLIME
 };
+
+pub(super) fn read(mob: &mut Mob, key: &str, value: &Tag) -> bool {
+    match key {
+        "Size" => set_size_byte(mob, value.as_int().unwrap_or(0).saturating_add(1)),
+        "wasOnGround" => set_was_on_ground(mob, value.as_byte().unwrap_or(0) != 0),
+        _ => return false,
+    }
+    true
+}
+
+pub(super) fn write(mob: &Mob, nbt: &mut Compound) {
+    nbt.insert("Size", size(mob) - 1);
+    nbt.insert("wasOnGround", was_on_ground(mob));
+}
 
 pub fn size(mob: &Mob) -> i32 {
     i32::from(mob.state[0])
@@ -250,7 +260,7 @@ pub fn set_was_on_ground(mob: &mut Mob, grounded: bool) {
 }
 
 /// The pieces sit around the dead cube's middle and start at full health.
-fn split_child(parent: &Mob, child: &mut Mob, index: u8, rng: &mut Rng) {
+pub(super) fn split_child(parent: &Mob, child: &mut Mob, index: u8, rng: &mut Rng) {
     let width = parent.dimensions()[0] as f32;
     let [x, z] = SPLIT_CORNERS[usize::from(index)].map(|fraction| f64::from(fraction * width));
     child.pos = [parent.pos[0] + x, parent.pos[1] + 0.5, parent.pos[2] + z];
@@ -259,9 +269,14 @@ fn split_child(parent: &Mob, child: &mut Mob, index: u8, rng: &mut Rng) {
     child.head_yaw = child.yaw;
     child.no_ai = parent.no_ai;
     child.flags = MobFlags::new(parent.flags.invulnerable(), false);
-    // A name, its visibility and persistence carry over.
+    // The name, its visibility, tags and persistence carry over.
     if let Some(parent_extra) = &parent.extra {
-        for key in ["CustomName", "CustomNameVisible", "PersistenceRequired"] {
+        for key in [
+            "CustomName",
+            "CustomNameVisible",
+            "PersistenceRequired",
+            "Tags",
+        ] {
             if let Some(value) = parent_extra.get(key) {
                 Arc::make_mut(child.extra.get_or_insert_with(Default::default))
                     .insert(key, value.clone());

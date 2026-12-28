@@ -52,13 +52,12 @@ fn fall_if_unsupported<W: Host>(level: &mut BlockWorld<'_, W>, pos: BlockPos, st
 
 impl<W: Host> Behaviour<W> {
     pub const GRAVITY: Self = Behaviour {
-        generation: Some(&Behaviour::DEFAULT),
         on_write: |level, pos, state, old| {
             if state.block() != old.block() {
                 level.schedule_tick(pos, 2);
             }
         },
-        schedule_neighbour_ticks: |level, change| level.schedule_tick(change.pos, 2),
+        schedule_neighbour_ticks: |level, change| level.schedule_shape_tick(change, 2),
         scheduled_tick: fall_if_unsupported,
         ..Behaviour::DEFAULT
     };

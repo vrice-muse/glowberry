@@ -27,7 +27,9 @@ pub(super) fn charge(level: &mut BlockWorld<'_>, pos: BlockPos, state: BlockStat
     let Some(charges @ 0..=3) = state.get(CHARGES) else {
         return false;
     };
-    level.set_block(pos, set(state, CHARGES, charges + 1), flags::DEFAULT);
+    let charged = set(state, CHARGES, charges + 1);
+    level.set_block(pos, charged, flags::DEFAULT);
+    level.emit_game_event(pos, glowberry_data::game_event::BLOCK_CHANGE, charged);
     level.play_sound(None, pos, "minecraft:block.respawn_anchor.charge", 1.0, 1.0);
     true
 }
@@ -56,29 +58,44 @@ pub(super) static ANCHOR: Behaviour = Behaviour {
     ..Behaviour::DEFAULT
 };
 
-/// Takes the click without doing anything yet.
-fn take_click(_: &mut BlockWorld<'_>, _: BlockPos, _: BlockState, _: &Actor<'_>) -> bool {
-    true
-}
-
 /// Opens a container screen for the clicking player.
 fn open_menu(level: &mut BlockWorld<'_>, pos: BlockPos, _: BlockState, actor: &Actor<'_>) -> bool {
     level.open_menu(actor.entity_id, pos);
     true
 }
 
-pub(super) fn sign(
+pub(super) fn sign_item(
     level: &mut BlockWorld<'_>,
     BlockHit { pos, .. }: BlockHit,
-    _: BlockState,
+    state: BlockState,
     actor: &Actor<'_>,
     hand: Hand,
-    _: &glowberry_protocol::item::ItemStack,
+    item: &glowberry_protocol::item::ItemStack,
 ) -> bool {
+    if !level
+        .world()
+        .is_some_and(|world| crate::game::can_treat_sign(world, pos, state, actor, item))
+    {
+        return false;
+    }
     level.effects.push(Effect::UseSign {
         entity_id: actor.entity_id,
         pos,
         hand,
+    });
+    true
+}
+
+pub(super) fn sign_default(
+    level: &mut BlockWorld<'_>,
+    pos: BlockPos,
+    _: BlockState,
+    actor: &Actor<'_>,
+) -> bool {
+    level.effects.push(Effect::UseSign {
+        entity_id: actor.entity_id,
+        pos,
+        hand: Hand::Main,
     });
     true
 }
@@ -95,7 +112,6 @@ pub fn register(rules: &mut Rules, block: BlockId, name: &str) {
         | "dispenser" | "dropper" | "hopper" | "crafter" | "ender_chest" | "shulker_box"
         | "brewing_stand" | "beacon" => open_menu,
         _ if ends("copper_chest") || ends("_shulker_box") => open_menu,
-        "bell" => take_click,
         _ if ends("_bed") => use_respawn_block,
         _ => return,
     };

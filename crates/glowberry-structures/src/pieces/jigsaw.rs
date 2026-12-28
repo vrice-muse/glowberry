@@ -14,7 +14,7 @@ use std::{
 use glowberry_data::{BlockState, TagKey, block};
 use glowberry_features::{
     block::Direction,
-    decoration::Heightmap,
+    decoration::{Heightmap, Stir},
     feature::Placed,
     random::{CarverRandom, FeatureRandom},
     value::OVERWORLD,
@@ -28,7 +28,7 @@ use glowberry_terrain::{
 use super::Begun;
 use crate::{
     World,
-    bake::{self, EMPTY, FEATURE, LEGACY, LIST, MATCH_TERRAIN, MISSING_STAIR, RIGID},
+    bake::{self, EMPTY, FEATURE, LEGACY, LIST, MATCH_TERRAIN, MISSING_STAIR, RIGID, SINGLE},
     placement::Terrain,
     start::{Bounds, Piece, PieceKind},
     template::{self, Laying, Template, TemplateId},
@@ -176,6 +176,11 @@ impl Element {
             }
             ElementAsset::Named(name) => Some(template::known(name)),
         }
+    }
+
+    fn places_feature(&self) -> bool {
+        let mut children = self.children.iter();
+        self.kind == FEATURE || children.any(|&child| bake::element(child).places_feature())
     }
 
     fn asset_name(&self) -> &'static str {
@@ -425,20 +430,23 @@ pub(crate) enum Processor {
     },
 }
 
+/// What a jigsaw block leaves behind once its piece is down.
+fn final_state(state: BlockState, nbt: Option<&[u8]>) -> BlockState {
+    if state.block() != block::JIGSAW.block() {
+        return state;
+    }
+    nbt.and_then(template::connector_state)
+        .unwrap_or(block::AIR)
+}
+
 fn processed_state(
     world: &impl World,
     [x, y, z]: [i32; 3],
     base: i32,
     mut state: BlockState,
-    nbt: Option<&[u8]>,
     processors: &[Processor],
     legacy: bool,
 ) -> Option<BlockState> {
-    if state.block() == block::JIGSAW.block() {
-        state = nbt
-            .and_then(template::connector_state)
-            .unwrap_or(block::AIR);
-    }
     if state.block() == block::STRUCTURE_VOID.block() {
         return None;
     }
@@ -511,8 +519,8 @@ fn capped_blocks(
                 return None;
             }
             let pos = laying.block(block.position.map(i32::from));
-            processed_state(world, pos, base, state, nbt, processors, false)
-                .map(|state| (pos, state))
+            let state = final_state(state, nbt);
+            processed_state(world, pos, base, state, processors, false).map(|state| (pos, state))
         })
         .collect();
     let mut random = Legacy::new(world.seed()).draw_position_seeder().at(x, y, z);
@@ -552,16 +560,17 @@ fn capped_blocks(
 }
 
 /// Places the part of a piece inside `clip`. `base` is the bottom of the
-/// structure's first piece.
-pub(super) fn place(
+/// structure's first piece. `keep` leaves its jigsaw blocks standing.
+pub(crate) fn place(
     piece: &JigsawPiece,
     world: &mut impl World,
     random: &mut FeatureRandom,
     clip: &Bounds,
     base: i32,
+    keep: bool,
 ) {
     let element = &bake::element(piece.element);
-    place_element(element, piece, world, random, clip, base);
+    place_element(element, piece, world, random, clip, base, keep);
 }
 
 fn place_element(
@@ -571,10 +580,12 @@ fn place_element(
     random: &mut FeatureRandom,
     clip: &Bounds,
     base: i32,
+    keep: bool,
 ) {
     if element.kind == LIST {
         for &child in element.children {
-            place_element(&bake::element(child), piece, world, random, clip, base);
+            let child = &bake::element(child);
+            place_element(child, piece, world, random, clip, base, keep);
         }
         return;
     }
@@ -604,8 +615,13 @@ fn place_element(
         pivot: [0; 2],
         clip,
         known_shape: true,
+        whole: false,
+        keep_jigsaws: keep,
+        palette: None,
         keep_water: piece.keep_water,
     };
+    // Whatever a feature between the pieces left it at.
+    world.stir(Stir::Pieces);
     let processors = bake::processors(element.processors);
     let capped = capped_blocks(&template, &laying, world, &processors, base);
     template.place_processed(
@@ -618,7 +634,8 @@ fn place_element(
                 Some(block) => block.state,
                 None => {
                     let legacy = element.kind == LEGACY;
-                    processed_state(world, pos, base, state, nbt, &processors, legacy)?
+                    let state = if keep { state } else { final_state(state, nbt) };
+                    processed_state(world, pos, base, state, &processors, legacy)?
                 }
             };
             let [x, y, z] = pos;
@@ -682,6 +699,13 @@ pub struct JigsawPiece {
 }
 
 impl JigsawPiece {
+    /// Where a feature can write: to its own chunk and the ones around it, as
+    /// in decoration.
+    pub(crate) fn overhang(&self) -> Option<Bounds> {
+        let grows = bake::element(self.element).places_feature();
+        grows.then(|| Bounds::spanning(self.origin, self.origin).expanded(16))
+    }
+
     pub(crate) fn add_density(
         &self,
         bounds: Bounds,
@@ -751,6 +775,41 @@ impl JigsawPiece {
             keep_water: tag.str("liquid_settings") != Some("ignore_waterlogging"),
             junctions,
         })
+    }
+}
+
+/// Recomputes a saved `minecraft:jigsaw` piece's bounding box from its origin,
+/// rotation and `pool_element`, matching vanilla 26.4 when it loads and resaves
+/// a piece (dropping extra height reserved during generation). Returns `None`
+/// for non-jigsaw pieces or unknown templates so their saved `BB` stays intact.
+pub fn piece_bounds(piece: &Compound) -> Option<Bounds> {
+    if piece.str("id") != Some("minecraft:jigsaw") {
+        return None;
+    }
+    let origin = [piece.int("PosX")?, piece.int("PosY")?, piece.int("PosZ")?];
+    let rotation = Rotation::from_name(piece.str("rotation")?)?;
+    element_bounds(piece.compound("pool_element")?, origin, rotation)
+}
+
+fn element_bounds(element: &Compound, origin: [i32; 3], rotation: Rotation) -> Option<Bounds> {
+    match element.str("element_type")? {
+        SINGLE | LEGACY => {
+            let location = element.str("location")?;
+            Some(
+                template::find(location)?
+                    .get()
+                    .bounds(origin, rotation, [0; 2]),
+            )
+        }
+        FEATURE | EMPTY => Some(Bounds::spanning(origin, origin)),
+        LIST => element
+            .compound_list("elements")?
+            .map(|child| element_bounds(child, origin, rotation))
+            .try_fold(None, |acc: Option<Bounds>, bounds| {
+                let bounds = bounds?;
+                Some(Some(acc.map_or(bounds, |a| a.joined(bounds))))
+            })?,
+        _ => None,
     }
 }
 
@@ -1037,6 +1096,41 @@ pub(super) fn begin(
         })
         .collect();
     Some(Begun { reference, pieces })
+}
+
+/// Lays out what `/place jigsaw` asks for: a pool's pieces from the start
+/// whose connector named `target` goes at `pos`. `None` if the piece drawn
+/// has no such connector.
+pub(crate) fn from_pool(
+    terrain: &impl Terrain,
+    random: &mut CarverRandom,
+    pos: [i32; 3],
+    seed: i64,
+    pool: &'static str,
+    target: &str,
+    depth: u8,
+) -> Option<Begun> {
+    // The name has to be one a template already holds.
+    let target = Pool::find(pool)?.entries.iter().find_map(|&[index, _]| {
+        let mut connectors = Vec::new();
+        bake::element(index).append_connectors(&mut connectors);
+        let mut names = connectors.iter().map(|connector| connector.name);
+        names.find(|&name| name == target)
+    })?;
+    let settings = Settings {
+        pool,
+        depth,
+        distance: 128,
+        heights: [pos[1]; 2],
+        reserve: false,
+        project: false,
+        anchor: Some(target),
+        padding: 0,
+        keep_water: true,
+        aliases: bake::Aliases::none(),
+        adjustment: None,
+    };
+    begin(terrain, random, pos, seed, settings, None, |_| true)
 }
 
 /// Map searches only need to know if the first piece fits its biome.

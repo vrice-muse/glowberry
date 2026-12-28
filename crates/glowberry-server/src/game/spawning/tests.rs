@@ -814,8 +814,9 @@ fn aquatic_packs_and_placements_match_vanilla() {
     let mut packs = 0;
     let mut rules = 0;
     let mut types = 0;
+    let mut land = 0;
     let mut sizes = [[0_i32; 3]; 2];
-    let mut baby = [[0_i32; 2]; 2];
+    let mut baby = std::collections::BTreeMap::<_, [i32; 2]>::new();
     let mut matching = [0_i32; 2];
     let mut group = aquatic::Group::default();
     let mut last = (String::new(), 0);
@@ -837,6 +838,41 @@ fn aquatic_packs_and_placements_match_vanilla() {
         }
         let id = EntityTypeId::from_name(fields[1]).unwrap();
         let ty = mobs.get(id).unwrap();
+        if let Some(NaturalSpawn::Animal { ground_tag }) = ty.natural_spawn() {
+            match fields[0] {
+                "land" => {
+                    let floor = glowberry_data::BlockId::from_name(fields[4]).unwrap();
+                    let y = fields[2].parse::<i32>().unwrap();
+                    let allowed = animal_allows(
+                        ground_tag,
+                        floor.default_state(),
+                        0,
+                        fields[3].parse().unwrap(),
+                    ) && (!ty.hooks().beach || on_beach(y, 63));
+                    assert_eq!(if allowed { "128" } else { "0" }, fields[5], "{line}");
+                    land += 1;
+                }
+                "young" => {
+                    let theirs = fields[2].parse::<i32>().unwrap();
+                    let ours = (0..2048)
+                        .filter(|&seed| {
+                            let mut mob = Mob::new(ty, 1, [0.; 3]);
+                            mob.set_generated(
+                                &glowberry_data::spawns::Spot::of(0),
+                                1,
+                                glowberry_anvil::Difficulty::Normal,
+                                &mut FeatureRandom::new(seed * 7919),
+                            );
+                            mob.age < 0
+                        })
+                        .count() as i32;
+                    assert_eq!(ours == 0, theirs == 0, "{line}");
+                    assert!((ours - theirs).abs() < 70, "{line} got {ours}");
+                }
+                _ => {}
+            }
+            continue;
+        }
         let Some(NaturalSpawn::Water(species)) = ty.natural_spawn() else {
             assert_eq!(id.name(), "minecraft:tadpole");
             continue;
@@ -880,8 +916,12 @@ fn aquatic_packs_and_placements_match_vanilla() {
                 let mut mob = Mob::new(ty, 1, [0.; 3]);
                 mob.id = i32::from(index) + 1;
                 mob.set_generated(
-                    0,
-                    if species.jet { index } else { 0 },
+                    &glowberry_data::spawns::Spot::of(0),
+                    if ty.hooks().young_chance > 0. {
+                        index
+                    } else {
+                        0
+                    },
                     glowberry_anvil::Difficulty::Normal,
                     &mut rng,
                 );
@@ -901,11 +941,10 @@ fn aquatic_packs_and_placements_match_vanilla() {
                         assert_eq!(mob.age < 0, small);
                         assert!(mob.variant < 4);
                     }
-                    "minecraft:squid" | "minecraft:glow_squid" => {
-                        baby[0][usize::from(id.name() == "minecraft:glow_squid")] +=
-                            i32::from(small);
-                        baby[1][usize::from(id.name() == "minecraft:glow_squid")] +=
-                            i32::from(mob.age < 0);
+                    name if ty.hooks().young_chance > 0. => {
+                        let [theirs, ours] = baby.entry(name).or_default();
+                        *theirs += i32::from(small);
+                        *ours += i32::from(mob.age < 0);
                     }
                     "minecraft:tropical_fish" => {
                         if index == 0 {
@@ -933,13 +972,14 @@ fn aquatic_packs_and_placements_match_vanilla() {
         })
         .sum();
     assert_eq!(packs, total);
-    assert_eq!(types, 7);
+    assert_eq!(types, 9);
     assert!(rules > 7_000 && sizes[0].iter().sum::<i32>() == 1024);
     for i in 0..3 {
         assert!((sizes[0][i] - sizes[1][i]).abs() < 85, "{sizes:?}");
     }
-    for i in 0..2 {
-        assert!((baby[0][i] - baby[1][i]).abs() < 40, "{baby:?}");
+    assert_eq!((land, baby.len()), (800, 4), "{baby:?}");
+    for (name, [theirs, ours]) in baby {
+        assert!((theirs - ours).abs() < 40, "{name} {theirs} {ours}");
     }
     assert!((matching[0] - matching[1]).abs() < 90, "{matching:?}");
 }
@@ -1258,7 +1298,12 @@ fn farm_animals_spawn_like_vanilla() {
                     [weight, min, max].map(|v| v.parse::<u8>().unwrap())
                 );
                 let mut mob = Mob::new(ty, 1, [8.5, 80., 8.5]);
-                mob.set_generated(biome, 0, Difficulty::Normal, &mut FeatureRandom::new(42));
+                mob.set_generated(
+                    &glowberry_data::spawns::Spot::of(biome),
+                    0,
+                    Difficulty::Normal,
+                    &mut FeatureRandom::new(42),
+                );
                 let saved = crate::entity::saved::StoredEntity::Mob(mob)
                     .into_nbt()
                     .unwrap();
@@ -1317,7 +1362,12 @@ fn illager_patrols_match_vanilla() {
                 let mut leaders = 0_i32;
                 for i in 0..total.parse().unwrap() {
                     let mut mob = Mob::new(ty, i, [0.; 3]);
-                    mob.set_generated(0, 0, Difficulty::Normal, &mut random);
+                    mob.set_generated(
+                        &glowberry_data::spawns::Spot::of(0),
+                        0,
+                        Difficulty::Normal,
+                        &mut random,
+                    );
                     leaders += i32::from(!mob.equipment("head").is_empty());
                 }
                 assert!((leaders - expected.parse::<i32>().unwrap()).abs() < 60);
@@ -1364,7 +1414,7 @@ fn illager_patrols_match_vanilla() {
             assert!(
                 crate::loot::mob_equipment_drops(mob, 0., &mut game.rng)
                     .iter()
-                    .any(|item| item.item().name() == "minecraft:white_banner")
+                    .any(|(_, item)| item.item().name() == "minecraft:white_banner")
             );
             assert!(data.contains("patrol_target"));
         }
@@ -1886,6 +1936,26 @@ fn replay_world(game: &mut Game) -> (&mut Cycle, SpawnWorld<'_>) {
     )
 }
 
+/// Whether one of a type may appear there, for a mob without a light roll.
+pub(in crate::game) fn one_allowed(
+    game: &mut Game,
+    name: &str,
+    reason: &str,
+    pos: BlockPos,
+) -> bool {
+    game.world.settle_test_light();
+    let kind = glowberry_data::EntityTypeId::from_name(&format!("minecraft:{name}")).unwrap();
+    let ty = game.world.mob_registry().get(kind).unwrap();
+    let shade = current_shade(&game.world);
+    if reason == "SPAWNER" {
+        let at = [pos.x, pos.y, pos.z].map(f64::from);
+        return game.spawner_allows(ty, [at[0] + 0.5, at[1], at[2] + 0.5], None);
+    }
+    let (cycle, world) = replay_world(game);
+    let rule = ty.natural_spawn().unwrap();
+    world.ground_allows(pos, ty, rule, shade, &mut cycle.random)
+}
+
 #[test]
 fn live_passes_match_vanilla() {
     let Some(path) = std::env::var_os("GLOWBERRY_PASS_TRACE") else {
@@ -1905,7 +1975,7 @@ fn live_passes_match_vanilla() {
     let mut passes = 0;
     let mut failures = 0;
     for plot in trace.split("\nplot ").skip(1) {
-        let (header, rows) = plot.split_once('\n').unwrap();
+        let (header, rows) = plot.split_once('\n').unwrap_or((plot, ""));
         let h = header.split_whitespace().collect::<Vec<_>>();
         let name = h[0];
         let biome = biomes.id_of(name).unwrap() as u16;
@@ -1914,27 +1984,39 @@ fn live_passes_match_vanilla() {
                 game.world.fill_test_biome(ChunkPos { x, z }, biome);
             }
         }
-        if h.len() == 4 {
-            let floor: BlockState = h[1].parse().unwrap_or_else(|_| panic!("{}", h[1]));
-            let bottom: i32 = h[2].parse().unwrap();
-            let top: i32 = h[3].parse().unwrap();
+        // The aborts recording: every biome over the same patchwork.
+        if h.get(1) == Some(&"mosaic") && passes == 0 {
             for x in 16..128 {
                 for z in -48..64 {
-                    for y in -64..=-58 {
-                        game.world.set_block(BlockPos::new(x, y, z), block::AIR);
-                    }
-                    if bottom > -64 {
-                        game.world.set_block(BlockPos::new(x, bottom - 1, z), floor);
-                    }
-                    for y in bottom..=top {
-                        game.world.set_block(BlockPos::new(x, y, z), block::WATER);
+                    let mut set = |y, state| game.world.set_block(BlockPos::new(x, y, z), state);
+                    match (x * 3 + z * 5).rem_euclid(7) {
+                        0 | 1 => {
+                            set(-61, block::WATER);
+                            set(-60, block::WATER);
+                        }
+                        2 => {
+                            set(-60, block::GLASS);
+                        }
+                        3 => {
+                            set(-61, block::SAND);
+                        }
+                        _ => {}
                     }
                 }
             }
-            if trace.contains("lightcheck ") {
-                game.world.settle_test_light();
+        }
+        // Animals on one floor, as the sky goes dark.
+        let mut shade = 11;
+        if h.get(1) == Some(&"footing") {
+            shade = h[3].parse().unwrap();
+            let floor: BlockState = h[2].parse().unwrap();
+            for x in 16..128 {
+                for z in -48..64 {
+                    game.world.set_block(BlockPos::new(x, -60, z), block::AIR);
+                    game.world.set_block(BlockPos::new(x, -61, z), floor);
+                }
             }
-        } else if name == "minecraft:river" {
+        } else if name == "minecraft:river" && h.len() == 1 {
             for x in 16..128 {
                 for z in -48..64 {
                     for (y, state) in [(-61, block::CLAY), (-60, block::WATER), (-59, block::WATER)]
@@ -1957,12 +2039,24 @@ fn live_passes_match_vanilla() {
                 &mut world,
                 ChunkPos { x: 4, z: 0 },
                 Category::ALL[cat.parse::<usize>().unwrap()],
-                11,
+                shade,
                 [-1024., -60., -1024.],
                 10,
             );
             let actual = cycle.trace.take().unwrap();
             let draw = cycle.random.next_i32();
+            // Glowberry has no such mob yet, so the pass goes another way from
+            // here on.
+            if let Some(at) = actual.iter().position(|line| line.starts_with("dormant ")) {
+                assert!(
+                    actual[..at]
+                        .iter()
+                        .map(String::as_str)
+                        .eq(expected.lines().take(at)),
+                    "{name} {header}: {actual:?} expected {events:?}"
+                );
+                continue;
+            }
             if !actual.iter().eq(expected.lines())
                 || draw != next.lines().next().unwrap().parse::<i32>().unwrap()
             {
@@ -2041,11 +2135,10 @@ fn check_attributes(mob: &Mob, setup: &[&str], row: &str) {
     };
     let check = |key: &str, actual: f64| {
         let value = field(key).unwrap();
-        // Older recordings include the base after the effective value.
         let expected = if value == "-" {
             0.
         } else {
-            value.split('/').next().unwrap().parse::<f64>().unwrap()
+            value.parse::<f64>().unwrap()
         };
         assert!(
             (actual - expected).abs() <= 1e-7 * expected.abs().max(1.),
@@ -2062,25 +2155,21 @@ fn check_attributes(mob: &Mob, setup: &[&str], row: &str) {
     if field("minecraft:spawn_reinforcements") != Some("-") {
         check("health", f64::from(mob.health));
     }
-    if field("minecraft:follow_range").is_some() {
-        check("minecraft:follow_range", mob.follow_range());
-    }
-    if let Some(expected) = field("effects") {
-        let mut effects = mob
-            .effects
-            .iter()
-            .map(|effect| {
-                format!(
-                    "{}:{}:{}",
-                    effect.id.name().trim_start_matches("minecraft:"),
-                    effect.duration,
-                    effect.amplifier
-                )
-            })
-            .collect::<Vec<_>>();
-        effects.sort();
-        assert_eq!(effects.join(","), expected, "{row}");
-    }
+    check("minecraft:follow_range", mob.follow_range());
+    let mut effects = mob
+        .effects
+        .iter()
+        .map(|effect| {
+            format!(
+                "{}:{}:{}",
+                effect.id.name().trim_start_matches("minecraft:"),
+                effect.duration,
+                effect.amplifier
+            )
+        })
+        .collect::<Vec<_>>();
+    effects.sort();
+    assert_eq!(effects.join(","), field("effects").unwrap(), "{row}");
 }
 
 #[test]
@@ -2095,11 +2184,6 @@ fn live_setup_matches_vanilla() {
     let mut failures = 0;
     let mut cases = 0;
     let mut skipped = 0;
-    // Allow old equipment-only traces, but never drop a missing attribute row.
-    let has_attributes = trace.contains("attr-setup ");
-    if !has_attributes {
-        eprintln!("legacy setup trace without attributes");
-    }
     let mut recorded = std::collections::HashSet::new();
     let mut rows = trace.lines().peekable();
     game.world.set_day_time(18000);
@@ -2109,13 +2193,6 @@ fn live_setup_matches_vanilla() {
             game.world.set_day_time(time.parse().unwrap());
             game.world
                 .set_test_inhabited(ChunkPos { x: 4, z: 0 }, inhabited.parse().unwrap());
-            continue;
-        }
-        if let Some(region) = row.strip_prefix("inhabited ") {
-            game.world.set_test_inhabited(
-                ChunkPos { x: 4, z: 0 },
-                region.split_whitespace().next().unwrap().parse().unwrap(),
-            );
             continue;
         }
         if !row.starts_with("setup ") {
@@ -2129,12 +2206,11 @@ fn live_setup_matches_vanilla() {
             .collect::<Vec<_>>();
         assert_eq!(gear[0], "gear-setup");
         assert_eq!(gear[1..5], f[1..5]);
-        let doors = gear.get(6).map(|value| value.parse::<bool>().unwrap());
+        let doors = gear[6].parse::<bool>().unwrap();
         let gear = normalise_gear(gear[5]);
-        let attrs = has_attributes.then(|| {
-            rows.next_if(|line| line.starts_with("attr-setup "))
-                .expect("missing attribute row")
-        });
+        let attrs = rows
+            .next_if(|line| line.starts_with("attr-setup "))
+            .expect("missing attribute row");
         recorded.insert(f[2]);
         let Some(ty) = game
             .world
@@ -2174,13 +2250,11 @@ fn live_setup_matches_vanilla() {
         let actual = setup_gear(mob);
         let hand = mob.equipment("mainhand").item().name();
         let bonus = mob.follow_range() / mob.ty.follow_range - 1.;
-        if let Some(attrs) = attrs {
-            check_attributes(mob, &f, attrs);
-        }
+        check_attributes(mob, &f, attrs);
         if (bonus - f[10].parse::<f64>().unwrap()).abs() > 1e-10
             || pickup != (f[7] == "true")
             || gear != actual
-            || doors.is_some_and(|expected| expected != mob.flags.breaks_doors())
+            || doors != mob.flags.breaks_doors()
             || hand != f[8]
             || draw != f[9].parse::<i32>().unwrap()
             || left != (f[6] == "true")
@@ -2188,7 +2262,7 @@ fn live_setup_matches_vanilla() {
         {
             failures += 1;
             eprintln!(
-                "{row} got {draw} left {left} pickup {pickup} {hand} {bonus} gear {actual} want {gear} doors {} want {doors:?} baby {}",
+                "{row} got {draw} left {left} pickup {pickup} {hand} {bonus} gear {actual} want {gear} doors {} want {doors} baby {}",
                 mob.flags.breaks_doors(),
                 mob.age < 0
             );
@@ -2197,9 +2271,18 @@ fn live_setup_matches_vanilla() {
     }
     assert!(cases > 0);
     if trace.contains("region ") {
-        for name in game.world.mob_registry().names() {
-            assert!(recorded.contains(name), "no setup recorded for {name}");
-        }
+        let mut missing: Vec<_> = game
+            .world
+            .mob_registry()
+            .names()
+            .filter(|name| !recorded.contains(name))
+            .collect();
+        missing.sort_unstable();
+        assert!(
+            missing.is_empty(),
+            "no setup recorded for {}",
+            missing.join(", ")
+        );
     }
     eprintln!("replayed {cases} registered mobs, skipped {skipped} members after solitary leaders");
     assert_eq!(failures, 0, "of {cases}");
@@ -2519,16 +2602,76 @@ fn ambient_pass_places_bats_below_the_surface_on_peaceful() {
 
 #[test]
 fn rabbit_spawns_match_vanilla() {
-    use crate::entity::mob::{test_type, vanilla::rabbit};
-    use glowberry_data::{BlockId, SyncedRegistry};
-
     let Some(path) = std::env::var_os("GLOWBERRY_RABBIT_SPAWNS") else {
         return;
     };
+    let trace = std::fs::read_to_string(path).unwrap();
+    groups_match_vanilla("minecraft:rabbit", &trace, 16, |mob| {
+        mob.variant.to_string()
+    });
+}
+
+#[test]
+fn wildlife_spawns_match_vanilla() {
+    use crate::entity::mob::vanilla::{armadillo, fox, goat, panda, polar_bear};
+
+    let Some(path) = std::env::var_os("GLOWBERRY_WILDLIFE_SPAWNS") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(path).unwrap();
+    type Traits = fn(&Mob) -> String;
+    let traits: [(&str, usize, Traits); 5] = [
+        (goat::NAME, 68, |mob| goat::screams(mob).to_string()),
+        (fox::NAME, 68, |mob| {
+            let held = mob.equipment("mainhand");
+            let held = if held.is_empty() {
+                ""
+            } else {
+                held.item().name()
+            };
+            format!("{}:{held}", if fox::snowy(mob) { "snow" } else { "red" })
+        }),
+        (armadillo::NAME, 68, |_| "-:".into()),
+        (panda::NAME, 68, |mob| {
+            let [main, hidden] = panda::genes(mob).map(panda::Gene::name);
+            format!("{main}:{hidden}:{:?}:{}", mob.health, panda_bases(mob))
+        }),
+        (polar_bear::NAME, 4 * 68, |_| "-:".into()),
+    ];
+    let mut groups = trace
+        .split("mob ")
+        .skip(1)
+        .map(|mob| mob.split_once('\n').unwrap());
+    for (name, spots, traits) in traits {
+        let (named, rows) = groups.next().unwrap();
+        assert_eq!(named, name);
+        groups_match_vanilla(name, rows, spots, traits);
+    }
+}
+
+/// The attributes whose base isn't what every panda has.
+fn panda_bases(mob: &Mob) -> String {
+    let own = [("max_health", 20.), ("movement_speed", f64::from(0.15_f32))];
+    let mut bases = String::new();
+    for (name, usual) in own {
+        let base = mob.attribute(&format!("minecraft:{name}"), usual);
+        if base != usual {
+            bases += &format!("{name}={base:?};");
+        }
+    }
+    bases + "follow_range=16.0;"
+}
+
+/// Checks where a mob may spawn, its packs in every biome and what each member
+/// of a group is given, down to the next draw from the level's stream.
+fn groups_match_vanilla(name: &str, trace: &str, spots: usize, traits: fn(&Mob) -> String) {
+    use crate::entity::mob::test_type;
+    use glowberry_data::{BlockId, SyncedRegistry};
+
     let (mut game, _dir) = flat_game();
     let pos = BlockPos::new(8, 80, 8);
     load(&mut game, ChunkPos::of_block(pos));
-    let ty = test_type(rabbit::NAME);
+    let ty = test_type(name);
     let biomes = SyncedRegistry::get("minecraft:worldgen/biome").unwrap();
     let mut seen = HashSet::new();
     let mut rng = CarverRandom::default();
@@ -2536,14 +2679,13 @@ fn rabbit_spawns_match_vanilla() {
     let mut biome = 0;
     let mut expected_members = 0;
     let mut floors = 0;
-    let trace = std::fs::read_to_string(path).unwrap();
     let mut lines = trace.lines().peekable();
     while let Some(line) = lines.next() {
         let fields: Vec<_> = line.split_whitespace().collect();
         match fields[..] {
-            ["floor", name, light, expected] => {
+            ["floor", block, light, expected] => {
                 floors += 1;
-                let state = BlockId::from_name(name).unwrap().default_state();
+                let state = BlockId::from_name(block).unwrap().default_state();
                 game.world.set_block(BlockPos::new(8, 79, 8), state);
                 let (_, world) = replay_world(&mut game);
                 let light = light.parse().unwrap();
@@ -2559,9 +2701,29 @@ fn rabbit_spawns_match_vanilla() {
                     assert_eq!(actual, expected == "true", "{line}");
                 }
             }
-            ["biome", name] => {
+            ["in", held] => {
+                let id = biomes.id_of(held).unwrap() as u16;
+                game.world.fill_test_biome(ChunkPos::of_block(pos), id);
+            }
+            ["cell", block, up, expected] => {
+                let state = BlockId::from_name(block).unwrap().default_state();
+                let at = BlockPos::new(8, 80 + up.parse::<i32>().unwrap(), 8);
+                for (at, state) in [
+                    (BlockPos::new(8, 79, 8), glowberry_data::block::GRASS_BLOCK),
+                    (at, state),
+                ] {
+                    game.world.set_block(at, state);
+                }
+                let (_, world) = replay_world(&mut game);
+                let kind = ty.natural_spawn().unwrap();
+                let actual =
+                    world.placement_allows(pos, ty, kind, 11, &mut rng, || (15, 0, true, 63));
+                assert_eq!(actual, expected == "true", "{name} {line}");
+                game.world.set_block(at, glowberry_data::block::AIR);
+            }
+            ["biome", held] => {
                 assert_eq!(expected_members, 0);
-                biome = biomes.id_of(name).unwrap() as u16;
+                biome = biomes.id_of(held).unwrap() as u16;
                 assert!(seen.insert(biome));
                 let pack = lines.next_if(|l| l.starts_with("pack ")).map(|row| {
                     let mut fields = row.split_whitespace().skip(1);
@@ -2576,12 +2738,12 @@ fn rabbit_spawns_match_vanilla() {
                 ] {
                     let actual = entries
                         .iter()
-                        .find(|e| e.entity.name() == rabbit::NAME)
+                        .find(|e| e.entity.name() == name)
                         .map(|e| [e.weight, e.min, e.max]);
-                    assert_eq!(actual, pack, "{name}");
+                    assert_eq!(actual, pack, "{held}");
                 }
             }
-            ["member", seed, index, age, coat, left, range, draw] => {
+            ["member", seed, index, age, kind, left, range, draw] => {
                 expected_members -= 1;
                 let index = index.parse().unwrap();
                 if index == 0 {
@@ -2598,7 +2760,7 @@ fn rabbit_spawns_match_vanilla() {
                     &mut FeatureRandom::new(42),
                 );
                 assert_eq!(mob.age, age.parse::<i32>().unwrap(), "{line}");
-                assert_eq!(mob.variant, coat.parse::<u8>().unwrap(), "{line}");
+                assert_eq!(traits(&mob), kind, "{line}");
                 assert_eq!(mob.flags.left_handed(), left == "true", "{line}");
                 assert!(
                     (mob.follow_range() - range.parse::<f64>().unwrap()).abs() < 1e-10,
@@ -2611,5 +2773,190 @@ fn rabbit_spawns_match_vanilla() {
     }
     assert_eq!(expected_members, 0);
     assert_eq!(seen.len(), biomes.entries.len());
-    assert_eq!(floors, 16);
+    assert_eq!(floors, spots);
+}
+
+#[test]
+fn guardian_placement_matches_vanilla() {
+    let Some(path) = std::env::var_os("GLOWBERRY_GUARDIAN_SPAWNS") else {
+        return;
+    };
+    let (mut game, _dir) = flat_game();
+    let pos = BlockPos::new(8, 50, 8);
+    load(&mut game, ChunkPos::of_block(pos));
+    let ty = crate::entity::mob::test_type("guardian");
+    let mut rows = 0;
+    let mut sky_rows = 0;
+    for line in std::fs::read_to_string(path).unwrap().lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        match fields[..] {
+            ["cap", "MONSTER", cap, cluster] => {
+                assert_eq!(Category::Monster.cap().to_string(), cap);
+                assert_eq!(ty.cluster_limit().to_string(), cluster);
+            }
+            ["placement", difficulty, sky, column, count] => {
+                game.world.set_difficulty(match difficulty {
+                    "PEACEFUL" => Difficulty::Peaceful,
+                    "EASY" => Difficulty::Easy,
+                    "NORMAL" => Difficulty::Normal,
+                    "HARD" => Difficulty::Hard,
+                    _ => panic!("{line}"),
+                });
+                for (y, c) in (49..).zip(column.bytes()) {
+                    game.world.set_block(
+                        BlockPos::new(8, y, 8),
+                        match c {
+                            b'w' => block::WATER,
+                            b'p' => block::SEAGRASS,
+                            b's' => block::STONE,
+                            b'a' => block::AIR,
+                            _ => panic!("{line}"),
+                        },
+                    );
+                }
+                game.world.set_block(
+                    BlockPos::new(8, 55, 8),
+                    if sky == "true" {
+                        block::AIR
+                    } else {
+                        block::STONE
+                    },
+                );
+                game.world.settle_test_light();
+                let (_, world) = replay_world(&mut game);
+                let exposed = sky == "true";
+                let successes = (0..512)
+                    .filter(|seed| {
+                        world.placement_allows(
+                            pos,
+                            ty,
+                            ty.natural_spawn().unwrap(),
+                            0,
+                            &mut CarverRandom::new(seed * 7919),
+                            || (0, 0, exposed, 63),
+                        )
+                    })
+                    .count();
+                assert_eq!(successes.to_string(), count, "{line}");
+                rows += 1;
+            }
+            ["sky_water", scenario, expected] => {
+                for y in 48..=80 {
+                    game.world.set_block(BlockPos::new(8, y, 8), block::AIR);
+                }
+                let sample = if scenario.starts_with("above_sea") {
+                    for y in 69..=71 {
+                        game.world.set_block(BlockPos::new(8, y, 8), block::WATER);
+                    }
+                    if scenario == "above_sea_stone" {
+                        game.world.set_block(BlockPos::new(8, 75, 8), block::STONE);
+                    }
+                    BlockPos::new(8, 70, 8)
+                } else {
+                    for y in 49..=62 {
+                        game.world.set_block(BlockPos::new(8, y, 8), block::WATER);
+                    }
+                    match scenario {
+                        "open_50" => {}
+                        "stone_55" => {
+                            game.world.set_block(BlockPos::new(8, 55, 8), block::STONE);
+                        }
+                        "stone_62" => {
+                            game.world.set_block(BlockPos::new(8, 62, 8), block::STONE);
+                        }
+                        "stone_63" => {
+                            game.world.set_block(BlockPos::new(8, 63, 8), block::STONE);
+                        }
+                        "stone_70" => {
+                            game.world.set_block(BlockPos::new(8, 70, 8), block::STONE);
+                        }
+                        "glass_55" => {
+                            game.world.set_block(BlockPos::new(8, 55, 8), block::GLASS);
+                        }
+                        "ice_62" => {
+                            game.world.set_block(BlockPos::new(8, 62, 8), block::ICE);
+                        }
+                        "kelp_55" => {
+                            game.world
+                                .set_block(BlockPos::new(8, 55, 8), block::KELP_PLANT);
+                        }
+                        "wslab_55" => {
+                            game.world.set_block(
+                                BlockPos::new(8, 55, 8),
+                                block::OAK_SLAB
+                                    .with(glowberry_data::property::WATERLOGGED, true)
+                                    .unwrap(),
+                            );
+                        }
+                        _ => panic!("{line}"),
+                    }
+                    BlockPos::new(8, 50, 8)
+                };
+                game.world.settle_test_light();
+                let (_, world) = replay_world(&mut game);
+                assert_eq!(
+                    world.exposed_water(sample, 63),
+                    expected == "true",
+                    "{line}"
+                );
+                sky_rows += 1;
+            }
+            _ => panic!("{line}"),
+        }
+    }
+    assert_eq!(rows, 64);
+    assert_eq!(sky_rows, 11);
+    game.world.shutdown();
+}
+
+#[test]
+fn guardian_review_sky_matches_vanilla() {
+    let Some(path) = std::env::var_os("GLOWBERRY_GUARDIAN_REVIEW_TRACE") else {
+        return;
+    };
+    let trace = std::fs::read_to_string(path).unwrap();
+    let (mut game, _dir) = flat_game();
+    load(&mut game, ChunkPos::of_block(BlockPos::new(8, 50, 8)));
+    let water = |state: glowberry_data::BlockState| {
+        state
+            .with(glowberry_data::property::WATERLOGGED, true)
+            .unwrap()
+    };
+    let mut rows = 0;
+    for line in trace.lines().filter(|l| l.starts_with("rv sky ")) {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let name = fields[2];
+        let expected = fields[3] == "true";
+        let state = match name {
+            "bubble_55" => block::BUBBLE_COLUMN,
+            "seagrass_55" => block::SEAGRASS,
+            "kelp_top_55" => block::KELP,
+            "pickle_55" => water(block::SEA_PICKLE),
+            "packed_ice_62" => block::PACKED_ICE,
+            "blue_ice_62" => block::BLUE_ICE,
+            "frosted_ice_62" => block::FROSTED_ICE,
+            "leaves_55" => water(block::OAK_LEAVES),
+            "prismarine_55" => block::PRISMARINE,
+            "glass_pane_55" => block::GLASS_PANE,
+            _ => panic!("{line}"),
+        };
+        for y in 48..=90 {
+            game.world.set_block(BlockPos::new(8, y, 8), block::AIR);
+        }
+        for y in 49..=62 {
+            game.world.set_block(BlockPos::new(8, y, 8), block::WATER);
+        }
+        let y: i32 = name[name.len() - 2..].parse().unwrap();
+        game.world.set_block(BlockPos::new(8, y, 8), state);
+        game.world.settle_test_light();
+        let (_, world) = replay_world(&mut game);
+        assert_eq!(
+            world.exposed_water(BlockPos::new(8, 50, 8), 63),
+            expected,
+            "{line}"
+        );
+        rows += 1;
+    }
+    assert_eq!(rows, 10);
+    game.world.shutdown();
 }

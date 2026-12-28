@@ -8,7 +8,7 @@ use glowberry_data::{
 };
 use glowberry_protocol::packets::block::BlockPos;
 
-use crate::block::{Behaviour, BlockWorld, flags, relative};
+use crate::block::{Behaviour, BlockWorld, Felt, flags, relative};
 
 impl<W: Host> Behaviour<W> {
     pub const PLATE: Self = Behaviour {
@@ -88,10 +88,16 @@ fn measure<W: Host>(level: &BlockWorld<'_, W>, pos: BlockPos, state: BlockState)
     };
     match capacity(state) {
         Some(capacity) => {
-            let count = level.entities_in(&area, false).min(capacity);
+            let count = level.entities_in(&area, Felt::Anything).min(capacity);
             (count * 15).div_ceil(capacity) as u8
         }
-        None => 15 * u8::from(level.entities_in(&area, living_only(state)) > 0),
+        None => {
+            let felt = match living_only(state) {
+                true => Felt::Living,
+                false => Felt::Anything,
+            };
+            15 * u8::from(level.entities_in(&area, felt) > 0)
+        }
     }
 }
 
@@ -119,6 +125,16 @@ fn check<W: Host>(level: &mut BlockWorld<'_, W>, pos: BlockPos, state: BlockStat
         notify(level, pos, state);
     }
     if (now > 0) != (before > 0) {
+        use glowberry_data::game_event::{BLOCK_ACTIVATE, BLOCK_DEACTIVATE};
+        level.emit_game_event(
+            pos,
+            if now > 0 {
+                BLOCK_ACTIVATE
+            } else {
+                BLOCK_DEACTIVATE
+            },
+            state,
+        );
         let click = if now > 0 { "click_on" } else { "click_off" };
         let sound = format!(
             "minecraft:block.{}_pressure_plate.{click}",

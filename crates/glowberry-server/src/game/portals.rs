@@ -16,11 +16,12 @@ use glowberry_protocol::packets::{
 
 mod end;
 mod entities;
+mod gateways;
 pub(super) use entities::{Crossing, pane};
 
 use super::{ConnId, Game};
 use crate::{
-    block::{BlockWorld, portal},
+    block::portal,
     world::{Dimension, World, chunk::ChunkPos},
 };
 use end::touches_end_portal;
@@ -39,6 +40,20 @@ pub(super) struct Travel {
     held: [ChunkPos; 2],
 }
 
+#[cfg(test)]
+impl Travel {
+    /// Only there to keep a chunk loaded.
+    pub(super) fn holding(dimension: Dimension, pos: ChunkPos) -> Self {
+        Self {
+            conn: 0,
+            from: dimension,
+            to: dimension,
+            arrival: Arrival::EndPlatform,
+            held: [pos; 2],
+        }
+    }
+}
+
 enum Arrival {
     NetherPortal {
         exit: BlockPos,
@@ -46,6 +61,7 @@ enum Arrival {
         standing: [f64; 3],
     },
     EndPlatform,
+    Gateway(gateways::Route),
     Respawn {
         target: SpawnTarget,
         death: bool,
@@ -129,6 +145,8 @@ impl Game {
                         let state = world.block(pos);
                         if state == block::END_PORTAL {
                             touches_end_portal(pos, &body)
+                        } else if state == block::END_GATEWAY {
+                            gateways::touches(pos, &body)
                         } else {
                             portal::is_portal(state) && portal::Gate::touches(state, pos, &body)
                         }
@@ -139,6 +157,12 @@ impl Game {
             player.portal_time = player.portal_time.saturating_sub(4);
             return;
         };
+        let is_gateway = world.block(entry) == block::END_GATEWAY;
+        if is_gateway && !self.wake_gateway(entry, &body) {
+            return;
+        }
+        let world = &self.world;
+        let player = &mut self.players[index];
         let is_end_portal = world.block(entry) == block::END_PORTAL;
         // An unseen credits screen opens as soon as the player touches the exit.
         if is_end_portal && world.dimension() == Dimension::End && !player.seen_credits {
@@ -154,6 +178,10 @@ impl Game {
         }
         if is_end_portal {
             self.enter_end_portal(index);
+            return;
+        }
+        if is_gateway {
+            self.enter_gateway(index, entry);
             return;
         }
         let waited = player.portal_time;
@@ -225,6 +253,9 @@ impl Game {
         if self.dimension() != travel.from || self.players[index].vitals.is_dead() != death {
             // The player may have teleported or died while the chunks loaded.
             return true;
+        }
+        if let Arrival::Gateway(route) = &mut travel.arrival {
+            return self.arrive_by_gateway(index, route, &mut travel.held);
         }
         let Arrival::NetherPortal {
             exit,
@@ -313,8 +344,7 @@ impl Game {
                     world.border().columns(),
                 );
                 site.map(|site| {
-                    let mut level =
-                        BlockWorld::new(&mut self.world, &self.rules, &mut self.changes);
+                    let mut level = blocks!(self);
                     let gate = portal::raise(&mut level, site, axis);
                     let effects = level.effects;
                     self.apply_effects(effects);

@@ -7,31 +7,40 @@
 //! are handed out once and never reused.
 
 pub mod arrow;
+pub mod attributes;
 pub mod boat;
 pub mod bobber;
 pub mod cart;
 pub mod cloud;
 pub mod crystal;
+pub mod current;
+pub mod cushion;
+pub mod edit;
 pub mod eye;
 pub mod falling_block;
 pub mod fireball;
 pub mod frame;
 pub mod item;
 pub mod mob;
+pub mod ominous;
 pub mod orb;
 pub mod painting;
 pub mod physics;
 pub mod projectile;
+pub mod prop;
 pub mod riding;
 pub mod saved;
+pub mod stand;
 pub mod tnt;
 
-use std::{collections::HashMap, hash::BuildHasherDefault};
+use std::{collections::HashMap, hash::BuildHasherDefault, sync::Arc};
 
 use glowberry_data::Aabb;
+use glowberry_nbt::Compound;
 use glowberry_protocol::{item::ItemStack, packets::block::BlockPos};
 
 use crate::{
+    block::Felt,
     rng::Rng,
     world::{ChunkHasher, chunk::ChunkPos},
 };
@@ -46,21 +55,72 @@ use falling_block::FallingBlock;
 use fireball::Fireball;
 use item::DroppedItem;
 use mob::{Mob, MobRegistry};
+use ominous::OminousItem;
 use orb::Orb;
-use physics::{BubbleSurfaces, Terrain};
+use physics::Terrain;
 use saved::StoredEntity;
 use tnt::PrimedTnt;
 
 /// A 16 block cube of the world, packed for use as a key.
 type SectionKey = u64;
 
+fn section_around(pos: [f64; 3]) -> [i64; 3] {
+    pos.map(|v| (v.floor() as i64) >> 4)
+}
+
 fn section_of(pos: [f64; 3]) -> SectionKey {
-    section_key(pos.map(|v| (v.floor() as i64) >> 4))
+    section_key(section_around(pos))
 }
 
 fn section_key([x, y, z]: [i64; 3]) -> SectionKey {
     // 22 bits each for x and z, 20 for y: far beyond the world's limits.
     ((x as u64 & 0x3F_FFFF) << 42) | ((z as u64 & 0x3F_FFFF) << 20) | (y as u64 & 0xF_FFFF)
+}
+
+/// Undoes `section_key`. Shifting down again brings back the sign.
+fn section_at(key: SectionKey) -> [i64; 3] {
+    [
+        key as i64 >> 42,
+        (key << 44) as i64 >> 44,
+        (key << 22) as i64 >> 42,
+    ]
+}
+
+/// Where a section comes when vanilla looks through a box.
+type SectionRank = (i64, SectionKey);
+
+fn rank(section: [i64; 3]) -> SectionRank {
+    (section[0], section_key(section))
+}
+
+/// The sections vanilla looks through for whatever a selector's box or distance
+/// takes in. It misses an entity in any other, however far that one reaches.
+#[derive(Clone, Copy)]
+pub struct Window {
+    lo: [i64; 3],
+    hi: [i64; 3],
+}
+
+impl Window {
+    pub fn around(area: &Aabb) -> Self {
+        let [x, y, z] = area.min;
+        let [to_x, to_y, to_z] = area.max;
+        let mut lo = section_around([x - 2.0, y - 4.0, z - 2.0]);
+        let mut hi = section_around([to_x + 2.0, to_y, to_z + 2.0]);
+        // A key holds no more of y than this.
+        lo[1] = lo[1].max(-1 << 19);
+        hi[1] = hi[1].min((1 << 19) - 1);
+        Self { lo, hi }
+    }
+
+    fn covers(&self, section: [i64; 3]) -> bool {
+        (0..3).all(|axis| (self.lo[axis]..=self.hi[axis]).contains(&section[axis]))
+    }
+
+    /// Whether an entity at `pos` is in one of them.
+    pub fn holds(&self, pos: [f64; 3]) -> bool {
+        self.covers(section_around(pos))
+    }
 }
 
 /// Pool and index are packed into four bytes in the tick and section lists.
@@ -79,6 +139,24 @@ impl Slot {
 
     pub fn is_mob(self) -> bool {
         self.pool() >= FIRST_MOB
+    }
+
+    /// Whether one blow is all it takes to break it.
+    pub fn is_fixture(self) -> bool {
+        matches!(self.pool(), FRAMES | PAINTINGS | CUSHIONS)
+    }
+
+    /// Whether it is an arrow, a trident or anything else shot or thrown.
+    pub fn is_projectile(self) -> bool {
+        matches!(
+            self.pool(),
+            ARROWS | FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES
+        )
+    }
+
+    /// Whether it stands in a projectile's way without being alive.
+    pub fn is_object(self) -> bool {
+        matches!(self.pool(), CRYSTALS | BOATS | CARTS | FALLING_BLOCKS | TNT)
     }
 
     fn index(self) -> usize {
@@ -111,17 +189,72 @@ pub const BOATS: usize = CRYSTALS + 1;
 pub const FRAMES: usize = BOATS + 1;
 pub const FANGS: usize = FRAMES + 1;
 pub const PAINTINGS: usize = FANGS + 1;
-const FIRST_MOB: usize = PAINTINGS + 1;
+pub const OMINOUS_ITEMS: usize = PAINTINGS + 1;
+pub const STANDS: usize = OMINOUS_ITEMS + 1;
+/// Displays, interactions and markers.
+pub const PROPS: usize = STANDS + 1;
+pub const CUSHIONS: usize = PROPS + 1;
+pub const FIRST_MOB: usize = CUSHIONS + 1;
+
+/// Where viewers last saw an entity that only commands move.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shown {
+    pub pos: [f64; 3],
+    pub yaw: f32,
+    pub on_ground: bool,
+}
+
+/// Stationary entities only need what viewers saw while a command's change
+/// is waiting for their next tracking update.
+#[derive(Clone, Default)]
+pub struct StationarySync {
+    delay: u8,
+    before: Option<Box<Shown>>,
+}
+
+impl StationarySync {
+    /// To call with what viewers see now, before changing it.
+    fn changing(&mut self, now: Shown) {
+        self.before.get_or_insert_with(|| Box::new(now));
+    }
+
+    /// What to show a new viewer of an entity that is now at `now`. The next
+    /// update moves everybody on from there.
+    pub fn shown(&self, now: Shown) -> Shown {
+        self.before.as_deref().copied().unwrap_or(now)
+    }
+
+    pub fn update(&mut self, interval: u8) -> Option<Shown> {
+        if self.delay > 0 {
+            self.delay -= 1;
+            return None;
+        }
+        self.delay = interval - 1;
+        self.before.take().map(|before| *before)
+    }
+}
 
 #[derive(Clone)]
 pub struct Fangs {
+    pub sync: StationarySync,
     pub id: i32,
     pub uuid: u128,
     pub pos: [f64; 3],
     pub yaw: f32,
     pub owner: u128,
     pub warmup: i32,
+    pub on_ground: bool,
     pub saved: saved::SavedFields,
+}
+
+impl Fangs {
+    pub fn now(&self) -> Shown {
+        Shown {
+            pos: self.pos,
+            yaw: self.yaw,
+            on_ground: self.on_ground,
+        }
+    }
 }
 
 struct Pool<T> {
@@ -163,6 +296,12 @@ impl<T> Pool<T> {
     }
 }
 
+/// How far through `order` a pass has got, and where it stops.
+struct Pass {
+    next: usize,
+    end: usize,
+}
+
 #[derive(Default)]
 pub struct Entities {
     items: Pool<DroppedItem>,
@@ -182,13 +321,36 @@ pub struct Entities {
     crystals: Pool<Crystal>,
     frames: Pool<frame::Frame>,
     paintings: Pool<painting::Painting>,
+    ominous_items: Pool<OminousItem>,
+    stands: Pool<stand::Stand>,
+    props: Pool<prop::Prop>,
+    cushions: Pool<cushion::Cushion>,
     mobs: Vec<Pool<Mob>>,
+    /// The mobs whose bodies have parts, by id, with how many each has.
+    jointed: Vec<(i32, u8)>,
     pub links: riding::Links,
     /// Victim id to attacker id and victim tick. Only mobs hit in this session need an entry.
     pub(crate) attackers: HashMap<i32, (i32, u32)>,
+    /// Those a command gave a new maximum health. What they have over it goes
+    /// on their next turn.
+    pub(crate) refitted: std::collections::HashSet<i32>,
+    /// Short-lived neutral anger activation / scan delay per mob entity id.
+    pub(crate) neutral_pending: HashMap<i32, mob::PendingAnger>,
+    /// Active door-breaking progress per mob entity id.
+    pub(crate) door_breaks: HashMap<i32, mob::DoorBreak>,
+    /// Zombies on their way to turtle eggs, by entity id. Kept as `guides`.
+    pub(crate) egg_raids: HashMap<i32, mob::EggRaid>,
+    /// The way to a landmark for each fed dolphin, by entity id. Its goal
+    /// takes the entry out each tick and only puts it back to carry on.
+    pub(crate) guides: HashMap<i32, crate::game::Guide>,
+    /// Chunks last held for the guide whose search is loading a start.
+    pub(crate) guide_view: Option<crate::world::View>,
     pub(crate) waypoints: Vec<(i32, u128, crate::game::scoreboard::Beacon)>,
     pub portal_exits: Vec<(ChunkPos, u64)>,
     order: Vec<Slot>,
+    pass: Option<Pass>,
+    /// Slots to free once the pass is over. Whoever has one can still look.
+    gone: Vec<Slot>,
     sections: HashMap<SectionKey, Vec<Slot>>,
     by_id: HashMap<i32, Slot, BuildHasherDefault<ChunkHasher>>,
 }
@@ -215,6 +377,32 @@ impl Entities {
 
     pub fn by_id(&self, id: i32) -> Option<Slot> {
         self.by_id.get(&id).copied()
+    }
+
+    /// The mob one of whose parts has this id, with the number of the part.
+    /// Parts count from one.
+    pub fn by_part(&self, id: i32) -> Option<(Slot, u8)> {
+        self.jointed.iter().find_map(|&(owner, count)| {
+            let part = u8::try_from(id.checked_sub(owner)?).ok()?;
+            let slot = (1..=count).contains(&part).then(|| self.by_id(owner))?;
+            Some((slot?, part))
+        })
+    }
+
+    /// Every part of a living body near `area`, wherever the rest of it is.
+    pub fn visit_parts(&self, area: &Aabb, mut visit: impl FnMut(Slot, u8, Aabb)) {
+        for &(id, _) in &self.jointed {
+            let slot = self.by_id(id).expect("a live jointed mob");
+            let mob = self.mob(slot);
+            let Some(parts) = mob.ty.hooks.parts.filter(|_| mob.health > 0.) else {
+                continue;
+            };
+            for (part, bounds) in (1..).zip((parts.boxes)(mob)) {
+                if intersects(area, bounds) {
+                    visit(slot, part, *bounds);
+                }
+            }
+        }
     }
 
     pub fn item(&self, slot: Slot) -> &DroppedItem {
@@ -288,8 +476,21 @@ impl Entities {
         self.boats.get_mut(slot)
     }
 
-    pub fn add_boat(&mut self, entity: Boat) -> Slot {
+    fn restore_lead(&mut self, id: i32, extra: &mut Option<Arc<Compound>>) {
+        if let Some(target) = riding::LeadTarget::take(extra) {
+            self.links.set_lead(riding::Lead {
+                mob: id,
+                holder: 0,
+                unresolved_ticks: 0,
+                target,
+                spin: 0.,
+            });
+        }
+    }
+
+    pub fn add_boat(&mut self, mut entity: Boat) -> Slot {
         let (id, pos) = (entity.id, entity.pos);
+        self.restore_lead(id, &mut entity.cargo.saved.extra);
         let slot = self.boats.add(BOATS, entity);
         self.insert(slot, id, pos)
     }
@@ -302,6 +503,16 @@ impl Entities {
     pub fn cloud_mut(&mut self, slot: Slot) -> &mut Cloud {
         debug_assert_eq!(slot.pool(), CLOUDS);
         self.clouds.get_mut(slot)
+    }
+
+    /// A large cloud can reach across several section boundaries.
+    pub fn clouds_in(&self, area: Aabb) -> impl Iterator<Item = (Slot, &Cloud)> {
+        self.clouds
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, entry)| Some((Slot::new(CLOUDS, i), entry.as_ref()?)))
+            .filter(move |(_, cloud)| !cloud.removed && intersects(&area, &cloud.bounds()))
     }
 
     pub fn add_cloud(&mut self, entity: Cloud) -> Slot {
@@ -338,12 +549,56 @@ impl Entities {
         self.insert(slot, id, pos)
     }
 
+    pub fn cushion(&self, slot: Slot) -> &cushion::Cushion {
+        self.cushions.get(slot)
+    }
+    pub fn cushion_mut(&mut self, slot: Slot) -> &mut cushion::Cushion {
+        self.cushions.get_mut(slot)
+    }
+    pub fn add_cushion(&mut self, entity: cushion::Cushion) -> Slot {
+        let (id, pos) = (entity.id, entity.pos);
+        let slot = self.cushions.add(CUSHIONS, entity);
+        self.insert(slot, id, pos)
+    }
+
     pub fn frame(&self, slot: Slot) -> &frame::Frame {
         self.frames.get(slot)
     }
     pub fn frame_mut(&mut self, slot: Slot) -> &mut frame::Frame {
         self.frames.get_mut(slot)
     }
+    pub fn has_frames(&self) -> bool {
+        self.frames.entries.len() > self.frames.free.len()
+    }
+
+    /// What a comparator reads from the frame in a cell that faces this way,
+    /// if there is just the one.
+    pub fn frame_signal(
+        &self,
+        at: BlockPos,
+        face: glowberry_data::property::Direction,
+    ) -> Option<u8> {
+        if !self.has_frames() {
+            return None;
+        }
+        let corner = [at.x, at.y, at.z].map(f64::from);
+        let cell = Aabb {
+            min: corner,
+            max: corner.map(|v| v + 1.0),
+        };
+        let (mut signal, mut found) = (0, 0);
+        self.visit_sections(&cell, |slot| {
+            if slot.pool() == FRAMES {
+                let frame = self.frame(slot);
+                if !frame.removed && frame.anchor == at && frame.face == face {
+                    signal = frame.signal();
+                    found += 1;
+                }
+            }
+        });
+        (found == 1).then_some(signal)
+    }
+
     #[cfg(test)]
     pub fn frames(&self) -> impl Iterator<Item = &frame::Frame> {
         self.frames
@@ -378,6 +633,10 @@ impl Entities {
         self.eyes.get_mut(slot)
     }
 
+    pub fn is_guided(&self, slot: Slot) -> bool {
+        slot.pool() == LARGE_FIREBALLS && self.fireball(slot).guided()
+    }
+
     pub fn fireball(&self, slot: Slot) -> &Fireball {
         match slot.pool() {
             LARGE_FIREBALLS => self.large_fireballs.get(slot),
@@ -410,6 +669,13 @@ impl Entities {
             .iter()
             .copied()
             .find(|&slot| Self::is_mob(slot) && self.mob(slot).uuid.as_u128() == uuid)
+    }
+
+    /// Finds a mob or a boat, either of which can hold a lead.
+    pub fn find_led(&self, uuid: u128) -> Option<Slot> {
+        self.order.iter().copied().find(|&slot| {
+            (Self::is_mob(slot) || slot.pool() == BOATS) && self.identity(slot).1 == uuid
+        })
     }
 
     pub fn is_mob(slot: Slot) -> bool {
@@ -452,6 +718,7 @@ impl Entities {
             .iter()
             .enumerate()
             .filter_map(move |(index, entry)| Some((Slot::new(pool, index), entry.as_ref()?)))
+            .filter(|(_, mob)| mob.death_ticks < 20)
     }
 
     pub fn mob_slots(&self) -> impl Iterator<Item = Slot> + '_ {
@@ -509,6 +776,54 @@ impl Entities {
         self.fangs.get_mut(slot)
     }
 
+    pub fn add_ominous_item(&mut self, entity: OminousItem) -> Slot {
+        let (id, pos) = (entity.id, entity.pos);
+        let slot = self.ominous_items.add(OMINOUS_ITEMS, entity);
+        self.insert(slot, id, pos)
+    }
+    pub fn ominous_item(&self, slot: Slot) -> &OminousItem {
+        self.ominous_items.get(slot)
+    }
+    pub fn ominous_item_mut(&mut self, slot: Slot) -> &mut OminousItem {
+        self.ominous_items.get_mut(slot)
+    }
+
+    pub fn stand(&self, slot: Slot) -> &stand::Stand {
+        debug_assert_eq!(slot.pool(), STANDS);
+        self.stands.get(slot)
+    }
+    pub fn stand_mut(&mut self, slot: Slot) -> &mut stand::Stand {
+        debug_assert_eq!(slot.pool(), STANDS);
+        self.stands.get_mut(slot)
+    }
+    pub fn add_stand(&mut self, mut entity: stand::Stand) -> Slot {
+        entity.sent_angles =
+            [entity.yaw, entity.pitch].map(glowberry_protocol::packets::play::pack_angle);
+        let (id, pos) = (entity.id, entity.pos);
+        let slot = self.stands.add(STANDS, entity);
+        self.insert(slot, id, pos)
+    }
+
+    pub fn prop(&self, slot: Slot) -> &prop::Prop {
+        debug_assert_eq!(slot.pool(), PROPS);
+        self.props.get(slot)
+    }
+    pub fn prop_mut(&mut self, slot: Slot) -> &mut prop::Prop {
+        debug_assert_eq!(slot.pool(), PROPS);
+        self.props.get_mut(slot)
+    }
+    pub fn add_prop(&mut self, mut entity: prop::Prop) -> Slot {
+        entity.sync_pos();
+        entity.resend();
+        entity.sent_angles = entity
+            .rotation
+            .map(glowberry_protocol::packets::play::pack_angle);
+        entity.set(prop::flag::SENT_GROUNDED, entity.is(prop::flag::GROUNDED));
+        let (id, pos) = (entity.id, entity.pos);
+        let slot = self.props.add(PROPS, entity);
+        self.insert(slot, id, pos)
+    }
+
     pub fn add_eye(&mut self, entity: Eye) -> Slot {
         let (id, pos) = (entity.id, entity.pos);
         let slot = self.eyes.add(EYES, entity);
@@ -537,12 +852,20 @@ impl Entities {
         released
     }
 
-    pub fn add_fireball(&mut self, entity: Fireball) -> Slot {
+    pub fn add_fireball(&mut self, mut entity: Fireball) -> Slot {
         let (id, pos) = (entity.id, entity.pos);
-        let slot = if let Some(kind) = entity.thrown {
+        // A portal gives the shot a new audience in the destination.
+        if let fireball::Payload::Guided(guide) = &mut entity.payload {
+            guide.sent = pos;
+            guide.angles = entity
+                .rotation
+                .map(glowberry_protocol::packets::play::pack_angle);
+            guide.delay = 0;
+        }
+        let slot = if let Some(kind) = entity.thrown() {
             let pool = kind.projectile().pool;
             self.thrown[pool - ICE_BALLS].add(pool, entity)
-        } else if entity.blast.is_some() {
+        } else if entity.blast().is_some() || entity.guided() {
             self.large_fireballs.add(LARGE_FIREBALLS, entity)
         } else {
             self.fireballs.add(FIREBALLS, entity)
@@ -558,16 +881,11 @@ impl Entities {
             self.waypoints
                 .push((id, entity.uuid.as_u128(), Default::default()));
         }
-        let target = riding::LeadTarget::take(&mut entity);
+        self.restore_lead(id, &mut entity.extra);
         // A saved endpoint is only attached once its holder resolves.
         entity.flags.set_leashed(false);
-        if let Some(target) = target {
-            self.links.set_lead(riding::Lead {
-                mob: id,
-                holder: 0,
-                unresolved_ticks: 0,
-                target,
-            });
+        if let Some(parts) = entity.ty.hooks.parts {
+            self.jointed.push((id, parts.count));
         }
         let slot = self.mobs[pool - FIRST_MOB].add(pool, entity);
         self.insert(slot, id, pos)
@@ -580,7 +898,15 @@ impl Entities {
         slot
     }
 
-    pub(crate) fn snapshot_single(&mut self, slot: Slot) -> Option<StoredEntity> {
+    pub(crate) fn snapshot_single(&self, slot: Slot) -> Option<StoredEntity> {
+        self.snapshot_single_with(slot, false)
+    }
+
+    pub(super) fn snapshot_single_with(
+        &self,
+        slot: Slot,
+        include_dying: bool,
+    ) -> Option<StoredEntity> {
         match slot.pool() {
             ITEMS => {
                 let item = self.item(slot);
@@ -613,13 +939,24 @@ impl Entities {
             }
             BOATS => {
                 let boat = self.boat(slot);
-                (!boat.removed).then(|| StoredEntity::Boat(boat.clone()))
+                (!boat.removed).then(|| {
+                    let mut boat = boat.clone();
+                    if let Some(i) = self.links.lead(boat.id) {
+                        let target = self.links.leads[i].target.saved();
+                        boat.cargo.data_mut().insert("leash", target);
+                    }
+                    StoredEntity::Boat(boat)
+                })
             }
             CLOUDS => {
                 let entity = self.cloud(slot);
                 (!entity.removed).then(|| StoredEntity::Cloud(entity.clone()))
             }
             FANGS => (!self.removed(slot)).then(|| StoredEntity::Fangs(self.fangs(slot).clone())),
+            OMINOUS_ITEMS => {
+                let entity = self.ominous_item(slot);
+                (!entity.removed).then(|| StoredEntity::OminousItem(entity.clone()))
+            }
             BOBBERS => None, // A line only lives as long as its owner is here.
             EYES => {
                 let eye = self.eye(slot);
@@ -633,7 +970,16 @@ impl Entities {
                 (!self.removed(slot)).then(|| StoredEntity::Painting(self.painting(slot).clone()))
             }
             FRAMES => (!self.removed(slot)).then(|| StoredEntity::Frame(self.frame(slot).clone())),
-            _ => self.snapshot_mob(slot),
+            STANDS => {
+                let stand = self.stand(slot);
+                (!stand.removed() && (include_dying || stand.health > 0.))
+                    .then(|| StoredEntity::Stand(stand.clone()))
+            }
+            PROPS => (!self.removed(slot)).then(|| StoredEntity::Prop(self.prop(slot).clone())),
+            CUSHIONS => {
+                (!self.removed(slot)).then(|| StoredEntity::Cushion(self.cushion(slot).clone()))
+            }
+            _ => self.snapshot_mob_with(slot, include_dying),
         }
     }
 
@@ -644,15 +990,30 @@ impl Entities {
             ARROWS => self.arrow(slot).on_ground,
             FALLING_BLOCKS => self.falling_block(slot).on_ground,
             TNT => self.tnt(slot).on_ground,
-            FRAMES | PAINTINGS | FANGS => false,
+            FRAMES => self.frame(slot).on_ground,
+            PAINTINGS => self.painting(slot).on_ground,
+            OMINOUS_ITEMS => self.ominous_item(slot).on_ground,
+            FANGS => self.fangs(slot).on_ground,
             CRYSTALS => self.crystal(slot).on_ground,
             CARTS => self.cart(slot).on_ground,
             BOATS => self.boat(slot).on_ground,
-            CLOUDS => false,
+            CLOUDS => self.cloud(slot).on_ground,
+            STANDS => self.stand(slot).grounded(),
+            PROPS => self.prop(slot).is(prop::flag::GROUNDED),
+            CUSHIONS => self.cushion(slot).on_ground,
             BOBBERS => self.bobber(slot).grounded(),
-            FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES | EYES => false,
+            FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES => self.fireball(slot).on_ground,
+            EYES => false,
             _ => self.mob(slot).on_ground,
         }
+    }
+
+    /// The box of an entity that keeps players from building where it is.
+    pub fn blocks_building(&self, slot: Slot) -> Option<Aabb> {
+        let solid = slot.is_mob()
+            || matches!(slot.pool(), CARTS | BOATS | TNT | CRYSTALS)
+            || slot.pool() == STANDS && !self.stand(slot).is(stand::Flags::MARKER);
+        solid.then(|| self.bounds(slot)).flatten()
     }
 
     /// The entity's box, unless it is on its way out.
@@ -684,7 +1045,7 @@ impl Entities {
             }
             FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES => {
                 let entity = self.fireball(slot);
-                (!entity.removed).then(|| entity.hitbox())
+                (!entity.removed).then(|| entity.body())
             }
             CRYSTALS => {
                 let crystal = self.crystal(slot);
@@ -692,7 +1053,13 @@ impl Entities {
             }
             PAINTINGS => (!self.removed(slot)).then(|| self.painting(slot).bounds()),
             FRAMES => (!self.removed(slot)).then(|| self.frame(slot).bounds()),
-            EYES | FANGS => None,
+            EYES | FANGS | OMINOUS_ITEMS => None,
+            STANDS => {
+                let stand = self.stand(slot);
+                (!stand.removed() && stand.health > 0.).then(|| stand.bounds())
+            }
+            PROPS => (!self.removed(slot)).then(|| self.prop(slot).bounds()),
+            CUSHIONS => (!self.removed(slot)).then(|| self.cushion(slot).bounds()),
             CARTS => {
                 let cart = self.cart(slot);
                 (!cart.removed).then(|| cart.bounds())
@@ -716,11 +1083,40 @@ impl Entities {
         }
     }
 
-    /// How many entities' boxes meet `area`, mobs alone with `living`.
-    pub fn count_in(&self, area: &Aabb, living: bool) -> u32 {
+    /// The room an entity takes up, even one that nothing can touch.
+    pub fn volume(&self, slot: Slot) -> Aabb {
+        self.bounds(slot).unwrap_or_else(|| {
+            let [width, height] = match slot.pool() {
+                FANGS => [0.5, 0.8],
+                EYES | OMINOUS_ITEMS => [0.25; 2],
+                _ => [0.0; 2],
+            };
+            let [x, y, z] = self.identity(slot).2;
+            Aabb {
+                min: [x - width / 2.0, y, z - width / 2.0],
+                max: [x + width / 2.0, y + height, z + width / 2.0],
+            }
+        })
+    }
+
+    /// Whether blocks and builders treat an entity as if it were not there.
+    pub fn intangible(&self, slot: Slot) -> bool {
+        slot.pool() == PROPS || slot.pool() == STANDS && self.stand(slot).is(stand::Flags::MARKER)
+    }
+
+    /// How many entities' boxes meet `area`, of those a block feels. Cushions
+    /// are too light to count.
+    pub fn count_in(&self, area: &Aabb, felt: Felt) -> u32 {
         let mut count = 0;
         self.visit_sections(area, |slot| {
-            if (!living || slot.is_mob())
+            let counts = match felt {
+                Felt::Anything => true,
+                Felt::Living => slot.is_mob() || slot.pool() == STANDS,
+                Felt::Arrows => slot.pool() == ARROWS,
+            };
+            if counts
+                && !self.intangible(slot)
+                && slot.pool() != CUSHIONS
                 && self
                     .bounds(slot)
                     .is_some_and(|bounds| intersects(area, &bounds))
@@ -789,9 +1185,25 @@ impl Entities {
                 let f = self.fangs(slot);
                 (f.id, f.uuid, f.pos)
             }
+            OMINOUS_ITEMS => {
+                let entity = self.ominous_item(slot);
+                (entity.id, entity.uuid, entity.pos)
+            }
             EYES => {
                 let eye = self.eye(slot);
                 (eye.id, eye.uuid, eye.pos)
+            }
+            STANDS => {
+                let stand = self.stand(slot);
+                (stand.id, stand.uuid, stand.pos)
+            }
+            PROPS => {
+                let prop = self.prop(slot);
+                (prop.id, prop.uuid, prop.pos)
+            }
+            CUSHIONS => {
+                let cushion = self.cushion(slot);
+                (cushion.id, cushion.uuid, cushion.pos)
             }
             _ => {
                 let mob = self.mob(slot);
@@ -835,6 +1247,10 @@ impl Entities {
             FRAMES => (self.frame(slot).name(), &self.frame(slot).saved.extra),
             CRYSTALS => (crystal::NAME, &self.crystal(slot).saved.extra),
             EYES => (eye::NAME, &self.eye(slot).saved.extra),
+            STANDS => (stand::NAME, &self.stand(slot).extra),
+            PROPS => (self.prop(slot).name(), &self.prop(slot).extra),
+            CUSHIONS => (cushion::NAME, &self.cushion(slot).saved.extra),
+            OMINOUS_ITEMS => (ominous::NAME, &self.ominous_item(slot).saved.extra),
             _ => {
                 let mob = self.mob(slot);
                 (mob.type_id.name(), &mob.extra)
@@ -862,6 +1278,10 @@ impl Entities {
             FRAMES => &mut self.frame_mut(slot).saved.extra,
             CRYSTALS => &mut self.crystal_mut(slot).saved.extra,
             EYES => &mut self.eye_mut(slot).saved.extra,
+            STANDS => &mut self.stand_mut(slot).extra,
+            PROPS => &mut self.prop_mut(slot).extra,
+            CUSHIONS => &mut self.cushion_mut(slot).saved.extra,
+            OMINOUS_ITEMS => &mut self.ominous_item_mut(slot).saved.extra,
             FANGS => &mut self.fangs_mut(slot).saved.extra,
             CLOUDS => &mut self.cloud_mut(slot).saved.extra,
             BOBBERS => &mut self.bobber_mut(slot).extra,
@@ -885,8 +1305,45 @@ impl Entities {
             FRAMES => self.frame(slot).removed,
             CRYSTALS => self.crystal(slot).removed,
             EYES => self.eye(slot).expired(),
+            OMINOUS_ITEMS => self.ominous_item(slot).removed,
+            STANDS => self.stand(slot).removed(),
+            PROPS => self.prop(slot).is(prop::flag::REMOVED),
+            CUSHIONS => self.cushion(slot).removed,
             FANGS => self.fangs(slot).warmup < -22,
             _ => self.mob(slot).death_ticks >= 20,
+        }
+    }
+
+    /// Marks an entity for the next sweep, a mob as if it had been killed. It
+    /// stops counting at once.
+    pub fn discard(&mut self, slot: Slot) {
+        match slot.pool() {
+            ITEMS => self.item_mut(slot).removed = true,
+            ORBS => self.orb_mut(slot).count = 0,
+            ARROWS => self.arrow_mut(slot).removed = true,
+            FALLING_BLOCKS => self.falling_block_mut(slot).removed = true,
+            TNT => self.tnt_mut(slot).removed = true,
+            FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES => {
+                self.fireball_mut(slot).removed = true
+            }
+            CARTS => self.cart_mut(slot).removed = true,
+            BOATS => self.boat_mut(slot).removed = true,
+            CLOUDS => self.cloud_mut(slot).removed = true,
+            BOBBERS => self.bobber_mut(slot).removed = true,
+            PAINTINGS => self.painting_mut(slot).removed = true,
+            FRAMES => self.frame_mut(slot).removed = true,
+            CUSHIONS => self.cushion_mut(slot).removed = true,
+            CRYSTALS => self.crystal_mut(slot).removed = true,
+            EYES => self.eye_mut(slot).ticks = u8::MAX,
+            OMINOUS_ITEMS => self.ominous_item_mut(slot).removed = true,
+            STANDS => self.stand_mut(slot).set(stand::Flags::REMOVED, true),
+            PROPS => self.prop_mut(slot).set(prop::flag::REMOVED, true),
+            FANGS => self.fangs_mut(slot).warmup = -23,
+            _ => {
+                let mob = self.mob_mut(slot);
+                mob.health = 0.;
+                mob.death_ticks = 20;
+            }
         }
     }
 
@@ -895,7 +1352,8 @@ impl Entities {
     }
 
     /// Removes matching entities without disturbing the order of survivors.
-    pub fn remove_where(&mut self, mut remove: impl FnMut(&mut Self, Slot) -> bool) -> Vec<i32> {
+    /// Safe during a pass.
+    pub fn remove_where(&mut self, mut remove: impl FnMut(&Self, Slot) -> bool) -> Vec<i32> {
         let mut gone = Vec::new();
         // Decide and snapshot before removing anything. A passenger can
         // precede its vehicle in tick order or sit across a chunk edge.
@@ -923,28 +1381,22 @@ impl Entities {
             let (id, _, pos) = self.identity(slot);
             unfile(&mut self.sections, section_of(pos), slot);
             self.by_id.remove(&id);
+            self.refitted.remove(&id);
             if slot.is_mob() {
+                self.jointed.retain(|&(jointed, _)| jointed != id);
                 self.attackers.remove(&id);
+                self.neutral_pending.remove(&id);
+                self.door_breaks.remove(&id);
+                self.egg_raids.remove(&id);
+                self.guides.remove(&id);
             }
-            match slot.pool() {
-                ITEMS => self.items.remove(slot),
-                ORBS => self.orbs.remove(slot),
-                ARROWS => self.arrows.remove(slot),
-                FALLING_BLOCKS => self.falling_blocks.remove(slot),
-                TNT => self.tnt.remove(slot),
-                FIREBALLS => self.fireballs.remove(slot),
-                LARGE_FIREBALLS => self.large_fireballs.remove(slot),
-                pool @ ICE_BALLS..=WIND_CHARGES => self.thrown[pool - ICE_BALLS].remove(slot),
-                CARTS => self.carts.remove(slot),
-                BOATS => self.boats.remove(slot),
-                CLOUDS => self.clouds.remove(slot),
-                BOBBERS => self.bobbers.remove(slot),
-                PAINTINGS => self.paintings.remove(slot),
-                FRAMES => self.frames.remove(slot),
-                CRYSTALS => self.crystals.remove(slot),
-                EYES => self.eyes.remove(slot),
-                FANGS => self.fangs.remove(slot),
-                pool => self.mobs[pool - FIRST_MOB].remove(slot),
+            if let Some(pass) = &mut self.pass {
+                pass.next -= usize::from(kept < pass.next);
+                pass.end -= usize::from(kept < pass.end);
+                self.discard(slot);
+                self.gone.push(slot);
+            } else {
+                self.free(slot);
             }
             pending.next();
         }
@@ -953,10 +1405,77 @@ impl Entities {
         gone
     }
 
+    /// Lets something else have the slot.
+    fn free(&mut self, slot: Slot) {
+        match slot.pool() {
+            ITEMS => self.items.remove(slot),
+            ORBS => self.orbs.remove(slot),
+            ARROWS => self.arrows.remove(slot),
+            FALLING_BLOCKS => self.falling_blocks.remove(slot),
+            TNT => self.tnt.remove(slot),
+            FIREBALLS => self.fireballs.remove(slot),
+            LARGE_FIREBALLS => self.large_fireballs.remove(slot),
+            pool @ ICE_BALLS..=WIND_CHARGES => self.thrown[pool - ICE_BALLS].remove(slot),
+            CARTS => self.carts.remove(slot),
+            BOATS => self.boats.remove(slot),
+            CLOUDS => self.clouds.remove(slot),
+            BOBBERS => self.bobbers.remove(slot),
+            PAINTINGS => self.paintings.remove(slot),
+            FRAMES => self.frames.remove(slot),
+            CRYSTALS => self.crystals.remove(slot),
+            EYES => self.eyes.remove(slot),
+            OMINOUS_ITEMS => self.ominous_items.remove(slot),
+            STANDS => self.stands.remove(slot),
+            PROPS => self.props.remove(slot),
+            CUSHIONS => self.cushions.remove(slot),
+            FANGS => self.fangs.remove(slot),
+            pool => self.mobs[pool - FIRST_MOB].remove(slot),
+        }
+    }
+
+    /// Starts giving everyone in the list a turn. Until [`Self::end_pass`] the
+    /// list can change in any way: nobody left loses their turn, whoever joins
+    /// waits for the next pass and a slot stays good, but
+    /// [`removed`](Self::removed), after its entity has gone.
+    pub fn begin_pass(&mut self) {
+        assert!(self.pass.is_none(), "one pass at a time");
+        self.pass = Some(Pass {
+            next: 0,
+            end: self.order.len(),
+        });
+    }
+
+    /// Whose turn it is, if there is anybody left in the pass.
+    pub fn next_turn(&mut self) -> Option<Slot> {
+        let pass = self.pass.as_mut()?;
+        if pass.next == pass.end {
+            return None;
+        }
+        pass.next += 1;
+        Some(self.order[pass.next - 1])
+    }
+
+    pub fn end_pass(&mut self) {
+        self.pass = None;
+        for slot in std::mem::take(&mut self.gone) {
+            self.free(slot);
+        }
+    }
+
+    /// Whether an entity left the list during this pass. Something new can
+    /// have its id by now, if it went away and came back.
+    pub fn has_left(&self, slot: Slot) -> bool {
+        self.gone.contains(&slot)
+    }
+
     /// Moves an entity to the section list for where it now is.
     pub fn refile(&mut self, slot: Slot, before: [f64; 3]) {
-        let from = section_of(before);
-        let to = section_of(self.identity(slot).2);
+        self.file(slot, before, self.identity(slot).2);
+    }
+
+    /// Moves an entity from the section list of one place to that of another.
+    pub fn file(&mut self, slot: Slot, from: [f64; 3], to: [f64; 3]) {
+        let (from, to) = (section_of(from), section_of(to));
         if from != to {
             unfile(&mut self.sections, from, slot);
             self.sections.entry(to).or_default().push(slot);
@@ -983,13 +1502,34 @@ impl Entities {
         })
     }
 
-    pub(crate) fn set_piston_velocity(&mut self, slot: Slot, axis: usize, speed: f64) {
-        let velocity = match slot.pool() {
-            ITEMS => {
-                let item = self.item_mut(slot);
-                item.sync.urgent = true;
-                &mut item.vel
+    pub(crate) fn set_velocity(&mut self, slot: Slot, axis: usize, speed: f64) {
+        match slot.pool() {
+            ITEMS => self.item_mut(slot).sync.urgent = true,
+            STANDS => self.stand_mut(slot).set(stand::Flags::URGENT, true),
+            PROPS => {
+                let prop = self.prop_mut(slot);
+                let mut velocity = prop.velocity();
+                velocity[axis] = speed;
+                prop.set_velocity(velocity);
             }
+            _ => {}
+        }
+        if let Some(velocity) = self.velocity_mut(slot) {
+            velocity[axis] = speed;
+        }
+    }
+
+    /// How fast an entity is going, or nothing for one that can't be sped up.
+    pub(crate) fn velocity(&mut self, slot: Slot) -> [f64; 3] {
+        self.velocity_mut(slot)
+            .map_or([0.; 3], |velocity| *velocity)
+    }
+
+    /// The speed of anything that has one and can be sped up. A display keeps
+    /// its own elsewhere.
+    fn velocity_mut(&mut self, slot: Slot) -> Option<&mut [f64; 3]> {
+        Some(match slot.pool() {
+            ITEMS => &mut self.item_mut(slot).vel,
             ORBS => &mut self.orb_mut(slot).velocity,
             ARROWS => &mut self.arrow_mut(slot).velocity,
             FALLING_BLOCKS => &mut self.falling_block_mut(slot).velocity,
@@ -1000,10 +1540,283 @@ impl Entities {
             CARTS => &mut self.cart_mut(slot).velocity,
             BOATS => &mut self.boat_mut(slot).velocity,
             BOBBERS => &mut self.bobber_mut(slot).velocity,
-            EYES | CRYSTALS | FANGS | FRAMES | PAINTINGS | CLOUDS => return,
+            STANDS => &mut self.stand_mut(slot).vel,
+            EYES | CRYSTALS | FANGS | FRAMES | PAINTINGS | CUSHIONS | OMINOUS_ITEMS | CLOUDS
+            | PROPS => {
+                return None;
+            }
             _ => &mut self.mob_mut(slot).vel,
+        })
+    }
+
+    /// Stationary entities keep non-zero falls with their other saved fields.
+    fn update_saved_fall(&mut self, slot: Slot, update: impl FnOnce(&mut f64)) {
+        let extra = self.extra_mut(slot);
+        let old = extra
+            .as_ref()
+            .and_then(|nbt| nbt.double("fall_distance"))
+            .unwrap_or(0.);
+        let mut fall = if old.is_finite() { old.max(0.) } else { 0. };
+        update(&mut fall);
+        if fall == old {
+            return;
+        }
+        if fall == 0. {
+            if let Some(data) = extra {
+                Arc::make_mut(data).remove("fall_distance");
+                extra.take_if(|data| data.is_empty());
+            }
+        } else {
+            Arc::make_mut(extra.get_or_insert_default()).insert("fall_distance", fall);
+        }
+    }
+
+    /// Runs an entity's upward speed and the distance it has fallen through
+    /// `rule`, for a force that acts on all of them alike.
+    pub(crate) fn lift(&mut self, slot: Slot, rule: impl FnOnce(&mut f64, &mut f64)) {
+        let before = match slot.pool() {
+            EYES => self.eye(slot).velocity[1],
+            PROPS => self.prop(slot).velocity()[1],
+            _ => match self.velocity_mut(slot) {
+                Some(velocity) => velocity[1],
+                None => return,
+            },
         };
-        velocity[axis] = speed;
+        let mut up = before;
+        match slot.pool() {
+            ITEMS => rule(&mut up, &mut self.item_mut(slot).fall),
+            ORBS => rule(&mut up, &mut self.orb_mut(slot).fall),
+            TNT => rule(&mut up, &mut self.tnt_mut(slot).fall),
+            FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES => {
+                rule(&mut up, &mut self.fireball_mut(slot).fall)
+            }
+            FALLING_BLOCKS => rule(&mut up, &mut self.falling_block_mut(slot).fall_distance),
+            CARTS => rule(&mut up, &mut self.cart_mut(slot).fall),
+            BOATS => rule(&mut up, &mut self.boat_mut(slot).fall),
+            STANDS => rule(&mut up, &mut self.stand_mut(slot).fall),
+            _ if slot.is_mob() => rule(&mut up, &mut self.mob_mut(slot).fall),
+            _ => self.update_saved_fall(slot, |fall| rule(&mut up, fall)),
+        }
+        if up != before {
+            if slot.pool() == EYES {
+                self.eye_mut(slot).velocity[1] = up;
+            } else {
+                self.set_velocity(slot, 1, up);
+            }
+        }
+    }
+
+    /// Where an entity is, unless it is one that stays put.
+    fn position_mut(&mut self, slot: Slot) -> Option<&mut [f64; 3]> {
+        Some(match slot.pool() {
+            ITEMS => &mut self.item_mut(slot).pos,
+            ORBS => &mut self.orb_mut(slot).pos,
+            ARROWS => &mut self.arrow_mut(slot).pos,
+            FALLING_BLOCKS => &mut self.falling_block_mut(slot).pos,
+            TNT => &mut self.tnt_mut(slot).pos,
+            FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES => {
+                &mut self.fireball_mut(slot).pos
+            }
+            CARTS => &mut self.cart_mut(slot).pos,
+            BOATS => &mut self.boat_mut(slot).pos,
+            CLOUDS => &mut self.cloud_mut(slot).pos,
+            BOBBERS => &mut self.bobber_mut(slot).pos,
+            STANDS => {
+                let stand = self.stand_mut(slot);
+                stand.wake();
+                &mut stand.pos
+            }
+            PROPS => self.prop_mut(slot).pos_mut(),
+            EYES | CRYSTALS | FANGS | OMINOUS_ITEMS | FRAMES | PAINTINGS | CUSHIONS => {
+                return None;
+            }
+            _ => &mut self.mob_mut(slot).pos,
+        })
+    }
+
+    /// How far up anything but a mob has its eyes, which commands can look
+    /// at and from.
+    pub(crate) fn eye_height(&self, slot: Slot) -> f64 {
+        const SHARE: f64 = 0.85;
+        match slot.pool() {
+            ARROWS => 0.13,
+            BOATS => 0.5625,
+            STANDS => self.stand(slot).eye()[1] - self.stand(slot).pos[1],
+            TNT => 0.15,
+            WIND_CHARGES | FRAMES | PAINTINGS => 0.,
+            PROPS => self.prop(slot).tall() * SHARE,
+            EYES | OMINOUS_ITEMS => 0.25 * SHARE,
+            FANGS => 0.8 * SHARE,
+            _ => self
+                .bounds(slot)
+                .map_or(0., |b| (b.max[1] - b.min[1]) * SHARE),
+        }
+    }
+
+    /// Adds the ids of all the entities an entity carries, however deep.
+    pub(crate) fn aboard(&self, id: i32, into: &mut Vec<i32>) {
+        for rider in self.links.riders(id) {
+            if self.by_id(rider).is_some() {
+                into.push(rider);
+                self.aboard(rider, into);
+            }
+        }
+    }
+
+    /// The yaw and pitch it saves.
+    pub(crate) fn rotation(&self, slot: Slot) -> [f32; 2] {
+        match slot.pool() {
+            ITEMS => [self.item(slot).yaw, self.item(slot).pitch],
+            ORBS => self.orb(slot).rotation,
+            ARROWS => self.arrow(slot).rotation,
+            FALLING_BLOCKS => self.falling_block(slot).rotation,
+            TNT => self.tnt(slot).rotation,
+            FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES => self.fireball(slot).rotation,
+            CARTS => self.cart(slot).rotation,
+            BOATS => self.boat(slot).rotation,
+            STANDS => [self.stand(slot).yaw, self.stand(slot).pitch],
+            PROPS => self.prop(slot).rotation,
+            CUSHIONS => self.cushion(slot).rotation,
+            CRYSTALS => self.crystal(slot).rotation,
+            EYES => self.eye(slot).rotation,
+            FANGS => [self.fangs(slot).yaw, 0.],
+            FRAMES => self.frame(slot).rotation,
+            PAINTINGS => self.painting(slot).rotation,
+            OMINOUS_ITEMS => self.ominous_item(slot).rotation,
+            CLOUDS => [0.; 2],
+            BOBBERS => self.bobber(slot).rotation(),
+            _ => [self.mob(slot).yaw, self.mob(slot).pitch],
+        }
+    }
+
+    /// Faces it another way, if its kind can turn.
+    pub(crate) fn turn(&mut self, slot: Slot, rotation: [f32; 2]) {
+        match slot.pool() {
+            ITEMS => {
+                let item = self.item_mut(slot);
+                [item.yaw, item.pitch] = rotation;
+            }
+            ORBS => self.orb_mut(slot).rotation = rotation,
+            ARROWS => self.arrow_mut(slot).rotation = rotation,
+            FALLING_BLOCKS => self.falling_block_mut(slot).rotation = rotation,
+            TNT => self.tnt_mut(slot).rotation = rotation,
+            FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES => {
+                self.fireball_mut(slot).rotation = rotation;
+            }
+            CARTS => self.cart_mut(slot).rotation = rotation,
+            BOATS => self.boat_mut(slot).rotation = rotation,
+            STANDS => {
+                let stand = self.stand_mut(slot);
+                [stand.yaw, stand.pitch] = rotation;
+                stand.set(stand::Flags::URGENT, true);
+            }
+            PROPS => self.prop_mut(slot).rotation = rotation,
+            CUSHIONS => self.cushion_mut(slot).rotation = rotation,
+            CRYSTALS => self.crystal_mut(slot).rotation = rotation,
+            EYES => self.eye_mut(slot).rotation = rotation,
+            FANGS => {
+                let f = self.fangs_mut(slot);
+                f.sync.changing(f.now());
+                f.yaw = rotation[0];
+            }
+            FRAMES => self.frame_mut(slot).rotation = rotation,
+            PAINTINGS => self.painting_mut(slot).rotation = rotation,
+            OMINOUS_ITEMS => {
+                let item = self.ominous_item_mut(slot);
+                item.sync.changing(item.now());
+                item.rotation = rotation;
+            }
+            CLOUDS => {}
+            BOBBERS => {
+                let extra = self.bobber_mut(slot).extra.get_or_insert_default();
+                std::sync::Arc::make_mut(extra)
+                    .insert("Rotation", rotation.map(glowberry_nbt::Tag::Float).to_vec());
+            }
+            _ => {
+                let mob = self.mob_mut(slot);
+                [mob.yaw, mob.pitch] = rotation;
+                mob.head_yaw = mob.yaw;
+                mob.sync.mark_urgent();
+            }
+        }
+    }
+
+    /// Calls it on the ground until its next tick finds out.
+    pub(crate) fn ground(&mut self, slot: Slot) {
+        match slot.pool() {
+            FRAMES => self.frame_mut(slot).on_ground = true,
+            PAINTINGS => self.painting_mut(slot).on_ground = true,
+            ITEMS => self.item_mut(slot).on_ground = true,
+            ORBS => self.orb_mut(slot).on_ground = true,
+            ARROWS => self.arrow_mut(slot).on_ground = true,
+            FALLING_BLOCKS => self.falling_block_mut(slot).on_ground = true,
+            TNT => self.tnt_mut(slot).on_ground = true,
+            CARTS => self.cart_mut(slot).on_ground = true,
+            BOATS => self.boat_mut(slot).on_ground = true,
+            STANDS => self.stand_mut(slot).set(stand::Flags::GROUNDED, true),
+            PROPS => self.prop_mut(slot).set(prop::flag::GROUNDED, true),
+            CUSHIONS => self.cushion_mut(slot).on_ground = true,
+            CRYSTALS => self.crystal_mut(slot).on_ground = true,
+            FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES => {
+                self.fireball_mut(slot).on_ground = true
+            }
+            CLOUDS => self.cloud_mut(slot).on_ground = true,
+            FANGS => self.fangs_mut(slot).on_ground = true,
+            OMINOUS_ITEMS => self.ominous_item_mut(slot).on_ground = true,
+            EYES | BOBBERS => {}
+            _ => self.mob_mut(slot).on_ground = true,
+        }
+    }
+
+    /// Puts an entity down somewhere else in its dimension, at rest. It
+    /// keeps the distance it has fallen. A painting or a frame goes in the
+    /// block `to` is in and still faces the same way.
+    pub(crate) fn put(&mut self, slot: Slot, to: [f64; 3]) {
+        let before = self.identity(slot).2;
+        let to = if slot.is_mob()
+            && let Some(anchor) = self.mob(slot).ty.hooks.anchored
+        {
+            (anchor.snap)(to)
+        } else {
+            to
+        };
+        match slot.pool() {
+            FRAMES => self.frame_mut(slot).anchor = mob::block_at(to),
+            PAINTINGS => self.painting_mut(slot).anchor = mob::block_at(to),
+            CUSHIONS => self.cushion_mut(slot).move_to(to),
+            CRYSTALS => self.crystal_mut(slot).pos = to,
+            EYES => self.eye_mut(slot).pos = to,
+            FANGS => {
+                let f = self.fangs_mut(slot);
+                f.sync.changing(f.now());
+                f.pos = to;
+            }
+            OMINOUS_ITEMS => {
+                let item = self.ominous_item_mut(slot);
+                item.sync.changing(item.now());
+                item.pos = to;
+            }
+            _ => *self.position_mut(slot).expect("an entity that moves") = to,
+        }
+        self.refile(slot, before);
+        for axis in 0..3 {
+            self.set_velocity(slot, axis, 0.);
+        }
+        match slot.pool() {
+            CARTS => self.cart_mut(slot).sync.impulse = true,
+            BOATS => self.boat_mut(slot).sync.impulse = true,
+            STANDS => self.stand_mut(slot).set(stand::Flags::URGENT, true),
+            FRAMES => self.frame_mut(slot).velocity = [0.; 3],
+            PAINTINGS => self.painting_mut(slot).velocity = [0.; 3],
+            CRYSTALS => self.crystal_mut(slot).velocity = [0.; 3],
+            EYES => self.eye_mut(slot).velocity = [0.; 3],
+            _ if slot.is_mob() => {
+                let mob = self.mob_mut(slot);
+                mob.sync.mark_urgent();
+                mob.reset_navigation();
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn displace(
@@ -1016,6 +1829,7 @@ impl Entities {
             if self
                 .bounds(slot)
                 .is_some_and(|bounds| intersects(area, &bounds))
+                && !self.intangible(slot)
             {
                 lifted.push(slot);
             }
@@ -1025,22 +1839,8 @@ impl Entities {
             let Some(delta) = movement(self, slot, &bounds) else {
                 return false;
             };
-            let pos = match slot.pool() {
-                ITEMS => &mut self.item_mut(slot).pos,
-                ORBS => &mut self.orb_mut(slot).pos,
-                ARROWS => &mut self.arrow_mut(slot).pos,
-                FALLING_BLOCKS => &mut self.falling_block_mut(slot).pos,
-                TNT => &mut self.tnt_mut(slot).pos,
-                FIREBALLS | LARGE_FIREBALLS | ICE_BALLS..=WIND_CHARGES => {
-                    &mut self.fireball_mut(slot).pos
-                }
-                CARTS => &mut self.cart_mut(slot).pos,
-                BOATS => &mut self.boat_mut(slot).pos,
-                CLOUDS => &mut self.cloud_mut(slot).pos,
-                BOBBERS => &mut self.bobber_mut(slot).pos,
-                EYES | CRYSTALS | FANGS => return false,
-                FRAMES | PAINTINGS => return true,
-                _ => &mut self.mob_mut(slot).pos,
+            let Some(pos) = self.position_mut(slot) else {
+                return slot.is_fixture();
             };
             let before = *pos;
             for i in 0..3 {
@@ -1050,6 +1850,10 @@ impl Entities {
             false
         });
         lifted
+    }
+
+    pub fn stand_slots(&self) -> impl Iterator<Item = Slot> + '_ {
+        self.all_slots().filter(|slot| slot.pool() == STANDS)
     }
 
     pub fn has_boats(&self) -> bool {
@@ -1067,6 +1871,13 @@ impl Entities {
     /// Entities whose boxes meet `area`, section by section, each section
     /// in arrival order.
     pub fn items_in(&self, area: &Aabb) -> Vec<Slot> {
+        let mut items = Vec::new();
+        self.visit_items_in(area, |slot| items.push(slot));
+        items
+    }
+
+    /// Visits non-removed item entities intersecting `area` without allocating.
+    pub fn visit_items_in(&self, area: &Aabb, visit: impl FnMut(Slot)) {
         // Item positions are at the bottom centre of their boxes.
         let lo = [item::HALF_WIDTH, item::HEIGHT, item::HALF_WIDTH];
         let hi = [item::HALF_WIDTH, 0.0, item::HALF_WIDTH];
@@ -1074,7 +1885,7 @@ impl Entities {
         let hi = std::array::from_fn(|axis| {
             (((area.max[axis] + hi[axis]).ceil() as i64).saturating_sub(1)) >> 4
         });
-        self.items_in_sections(area, lo, hi)
+        self.visit_items_in_sections(area, lo, hi, visit);
     }
 
     pub fn hopper_items(&self, pos: BlockPos) -> Vec<Slot> {
@@ -1088,20 +1899,64 @@ impl Entities {
             min: [x, y + 11.0 / 16.0, z],
             max: [x + 1.0, y + 2.0, z + 1.0],
         };
-        self.items_in_sections(&area, lo, hi)
+        let mut items = Vec::new();
+        self.visit_items_in_sections(&area, lo, hi, |slot| items.push(slot));
+        items
     }
 
-    fn items_in_sections(&self, area: &Aabb, lo: [i64; 3], hi: [i64; 3]) -> Vec<Slot> {
-        let mut items = Vec::new();
+    fn visit_items_in_sections(
+        &self,
+        area: &Aabb,
+        lo: [i64; 3],
+        hi: [i64; 3],
+        mut visit: impl FnMut(Slot),
+    ) {
         self.visit_section_box(lo, hi, |slot| {
             if slot.pool() == ITEMS {
                 let item = self.item(slot);
                 if !item.removed && intersects(area, &item.bbox()) {
-                    items.push(slot);
+                    visit(slot);
                 }
             }
         });
-        items
+    }
+
+    /// Where whoever is at `pos` comes among them.
+    pub fn section_rank(pos: [f64; 3]) -> SectionRank {
+        rank(section_around(pos))
+    }
+
+    /// Every section a selector's box covers that has anything in it. Each comes
+    /// with its place in vanilla's order, its chunk and its entities in order of
+    /// arrival.
+    pub fn sections_near(&self, area: &Aabb) -> Vec<(SectionRank, ChunkPos, &[Slot])> {
+        let window = Window::around(area);
+        let covered: f64 = (0..3)
+            .map(|axis| (window.hi[axis] - window.lo[axis] + 1) as f64)
+            .product();
+        let filed = |section: [i64; 3], slots| {
+            let [x, z] = [section[0] as i32, section[2] as i32];
+            (rank(section), ChunkPos { x, z }, slots)
+        };
+        if covered > self.sections.len() as f64 {
+            let all = self.sections.iter();
+            return all
+                .map(|(&key, slots)| (section_at(key), &slots[..]))
+                .filter(|&(section, _)| window.covers(section))
+                .map(|(section, slots)| filed(section, slots))
+                .collect();
+        }
+        let mut found = Vec::new();
+        for x in window.lo[0]..=window.hi[0] {
+            for z in window.lo[2]..=window.hi[2] {
+                for y in window.lo[1]..=window.hi[1] {
+                    if let Some(slots) = self.sections.get(&section_key([x, y, z])) {
+                        found.push(filed([x, y, z], &slots[..]));
+                    }
+                }
+            }
+        }
+        found
     }
 
     pub fn visit_sections(&self, area: &Aabb, visit: impl FnMut(Slot)) {
@@ -1114,6 +1969,25 @@ impl Entities {
     }
 
     fn visit_section_box(&self, lo: [i64; 3], hi: [i64; 3], mut visit: impl FnMut(Slot)) {
+        let covered: f64 = (0..3)
+            .map(|axis| (hi[axis] - lo[axis] + 1) as f64)
+            .product();
+        if covered > 64. && covered > self.sections.len() as f64 {
+            // Mostly nothing: go through what there is, in the same order.
+            let mut filed: Vec<_> = self
+                .sections
+                .iter()
+                .map(|(&key, slots)| (section_at(key), slots))
+                .filter(|(at, _)| (0..3).all(|axis| (lo[axis]..=hi[axis]).contains(&at[axis])))
+                .collect();
+            filed.sort_unstable_by_key(|&([x, y, z], _)| [x, z, y]);
+            filed
+                .into_iter()
+                .flat_map(|(_, slots)| slots)
+                .copied()
+                .for_each(visit);
+            return;
+        }
         for x in lo[0]..=hi[0] {
             for z in lo[2]..=hi[2] {
                 for y in lo[1]..=hi[1] {
@@ -1131,7 +2005,7 @@ impl Entities {
         slot: Slot,
         terrain: &dyn Terrain,
         rng: &mut Rng,
-    ) -> Option<(bool, BubbleSurfaces)> {
+    ) -> Option<item::Drift> {
         let item = self.item(slot);
         let before = item.pos;
         if item.removed || !terrain.is_loaded(ChunkPos::containing(before[0], before[2])) {
@@ -1155,8 +2029,8 @@ impl Entities {
     fn tick(&mut self, terrain: &dyn Terrain, rng: &mut Rng) {
         for index in 0..self.len() {
             let slot = self.at(index);
-            if let Some((moved, _)) = self.move_item(slot, terrain, rng) {
-                self.finish_item_tick(slot, moved);
+            if let Some(drift) = self.move_item(slot, terrain, rng) {
+                self.finish_item_tick(slot, drift.moved);
             }
         }
     }
@@ -1240,6 +2114,9 @@ pub fn stacks_merge(a: &ItemStack, b: &ItemStack) -> bool {
 }
 
 #[cfg(test)]
+mod turns;
+
+#[cfg(test)]
 mod tests {
     use glowberry_data::{ItemId, block};
 
@@ -1248,6 +2125,36 @@ mod tests {
 
     fn stone(count: i32) -> ItemStack {
         ItemStack::new(ItemId::from_name("minecraft:stone").unwrap(), count, None)
+    }
+
+    /// A box too wide to walk is looked through by what is in it instead.
+    #[test]
+    fn a_wide_box_visits_in_the_order_of_a_narrow_one() {
+        let mut entities = Entities::default();
+        let mut rng = Rng::seeded(5);
+        let spots = [
+            [40., 70., -20.],
+            [-20., 20., 5.],
+            [5., 70., 5.],
+            [5., 20., 40.],
+            [6., 20., 41.],
+            [5., 20., 5.],
+        ];
+        for (id, pos) in (1..).zip(spots) {
+            let item = DroppedItem::new(id, id as u128, pos, [0.; 3], stone(1), &mut rng);
+            entities.add_item(item);
+        }
+        let visited = |lo, hi| {
+            let mut ids = Vec::new();
+            entities.visit_section_box(lo, hi, |slot| ids.push(entities.identity(slot).0));
+            ids
+        };
+        let narrow: Vec<_> = (-2..=2)
+            .flat_map(|x| (-2..=2).flat_map(move |z| (0..=4).map(move |y| [x, y, z])))
+            .flat_map(|at| visited(at, at))
+            .collect();
+        assert_eq!(visited([-(1 << 27); 3], [1 << 27; 3]), narrow);
+        assert_eq!(narrow.len(), spots.len());
     }
 
     #[test]

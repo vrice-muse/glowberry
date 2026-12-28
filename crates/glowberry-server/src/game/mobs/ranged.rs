@@ -1,10 +1,10 @@
 //! Aiming, strafing and drawing for mobs with a registered ranged weapon.
 
+use glowberry_data::game_event;
 use glowberry_protocol::packets::block::Hand;
 
 use super::{
-    Compound, Game, ItemStack, Mob, Pursuit, Slot, Target, ValueKind, distance_squared, encode,
-    play,
+    Game, ItemStack, Mob, Pursuit, Slot, Target, ValueKind, distance_squared, encode, play,
 };
 use crate::enchantments::projectile_value;
 use crate::entity::mob::vanilla::illager::PILLAGER;
@@ -18,7 +18,6 @@ use crate::{
     rng::Rng,
     vitals::Difficulty,
 };
-use std::sync::Arc;
 
 const CLOCKWISE: u8 = 1;
 const BACKWARDS: u8 = 2;
@@ -79,6 +78,18 @@ pub(super) fn clear(mob: &mut Mob) {
 }
 
 impl Game {
+    /// Gives a mob something else to hold, which can be heard.
+    pub(super) fn mob_takes(&mut self, slot: Slot, hand: Hand, stack: ItemStack) {
+        let name = if hand == Hand::Main {
+            "mainhand"
+        } else {
+            "offhand"
+        };
+        let old = self.entities.mob(slot).equipment(name);
+        self.gear_event(slot, &old, &stack);
+        self.mob_hand(slot, hand, stack);
+    }
+
     pub(super) fn mob_hand(&mut self, slot: Slot, hand: Hand, stack: ItemStack) {
         let mob = self.entities.mob_mut(slot);
         let id = mob.id;
@@ -87,15 +98,10 @@ impl Game {
         } else {
             ("offhand", 1)
         };
-        let data = Arc::make_mut(mob.extra.get_or_insert_with(Default::default));
-        if data.compound("equipment").is_none() {
-            data.insert("equipment", Compound::new());
-        }
-        let gear = data.compound_mut("equipment").unwrap();
         if stack.is_empty() {
-            gear.remove(name);
+            mob.strip([index]);
         } else {
-            gear.insert(name, stack.to_nbt(|_| {}).unwrap());
+            mob.set_equipment(name, &stack, None);
         }
         mob.sync.dirty = true;
         self.broadcast_entity(
@@ -107,7 +113,43 @@ impl Game {
         );
     }
 
+    /// Stops a mob drawing or loading its weapon.
+    pub(super) fn lower_weapon(&mut self, slot: Slot) {
+        let mob = self.entities.mob_mut(slot);
+        let held = hand_state(mob) != 0;
+        clear(mob);
+        self.weapon_event(slot, held);
+    }
+
+    /// Lets whoever listens know that a mob raised or lowered its weapon since
+    /// it `held` it up.
+    fn weapon_event(&mut self, slot: Slot, held: bool) {
+        let mob = self.entities.mob(slot);
+        let (holds, pos) = (hand_state(mob) != 0, mob.pos);
+        let event = match (held, holds) {
+            (false, true) => game_event::ITEM_INTERACT_START,
+            (true, false) => game_event::ITEM_INTERACT_FINISH,
+            _ => return,
+        };
+        self.mob_event(slot, event, pos);
+    }
+
     pub(super) fn ranged_goal(
+        &mut self,
+        slot: Slot,
+        player: Living,
+        ranged: &Ranged,
+        hand: Hand,
+        visible: bool,
+        target: Target,
+    ) -> Target {
+        let held = hand_state(self.entities.mob(slot)) != 0;
+        let target = self.take_aim(slot, player, ranged, hand, visible, target);
+        self.weapon_event(slot, held);
+        target
+    }
+
+    fn take_aim(
         &mut self,
         slot: Slot,
         player: Living,
@@ -279,7 +321,7 @@ impl Game {
         target
     }
 
-    fn shoot_mob_arrow(
+    pub(in crate::game) fn shoot_mob_arrow(
         &mut self,
         slot: Slot,
         player: Living,

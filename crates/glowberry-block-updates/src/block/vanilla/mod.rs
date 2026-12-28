@@ -3,11 +3,13 @@ mod attached;
 pub use attached::ring_bell;
 pub mod attachments;
 mod berries;
+pub mod command;
 pub mod compost;
 mod connecting;
 mod copper;
 mod coral;
 mod dragon_egg;
+mod dried_ghast;
 mod end_portal;
 mod family;
 pub use family::{Family, family};
@@ -17,8 +19,11 @@ mod ice;
 pub mod lectern;
 pub mod plants;
 mod simple;
+mod sniffer_egg;
 pub use simple::snow_rests_on;
 mod sponge;
+pub mod spring;
+pub mod structure;
 mod tall;
 use super::flags;
 
@@ -37,7 +42,7 @@ pub mod rails;
 pub mod redstone;
 use super::{
     Behaviour, BlockWorld, DirectionExt, HORIZONTAL, Host, ItemAction, ItemPlacement,
-    NeighbourChange, Placing, Support, SupportShape, relative,
+    NeighbourChange, Placing, Support, SupportShape, relative, table::Streams,
 };
 use glowberry_data::{
     Aabb, BlockId, BlockState, ItemId, Property, PropertyValue, block,
@@ -523,7 +528,7 @@ fn sixteenths(min: [f64; 3], max: [f64; 3]) -> Aabb {
 /// Blocks that hold things up with a shape other than their collision shape.
 pub fn support(name: &str) -> Option<SupportShape> {
     Some(match name {
-        "mud" | "soul_sand" => SupportShape::Full,
+        "honey_block" | "mud" | "soul_sand" => SupportShape::Full,
         // As tall as the layers, though it only collides one layer lower.
         "snow" => SupportShape::Custom(|state| {
             let layers = state.get(LAYERS).unwrap_or(1);
@@ -573,6 +578,20 @@ pub fn support(name: &str) -> Option<SupportShape> {
         }),
         _ => return None,
     })
+}
+
+pub fn streams(name: &str) -> Streams {
+    match name {
+        "ice" | "frosted_ice" | "brittle_ice" => Streams::Sheds,
+        "cobweb" | "bamboo_sapling" => Streams::Passes,
+        _ => Streams::ByShape,
+    }
+}
+
+/// Soul sand and honey don't slow feet in one of these. A waterlogged block
+/// is no help.
+pub fn bears_up(name: &str) -> bool {
+    matches!(name, "water" | "bubble_column")
 }
 
 /// Blocks that count as solid, or not, whatever their shape says. Signs and
@@ -625,9 +644,47 @@ pub fn forced_solid(name: &str) -> Option<bool> {
 
 /// Register targeted actions and resolve block items through their block mappings.
 pub fn item_placement(item: ItemId, block_count: usize) -> ItemPlacement {
-    // Name tags have no component that identifies their action.
-    if item.name() == "minecraft:name_tag" {
-        return ItemPlacement::Action(ItemAction::NameTag);
+    placement(item, |block| {
+        (0..block_count as u16).map(BlockId).find(|&other| {
+            other != block && other.name().contains("wall_") && other.as_item() == item
+        })
+    })
+}
+
+/// Keep the first distinct wall form in registry order, as in `item_placement`.
+pub(super) fn item_placements(blocks: &[&str], items: &mut [ItemPlacement]) {
+    let mut walls = vec![None; items.len()];
+    for (index, name) in blocks.iter().enumerate() {
+        if name.contains("wall_") {
+            let block = BlockId(index as u16);
+            let item = block.as_item();
+            if item.placed_block() != Some(block) {
+                walls[usize::from(item.0)].get_or_insert(block);
+            }
+        }
+    }
+    for (index, slot) in items.iter_mut().enumerate() {
+        *slot = placement(ItemId(index as u16), |_| walls[index]);
+    }
+}
+
+fn placement(item: ItemId, wall_for: impl FnOnce(BlockId) -> Option<BlockId>) -> ItemPlacement {
+    // These have no component that identifies their action.
+    match item.name() {
+        "minecraft:knowledge_book" => return ItemPlacement::Action(ItemAction::KnowledgeBook),
+        "minecraft:debug_stick" => return ItemPlacement::Action(ItemAction::DebugStick),
+        "minecraft:goat_horn" => return ItemPlacement::Action(ItemAction::Horn),
+        "minecraft:spyglass" => return ItemPlacement::Action(ItemAction::Spyglass),
+        "minecraft:turtle_helmet" => return ItemPlacement::Action(ItemAction::StoreBreath),
+        "minecraft:name_tag" => return ItemPlacement::Action(ItemAction::NameTag),
+        "minecraft:item_frame" | "minecraft:glow_item_frame" | "minecraft:painting" => {
+            return ItemPlacement::Action(ItemAction::Hang);
+        }
+        "minecraft:end_crystal" => return ItemPlacement::Action(ItemAction::Crystal),
+        _ => {}
+    }
+    if item.default_component("minecraft:cushion/color").is_some() {
+        return ItemPlacement::Action(ItemAction::Cushion);
     }
     if item.default_component("minecraft:entity_data").is_some()
         && item
@@ -641,6 +698,7 @@ pub fn item_placement(item: ItemId, block_count: usize) -> ItemPlacement {
     };
     let name = block.name().strip_prefix("minecraft:").unwrap();
     match name {
+        "golden_dandelion" => return ItemPlacement::BlockAction(block, ItemAction::ToggleGrowth),
         "command_block"
         | "repeating_command_block"
         | "chain_command_block"
@@ -654,11 +712,7 @@ pub fn item_placement(item: ItemId, block_count: usize) -> ItemPlacement {
         "lily_pad" | "frogspawn" => return ItemPlacement::OnWater(block),
         _ => {}
     }
-    // A second block that drops this item is the wall form of a standing block.
-    let wall = (0..block_count as u16)
-        .map(BlockId)
-        .find(|&other| other != block && other.name().contains("wall_") && other.as_item() == item);
-    if let Some(wall) = wall {
+    if let Some(wall) = wall_for(block) {
         let attachment = if name.ends_with("_hanging_sign") {
             Direction::Up
         } else {
@@ -679,5 +733,19 @@ pub fn item_placement(item: ItemId, block_count: usize) -> ItemPlacement {
 pub fn schedule_water<W: Host>(level: &mut BlockWorld<'_, W>, change: NeighbourChange) {
     if change.state.get(WATERLOGGED) == Some(true) {
         level.schedule_fluid(change.pos, glowberry_data::FluidId::WATER, 5);
+    }
+}
+
+#[test]
+fn bulk_placements_match_individual_lookups() {
+    use glowberry_data::StaticRegistry;
+
+    let blocks = StaticRegistry::get("minecraft:block").unwrap().entries;
+    let items = StaticRegistry::get("minecraft:item").unwrap().entries;
+    let mut placements = vec![ItemPlacement::None; items.len()];
+    item_placements(blocks, &mut placements);
+    for (index, actual) in placements.into_iter().enumerate() {
+        let expected = item_placement(ItemId(index as u16), blocks.len());
+        assert_eq!(actual, expected, "{}", items[index]);
     }
 }
