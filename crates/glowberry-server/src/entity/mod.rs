@@ -2232,15 +2232,26 @@ pub fn intersects(a: &Aabb, b: &Aabb) -> bool {
 }
 
 fn unfile(sections: &mut HashMap<SectionKey, Section>, key: SectionKey, slot: Slot) {
+    let class = class_of(slot.pool());
     if let Some(section) = sections.get_mut(&key) {
-        let list = &mut section.lists[class_of(slot.pool())];
+        let list = &mut section.lists[class];
         if let Some(at) = list.iter().position(|&(s, _)| s == slot) {
             list.remove(at);
-        }
-        if section.is_empty() {
-            sections.remove(&key);
+            if section.is_empty() {
+                sections.remove(&key);
+            }
+            return;
         }
     }
+    // The entity moved without being refiled, so it is filed under some
+    // other section. Leaving it there would hand later visits a slot
+    // whose pool entry is gone (or reused by somebody else), so sweep
+    // every section for it. This only runs when the expected section
+    // did not hold it.
+    sections.retain(|_, section| {
+        section.lists[class].retain(|&(s, _)| s != slot);
+        !section.is_empty()
+    });
 }
 
 /// Whether two item stacks can become one: the same item and components,

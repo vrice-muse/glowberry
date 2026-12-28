@@ -260,16 +260,27 @@ impl Io {
     }
 
     /// Returns (worldgen jobs run, chunk writes) for perf counters.
-    /// Budgets are deliberately small: this work shares the tick with
-    /// gameplay on wasm, so spikes matter more than arrival latency.
+    /// On wasm the budgets are deliberately small: this work shares the
+    /// tick with gameplay there, so spikes matter more than arrival
+    /// latency. Native keeps upstream's budgets; the smaller ones starve
+    /// arena-sized views (the dragon fight's 289 chunks never arrive
+    /// within the tests' patience).
     pub(in crate::world) fn drive(&mut self) -> (u64, u64) {
         let Some(driver) = self.inline() else {
             return (0, 0);
         };
         driver.pump(64);
+        #[cfg(target_arch = "wasm32")]
+        let (job_budget, write_budget) = (2, 2);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (job_budget, write_budget) = (4, super::super::chunks::SAVE_BACKLOG);
         let mut jobs = 0u64;
         // Bound the expensive work independently of the size of a new view.
-        for _ in 0..if driver.loans.is_some() { 0 } else { 2 } {
+        for _ in 0..if driver.loans.is_some() {
+            0
+        } else {
+            job_budget
+        } {
             let Generation::Staged(pipeline) = &driver.worker.generation else {
                 break;
             };
@@ -283,7 +294,7 @@ impl Io {
             driver.scratch = None;
         }
         let mut writes = 0u64;
-        for _ in 0..2 {
+        for _ in 0..write_budget {
             if driver.worker.order.is_empty() {
                 break;
             }

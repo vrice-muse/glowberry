@@ -504,14 +504,16 @@ mod tests {
         grid.0.insert((1, 63, 0), block::WATER);
         let mut entity = item(64.05, [0.0; 3]);
         let mut rng = Rng::seeded(1);
+        // Upstream's push is strong enough to carry it over the drop and
+        // into the far wall within twenty ticks, which zeroes the final
+        // velocity; the peak is what shows the shallow push happened.
+        let mut peak = 0.0f64;
         for _ in 0..20 {
             entity.tick(&grid, &mut rng);
+            peak = peak.max(entity.vel[0]);
         }
-        assert!(
-            entity.vel[0] > 0.01,
-            "expected shallow push, got {:?}",
-            entity.vel
-        );
+        assert!(peak > 0.01, "expected shallow push, peak vel {peak:?}");
+        assert!(entity.pos[0] > 1.0, "expected drift, got {:?}", entity.pos);
     }
 
     #[test]

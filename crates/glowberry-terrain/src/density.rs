@@ -3205,7 +3205,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::test_util::reference;
 
-    fn blob() -> Value {
+    pub(crate) fn blob() -> Value {
         serde_json::from_str(crate::bake::worldgen_json()).unwrap()
     }
 

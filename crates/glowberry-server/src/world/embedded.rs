@@ -370,8 +370,7 @@ impl Files {
         z: i32,
     ) -> glowberry_anvil::Result<Option<Vec<u8>>> {
         let mut store = self.store();
-        let Some((region, files, dir)) =
-            store.region(dimension, entities, x, z, false, false)?
+        let Some((region, files, dir)) = store.region(dimension, entities, x, z, false, false)?
         else {
             return Ok(None);
         };
@@ -859,9 +858,7 @@ mod paging_tests {
             },
         );
         assert_eq!(files.region_stats().2, 0);
-        let read = files
-            .read_chunk(Dimension::Overworld, false, 0, 0)
-            .unwrap();
+        let read = files.read_chunk(Dimension::Overworld, false, 0, 0).unwrap();
         assert_eq!(read.as_deref(), Some(b"chunk-a".as_slice()));
         assert_eq!(files.region_stats().4, 1, "one page-in");
 
@@ -886,9 +883,7 @@ mod paging_tests {
         storage.lock().unwrap().extend(snap.clone());
         files.mark_persisted(&snap.keys().cloned().collect::<Vec<_>>());
         assert_eq!(files.region_stats().1, 0, "no dirty bytes after ack");
-        let read = files
-            .read_chunk(Dimension::Overworld, false, 0, 0)
-            .unwrap();
+        let read = files.read_chunk(Dimension::Overworld, false, 0, 0).unwrap();
         assert_eq!(read.as_deref(), Some(b"chunk-a".as_slice()));
     }
 
@@ -905,9 +900,7 @@ mod paging_tests {
             },
         );
         assert!(
-            files
-                .read_chunk(Dimension::Overworld, false, 0, 0)
-                .is_err(),
+            files.read_chunk(Dimension::Overworld, false, 0, 0).is_err(),
             "declared region missing from host storage must error"
         );
     }
