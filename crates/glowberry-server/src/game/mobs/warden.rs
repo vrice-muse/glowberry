@@ -577,19 +577,20 @@ impl Game {
             .min_by(nearest)
             .or_else(|| {
                 let mut found: Option<(f64, u128)> = None;
-                self.entities.visit_sections(&area, |other| {
-                    if other == slot || !other.is_mob() {
-                        return;
-                    }
-                    let mob = self.entities.mob(other);
-                    let distance = distance_squared(mob.pos, pos);
-                    if intersects(&mob.bbox(), &area)
-                        && found.is_none_or(|(best, _)| distance < best)
-                        && let Some(uuid) = self.blamable(Living::Mob(other))
-                    {
-                        found = Some((distance, uuid));
-                    }
-                });
+                self.entities
+                    .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                        if other == slot || !other.is_mob() {
+                            return;
+                        }
+                        let mob = self.entities.mob(other);
+                        let distance = distance_squared(mob.pos, pos);
+                        if intersects(&mob.bbox(), &area)
+                            && found.is_none_or(|(best, _)| distance < best)
+                            && let Some(uuid) = self.blamable(Living::Mob(other))
+                        {
+                            found = Some((distance, uuid));
+                        }
+                    });
                 found
             })
             .map_or(0, |(_, uuid)| uuid);

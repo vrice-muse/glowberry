@@ -292,16 +292,17 @@ impl Game {
             }
         }
         if limit.is_some() {
-            self.entities.visit_sections(&area, |other| {
-                if other != slot
-                    && other.pool() == CARTS
-                    && let Some(bounds) = self.entities.bounds(other)
-                    && intersects(&area, &bounds)
-                    && self.entities.root(slot) != self.entities.root(other)
-                {
-                    obstacles.push(bounds);
-                }
-            });
+            self.entities
+                .visit_sections_in(&area, crate::entity::CLASS_VEHICLES, |other| {
+                    if other != slot
+                        && other.pool() == CARTS
+                        && let Some(bounds) = self.entities.bounds(other)
+                        && intersects(&area, &bounds)
+                        && self.entities.root(slot) != self.entities.root(other)
+                    {
+                        obstacles.push(bounds);
+                    }
+                });
         }
         let cart = self.entities.cart_mut(slot);
         cart.age = cart.age.wrapping_add(1);
@@ -509,21 +510,25 @@ impl Game {
         let near = reach(0.2);
         let cart_contact = if improved { reach(1e-6) } else { near };
         let mut contacts = SmallVec::<[Slot; 4]>::new();
-        self.entities.visit_sections(&near, |other| {
-            let area = if other.is_mob() { &near } else { &cart_contact };
-            if other != slot
-                && (other.pool() == CARTS || other.is_mob())
-                && !self.entities.removed(other)
-                && (self.entities.parent(other).is_none()
-                    || other.pool() == CARTS && self.entities.cart(other).vehicle == id)
-                && self
-                    .entities
-                    .bounds(other)
-                    .is_some_and(|b| intersects(&b, area))
-            {
-                contacts.push(other);
-            }
-        });
+        self.entities.visit_sections_in(
+            &near,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_VEHICLES,
+            |other| {
+                let area = if other.is_mob() { &near } else { &cart_contact };
+                if other != slot
+                    && (other.pool() == CARTS || other.is_mob())
+                    && !self.entities.removed(other)
+                    && (self.entities.parent(other).is_none()
+                        || other.pool() == CARTS && self.entities.cart(other).vehicle == id)
+                    && self
+                        .entities
+                        .bounds(other)
+                        .is_some_and(|b| intersects(&b, area))
+                {
+                    contacts.push(other);
+                }
+            },
+        );
         for other in contacts {
             let other_pos = self.entities.identity(other).2;
             let cart = self.entities.cart(slot);

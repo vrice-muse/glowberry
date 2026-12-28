@@ -621,15 +621,16 @@ impl Game {
     /// Puts out the stands within four blocks of a water bottle's splash.
     pub(super) fn douse_stands(&mut self, area: &Aabb, from: [f64; 3]) {
         let mut burning = SmallVec::<[Slot; 4]>::new();
-        self.entities.visit_sections(area, |slot| {
-            if slot.pool() == STANDS {
-                let stand = self.entities.stand(slot);
-                let near = distance_squared(stand.pos, from) < 16.0;
-                if stand.fire > 0 && near && intersects(area, &stand.bounds()) {
-                    burning.push(slot);
+        self.entities
+            .visit_sections_in(area, crate::entity::CLASS_OTHER, |slot| {
+                if slot.pool() == STANDS {
+                    let stand = self.entities.stand(slot);
+                    let near = distance_squared(stand.pos, from) < 16.0;
+                    if stand.fire > 0 && near && intersects(area, &stand.bounds()) {
+                        burning.push(slot);
+                    }
                 }
-            }
-        });
+            });
         for slot in burning {
             let stand = self.entities.stand_mut(slot);
             stand.set_fire(0);
@@ -899,17 +900,18 @@ impl Game {
         }
         let (pos, bounds, id) = (stand.pos, stand.bounds(), stand.id);
         let mut carts = SmallVec::<[Slot; 4]>::new();
-        self.entities.visit_sections(&bounds, |other| {
-            if other.pool() == CARTS && !self.entities.removed(other) {
-                let cart = self.entities.cart(other);
-                if cart.kind == Kind::Rideable
-                    && cart.vehicle != id
-                    && intersects(&bounds, &cart.bounds())
-                {
-                    carts.push(other);
+        self.entities
+            .visit_sections_in(&bounds, crate::entity::CLASS_VEHICLES, |other| {
+                if other.pool() == CARTS && !self.entities.removed(other) {
+                    let cart = self.entities.cart(other);
+                    if cart.kind == Kind::Rideable
+                        && cart.vehicle != id
+                        && intersects(&bounds, &cart.bounds())
+                    {
+                        carts.push(other);
+                    }
                 }
-            }
-        });
+            });
         for other in carts {
             if !self.entities_may_push(slot, other) {
                 continue;

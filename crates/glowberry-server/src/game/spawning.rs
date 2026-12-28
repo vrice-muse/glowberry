@@ -987,7 +987,7 @@ impl SpawnWorld<'_> {
 
 pub(super) fn mob_obstructs(entities: &crate::entity::Entities, area: &Aabb) -> bool {
     let mut obstructed = false;
-    entities.visit_sections(area, |slot| {
+    entities.visit_sections_in(area, crate::entity::CLASS_MOBS, |slot| {
         if slot.is_mob() {
             let mob = entities.mob(slot);
             obstructed |= mob.health > 0.0 && intersects(area, &mob.bbox());

@@ -290,7 +290,7 @@ fn sitting_cat(entities: &Entities, above: BlockPos) -> bool {
         max: min.map(|v| v + 1.),
     };
     let mut found = false;
-    entities.visit_sections(&area, |slot| {
+    entities.visit_sections_in(&area, crate::entity::CLASS_MOBS, |slot| {
         if !found && slot.is_mob() {
             let mob = entities.mob(slot);
             found = mob.ty.hooks.companion() == Some(Companion::Cat)

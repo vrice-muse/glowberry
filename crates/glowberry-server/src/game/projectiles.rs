@@ -542,34 +542,38 @@ impl Game {
                 );
             }
         }
-        self.entities.visit_sections(&area, |slot| {
-            if Entities::is_mob(slot) {
-                let mob = self.entities.mob(slot);
-                if mob.health > 0.0
-                    && mob.death_ticks < 20
-                    && mob.ty.hooks.parts.is_none()
-                    && !(skip_owner && mob.id == owner_id)
+        self.entities.visit_sections_in(
+            &area,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_OTHER,
+            |slot| {
+                if Entities::is_mob(slot) {
+                    let mob = self.entities.mob(slot);
+                    if mob.health > 0.0
+                        && mob.death_ticks < 20
+                        && mob.ty.hooks.parts.is_none()
+                        && !(skip_owner && mob.id == owner_id)
+                    {
+                        consider(Target::Mob(slot, 0), mob.id, mob.pos, mob.bbox());
+                    }
+                } else if slot.pool() == crate::entity::CRYSTALS
+                    && let Some(bounds) = self.entities.bounds(slot)
                 {
-                    consider(Target::Mob(slot, 0), mob.id, mob.pos, mob.bbox());
+                    let crystal = self.entities.crystal(slot);
+                    consider(Target::Crystal(slot), crystal.id, crystal.pos, bounds);
+                } else if slot.pool() == crate::entity::STANDS
+                    && !self.entities.intangible(slot)
+                    && let Some(bounds) = self.entities.bounds(slot)
+                {
+                    let stand = self.entities.stand(slot);
+                    consider(Target::Stand(slot), stand.id, stand.pos, bounds);
+                } else if (slot.is_fixture() || self.entities.is_guided(slot))
+                    && let Some(bounds) = self.entities.bounds(slot)
+                {
+                    let (id, _, pos) = self.entities.identity(slot);
+                    consider(Target::Fixture(slot), id, pos, bounds);
                 }
-            } else if slot.pool() == crate::entity::CRYSTALS
-                && let Some(bounds) = self.entities.bounds(slot)
-            {
-                let crystal = self.entities.crystal(slot);
-                consider(Target::Crystal(slot), crystal.id, crystal.pos, bounds);
-            } else if slot.pool() == crate::entity::STANDS
-                && !self.entities.intangible(slot)
-                && let Some(bounds) = self.entities.bounds(slot)
-            {
-                let stand = self.entities.stand(slot);
-                consider(Target::Stand(slot), stand.id, stand.pos, bounds);
-            } else if (slot.is_fixture() || self.entities.is_guided(slot))
-                && let Some(bounds) = self.entities.bounds(slot)
-            {
-                let (id, _, pos) = self.entities.identity(slot);
-                consider(Target::Fixture(slot), id, pos, bounds);
-            }
-        });
+            },
+        );
         self.entities.visit_parts(&area, |slot, part, bounds| {
             let id = self.entities.mob(slot).id;
             if !(skip_owner && id == owner_id) {
@@ -968,21 +972,22 @@ impl Game {
             max: [b.max[0] + 1.0, b.max[1] + 0.5, b.max[2] + 1.0],
         };
         let mut reachable = SmallVec::<[Slot; 4]>::new();
-        self.entities.visit_sections(&area, |slot| {
-            if slot.pool() == ARROWS {
-                let arrow = self.entities.arrow(slot);
-                if !arrow.removed
-                    && (arrow.in_ground || arrow.kind.returning())
-                    && (!matches!(arrow.kind, Kind::Trident { .. })
-                        || arrow.owner == 0
-                        || arrow.owner == player.uuid.as_u128())
-                    && arrow.shake == 0
-                    && intersects(&area, &arrow.hitbox())
-                {
-                    reachable.push(slot);
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_ARROWS, |slot| {
+                if slot.pool() == ARROWS {
+                    let arrow = self.entities.arrow(slot);
+                    if !arrow.removed
+                        && (arrow.in_ground || arrow.kind.returning())
+                        && (!matches!(arrow.kind, Kind::Trident { .. })
+                            || arrow.owner == 0
+                            || arrow.owner == player.uuid.as_u128())
+                        && arrow.shake == 0
+                        && intersects(&area, &arrow.hitbox())
+                    {
+                        reachable.push(slot);
+                    }
                 }
-            }
-        });
+            });
         let collector = player.entity_id;
         for slot in reachable {
             let player = &mut self.players[index];

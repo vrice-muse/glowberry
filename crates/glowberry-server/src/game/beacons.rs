@@ -225,33 +225,34 @@ impl Game {
         if hunting {
             let region = area(pos, 8.0);
             let mut candidates = 0;
-            self.entities.visit_sections(&region, |slot| {
-                if !slot.is_mob() {
-                    return;
-                }
-                let mob = self.entities.mob(slot);
-                if mob.health <= 0.0 || !intersects(&region, &mob.bbox()) {
-                    return;
-                }
-                if let Some(uuid) = old {
-                    if mob.uuid.as_u128() == uuid && within(pos, mob.pos, 8) {
-                        victim = Some(slot);
+            self.entities
+                .visit_sections_in(&region, crate::entity::CLASS_MOBS, |slot| {
+                    if !slot.is_mob() {
+                        return;
                     }
-                } else if glowberry_data::spawns::category(mob.type_id)
-                    == Some(glowberry_data::spawns::Category::Monster)
-                    && wet(
-                        &self.world,
-                        mob.bbox(),
-                        mob.pos,
-                        mob.pos[1] + mob.dimensions()[2],
-                    )
-                {
-                    candidates += 1;
-                    if self.rng.below(candidates) == 0 {
-                        victim = Some(slot);
+                    let mob = self.entities.mob(slot);
+                    if mob.health <= 0.0 || !intersects(&region, &mob.bbox()) {
+                        return;
                     }
-                }
-            });
+                    if let Some(uuid) = old {
+                        if mob.uuid.as_u128() == uuid && within(pos, mob.pos, 8) {
+                            victim = Some(slot);
+                        }
+                    } else if glowberry_data::spawns::category(mob.type_id)
+                        == Some(glowberry_data::spawns::Category::Monster)
+                        && wet(
+                            &self.world,
+                            mob.bbox(),
+                            mob.pos,
+                            mob.pos[1] + mob.dimensions()[2],
+                        )
+                    {
+                        candidates += 1;
+                        if self.rng.below(candidates) == 0 {
+                            victim = Some(slot);
+                        }
+                    }
+                });
         }
         let target = victim.map(|slot| self.entities.mob(slot).uuid.as_u128());
         if let Some(slot) = victim {

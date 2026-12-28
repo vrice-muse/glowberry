@@ -807,16 +807,17 @@ impl Game {
                     max: bounds.max.map(|v| v + 2.),
                 };
                 let mut nearby = 0;
-                self.entities.visit_sections(&area, |slot| {
-                    if slot.is_mob() {
-                        let mob = self.entities.mob(slot);
-                        if mob.type_id.name() == "minecraft:slime"
-                            && crate::entity::intersects(&area, &mob.bbox())
-                        {
-                            nearby += 1;
+                self.entities
+                    .visit_sections_in(&area, crate::entity::CLASS_MOBS, |slot| {
+                        if slot.is_mob() {
+                            let mob = self.entities.mob(slot);
+                            if mob.type_id.name() == "minecraft:slime"
+                                && crate::entity::intersects(&area, &mob.bbox())
+                            {
+                                nearby += 1;
+                            }
                         }
-                    }
-                });
+                    });
                 count = count.min(limit - nearby);
             }
             for _ in 0..count {

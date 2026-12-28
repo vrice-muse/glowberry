@@ -32,13 +32,17 @@ impl Game {
         }
         let eye = player.actor().eye_position();
         let mut blocked = false;
-        self.entities.visit_sections(&bounds, |other| {
-            if let Some(b) = self.entities.bounds(other) {
-                blocked |= other.pool() == BOATS && intersects(&bounds, &b)
-                    || (other.is_mob() || matches!(other.pool(), BOATS | CARTS))
-                        && (0..3).all(|i| (b.min[i]..b.max[i]).contains(&eye[i]));
-            }
-        });
+        self.entities.visit_sections_in(
+            &bounds,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_VEHICLES,
+            |other| {
+                if let Some(b) = self.entities.bounds(other) {
+                    blocked |= other.pool() == BOATS && intersects(&bounds, &b)
+                        || (other.is_mob() || matches!(other.pool(), BOATS | CARTS))
+                            && (0..3).all(|i| (b.min[i]..b.max[i]).contains(&eye[i]));
+                }
+            },
+        );
         if blocked {
             return;
         }
@@ -201,17 +205,21 @@ impl Game {
                 obstacles.push(player.hitbox());
             }
         }
-        self.entities.visit_sections(&area, |other| {
-            if other != slot
-                && (other.is_mob() || matches!(other.pool(), BOATS | CARTS))
-                && !self.entities.removed(other)
-                && let Some(b) = self.entities.bounds(other)
-                && intersects(&area, &b)
-                && self.entities.root(other) != slot
-            {
-                obstacles.push(b);
-            }
-        });
+        self.entities.visit_sections_in(
+            &area,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_VEHICLES,
+            |other| {
+                if other != slot
+                    && (other.is_mob() || matches!(other.pool(), BOATS | CARTS))
+                    && !self.entities.removed(other)
+                    && let Some(b) = self.entities.bounds(other)
+                    && intersects(&area, &b)
+                    && self.entities.root(other) != slot
+                {
+                    obstacles.push(b);
+                }
+            },
+        );
         obstacles
     }
 
@@ -327,18 +335,22 @@ impl Game {
         area.min[1] += inset;
         area.max[1] -= inset;
         let mut contacts = SmallVec::<[Slot; 4]>::new();
-        self.entities.visit_sections(&area, |other| {
-            if slot != other
-                && (other.is_mob() || matches!(other.pool(), BOATS | CARTS))
-                && self.entities.parent(other).is_none()
-                && self
-                    .entities
-                    .bounds(other)
-                    .is_some_and(|b| intersects(&area, &b))
-            {
-                contacts.push(other);
-            }
-        });
+        self.entities.visit_sections_in(
+            &area,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_VEHICLES,
+            |other| {
+                if slot != other
+                    && (other.is_mob() || matches!(other.pool(), BOATS | CARTS))
+                    && self.entities.parent(other).is_none()
+                    && self
+                        .entities
+                        .bounds(other)
+                        .is_some_and(|b| intersects(&area, &b))
+                {
+                    contacts.push(other);
+                }
+            },
+        );
         for other in contacts {
             let boat = self.entities.boat(slot);
             if boarding

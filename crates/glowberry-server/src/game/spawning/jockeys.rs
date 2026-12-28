@@ -111,20 +111,21 @@ impl SpawnWorld<'_> {
                 area.max[i] += d;
             }
             let mut found = None;
-            self.entities.visit_sections(&area, |other| {
-                if !other.is_mob() || found.is_some() {
-                    return;
-                }
-                let chicken = self.entities.mob(other);
-                if chicken.type_id.name() == "minecraft:chicken"
-                    && chicken.health > 0.
-                    && chicken.vehicle == 0
-                    && self.entities.links.riders(chicken.id).next().is_none()
-                    && crate::entity::intersects(&area, &chicken.bbox())
-                {
-                    found = Some(other);
-                }
-            });
+            self.entities
+                .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                    if !other.is_mob() || found.is_some() {
+                        return;
+                    }
+                    let chicken = self.entities.mob(other);
+                    if chicken.type_id.name() == "minecraft:chicken"
+                        && chicken.health > 0.
+                        && chicken.vehicle == 0
+                        && self.entities.links.riders(chicken.id).next().is_none()
+                        && crate::entity::intersects(&area, &chicken.bbox())
+                    {
+                        found = Some(other);
+                    }
+                });
             if let Some(chicken) = found {
                 self.entities.mob_mut(chicken).state[4] = 1;
                 self.entities.mount(chicken, slot);

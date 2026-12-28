@@ -153,9 +153,10 @@ impl Game {
                 .iter()
                 .any(|p| p.game_mode != GameMode::Spectator && intersects(&area, &p.hitbox()));
             let mut dead = false;
-            self.entities.visit_sections(&area, |other| {
-                dead = dead || other.is_mob() && undead(self.entities.mob(other));
-            });
+            self.entities
+                .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                    dead = dead || other.is_mob() && undead(self.entities.mob(other));
+                });
             armadillo::set_knows(self.entities.mob_mut(slot), [players, dead]);
         }
         if !turn.is_multiple_of(CHECK) {
@@ -190,13 +191,14 @@ impl Game {
                     || attacker == Some(p.entity_id))
                 && intersects(&area, &p.hitbox())
         });
-        self.entities.visit_sections(&area, |other| {
-            if !scared && other.is_mob() {
-                let mob = self.entities.mob(other);
-                scared = (dead && undead(mob) || attacker == Some(mob.id) && mob.health > 0.)
-                    && intersects(&area, &mob.bbox());
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if !scared && other.is_mob() {
+                    let mob = self.entities.mob(other);
+                    scared = (dead && undead(mob) || attacker == Some(mob.id) && mob.health > 0.)
+                        && intersects(&area, &mob.bbox());
+                }
+            });
         scared
     }
 

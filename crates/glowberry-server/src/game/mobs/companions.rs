@@ -426,11 +426,12 @@ impl Game {
         }
         let range = mob.follow_range();
         let mut candidates = SmallVec::<[(f64, Slot); 4]>::new();
-        self.entities.visit_sections(
+        self.entities.visit_sections_in(
             &Aabb {
                 min: mob.pos.map(|x| x - range),
                 max: mob.pos.map(|x| x + range),
             },
+            crate::entity::CLASS_MOBS,
             |s| {
                 if s.is_mob() {
                     let prey = self.entities.mob(s);
@@ -458,11 +459,12 @@ impl Game {
     ) -> Option<Slot> {
         let mut best = None;
         let mut distance = range * range;
-        self.entities.visit_sections(
+        self.entities.visit_sections_in(
             &Aabb {
                 min: pos.map(|x| x - range),
                 max: pos.map(|x| x + range),
             },
+            crate::entity::CLASS_MOBS,
             |slot| {
                 if slot.is_mob() {
                     let mob = self.entities.mob(slot);
@@ -531,11 +533,12 @@ impl Game {
         let pos = victim.pos;
         let victim_owner = owner(victim);
         let mut pack_members = SmallVec::<[Slot; 4]>::new();
-        self.entities.visit_sections(
+        self.entities.visit_sections_in(
             &Aabb {
                 min: pos.map(|x| x - 16.),
                 max: pos.map(|x| x + 16.),
             },
+            crate::entity::CLASS_MOBS,
             |s| {
                 if s == slot || !s.is_mob() {
                     return;
@@ -568,11 +571,12 @@ impl Game {
         }
         let uuid = victim.uuid.as_u128();
         let mut mob_targets = SmallVec::<[Slot; 4]>::new();
-        self.entities.visit_sections(
+        self.entities.visit_sections_in(
             &Aabb {
                 min: pos.map(|x| x - 16.),
                 max: pos.map(|x| x + 16.),
             },
+            crate::entity::CLASS_MOBS,
             |s| {
                 if !s.is_mob() {
                     return;
@@ -796,11 +800,12 @@ impl Game {
     fn imitation(&mut self, pos: [f64; 3]) -> Option<&'static str> {
         let mut selected = None;
         let mut count = 0;
-        self.entities.visit_sections(
+        self.entities.visit_sections_in(
             &Aabb {
                 min: pos.map(|v| v - 20.),
                 max: pos.map(|v| v + 20.),
             },
+            crate::entity::CLASS_MOBS,
             |slot| {
                 if !slot.is_mob() {
                     return;

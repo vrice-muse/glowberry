@@ -157,19 +157,20 @@ impl Game {
             max: [x + 1.0 + radius, y + 11.0, z + 1.0 + radius],
         };
         let mut neighbours = SmallVec::<[Slot; 8]>::new();
-        self.entities.visit_sections(&bounds, |slot| {
-            if slot != source && slot.is_mob() {
-                let neighbour = self.entities.mob(slot);
-                if neighbour.type_id.name() == ZOMBIFIED
-                    && !neighbour.no_ai
-                    && neighbour.health > 0.0
-                    && !self.neutral_mate_busy(neighbour)
-                    && intersects(&bounds, &neighbour.bbox())
-                {
-                    neighbours.push(slot);
+        self.entities
+            .visit_sections_in(&bounds, crate::entity::CLASS_MOBS, |slot| {
+                if slot != source && slot.is_mob() {
+                    let neighbour = self.entities.mob(slot);
+                    if neighbour.type_id.name() == ZOMBIFIED
+                        && !neighbour.no_ai
+                        && neighbour.health > 0.0
+                        && !self.neutral_mate_busy(neighbour)
+                        && intersects(&bounds, &neighbour.bbox())
+                    {
+                        neighbours.push(slot);
+                    }
                 }
-            }
-        });
+            });
         for slot in neighbours {
             self.alert_neutral_mate(slot, player);
         }
@@ -593,23 +594,25 @@ impl Game {
         let eye = player.actor().eye_position();
         let uuid = player.uuid.as_u128();
         let mut nearby = SmallVec::<[Slot; 8]>::new();
-        self.entities.visit_sections(&area, |slot| {
-            if !slot.is_mob() {
-                return;
-            }
-            let mob = self.entities.mob(slot);
-            if mob.type_id.name() == PIGLIN
-                && mob.goal_target == 0
-                && !flees(mob)
-                && mob.health > 0.0
-                && !mob.no_ai
-                && memory(mob, ADMIRES).is_none()
-                && intersects(&area, &mob.bbox())
-                && (!needs_sight || !Ray::between(mob_eye(mob), eye).hits_collision(&self.world))
-            {
-                nearby.push(slot);
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |slot| {
+                if !slot.is_mob() {
+                    return;
+                }
+                let mob = self.entities.mob(slot);
+                if mob.type_id.name() == PIGLIN
+                    && mob.goal_target == 0
+                    && !flees(mob)
+                    && mob.health > 0.0
+                    && !mob.no_ai
+                    && memory(mob, ADMIRES).is_none()
+                    && intersects(&area, &mob.bbox())
+                    && (!needs_sight
+                        || !Ray::between(mob_eye(mob), eye).hits_collision(&self.world))
+                {
+                    nearby.push(slot);
+                }
+            });
         let id = player.entity_id;
         for slot in nearby {
             let mob = self.entities.mob_mut(slot);
@@ -709,24 +712,25 @@ impl Game {
         };
         let mut nearest = None;
         let mut best = 81.0;
-        self.entities.visit_sections(&area, |item_slot| {
-            if item_slot.pool() != ITEMS {
-                return;
-            }
-            let item = self.entities.item(item_slot);
-            let d = distance_squared(mob.pos, item.pos);
-            if d < best
-                && !item.removed
-                && item.pickup_delay != NEVER_PICK_UP
-                && (sees_far || item.pickup_delay == 0 && intersects(&grasp, &item.bbox()))
-                && item_has_tag(item.stack.item(), tags::item::PIGLIN_LOVED)
-                && !Ray::between(origin, [item.pos[0], item.pos[1] + 0.125, item.pos[2]])
-                    .hits_collision(&self.world)
-            {
-                nearest = Some(item_slot);
-                best = d;
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_ITEMS, |item_slot| {
+                if item_slot.pool() != ITEMS {
+                    return;
+                }
+                let item = self.entities.item(item_slot);
+                let d = distance_squared(mob.pos, item.pos);
+                if d < best
+                    && !item.removed
+                    && item.pickup_delay != NEVER_PICK_UP
+                    && (sees_far || item.pickup_delay == 0 && intersects(&grasp, &item.bbox()))
+                    && item_has_tag(item.stack.item(), tags::item::PIGLIN_LOVED)
+                    && !Ray::between(origin, [item.pos[0], item.pos[1] + 0.125, item.pos[2]])
+                        .hits_collision(&self.world)
+                {
+                    nearest = Some(item_slot);
+                    best = d;
+                }
+            });
         let Some(item_slot) = nearest else {
             let mob = self.entities.mob_mut(slot);
             // It only finds out that its gold has gone on its next look.

@@ -93,18 +93,19 @@ impl Game {
             max: mob.pos.map(|at| at + reach),
         };
         let mut band = Band::new();
-        self.entities.visit_sections(&area, |other| {
-            if !Entities::is_mob(other) || other == slot {
-                return;
-            }
-            let there = self.entities.mob(other);
-            if wanted(there)
-                && there.health > 0.
-                && distance_squared(mob.pos, there.pos) <= reach * reach
-            {
-                band.push(other);
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if !Entities::is_mob(other) || other == slot {
+                    return;
+                }
+                let there = self.entities.mob(other);
+                if wanted(there)
+                    && there.health > 0.
+                    && distance_squared(mob.pos, there.pos) <= reach * reach
+                {
+                    band.push(other);
+                }
+            });
         band
     }
 

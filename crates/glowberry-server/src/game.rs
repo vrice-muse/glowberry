@@ -3805,10 +3805,14 @@ fn obstacles(players: &[Player], entities: &Entities, pos: BlockPos) -> Vec<Aabb
         .filter(|player| player.game_mode != GameMode::Spectator)
         .map(Player::hitbox)
         .collect();
-    entities.visit_sections(&near, |slot| {
-        let bounds = entities.blocks_building(slot);
-        boxes.extend(bounds.filter(|bounds| crate::entity::intersects(bounds, &near)));
-    });
+    entities.visit_sections_in(
+        &near,
+        crate::entity::CLASS_MOBS | crate::entity::CLASS_VEHICLES | crate::entity::CLASS_OTHER,
+        |slot| {
+            let bounds = entities.blocks_building(slot);
+            boxes.extend(bounds.filter(|bounds| crate::entity::intersects(bounds, &near)));
+        },
+    );
     boxes
 }
 

@@ -98,22 +98,23 @@ impl EntityView for Present<'_> {
         let mut signal = None;
         let mut container = false;
         let mut command = false;
-        self.entities.visit_sections(area, |slot| {
-            if slot.pool() != crate::entity::CARTS || command {
-                return;
-            }
-            let cart = self.entities.cart(slot);
-            if cart.removed || !intersects(area, &cart.bounds()) {
-                return;
-            }
-            command = cart.kind == crate::entity::cart::Kind::Command;
-            if command || (!container && cart.kind.storage().is_some()) {
-                signal = Some(cart.signal());
-                container = true;
-            } else {
-                signal.get_or_insert(0);
-            }
-        });
+        self.entities
+            .visit_sections_in(area, crate::entity::CLASS_VEHICLES, |slot| {
+                if slot.pool() != crate::entity::CARTS || command {
+                    return;
+                }
+                let cart = self.entities.cart(slot);
+                if cart.removed || !intersects(area, &cart.bounds()) {
+                    return;
+                }
+                command = cart.kind == crate::entity::cart::Kind::Command;
+                if command || (!container && cart.kind.storage().is_some()) {
+                    signal = Some(cart.signal());
+                    container = true;
+                } else {
+                    signal.get_or_insert(0);
+                }
+            });
         signal
     }
 

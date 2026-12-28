@@ -137,21 +137,22 @@ impl Game {
             max: [x + radius, y + 6.0, z + radius],
         };
         let mut nearby = SmallVec::<[Slot; 8]>::new();
-        self.entities.visit_sections(&bounds, |slot| {
-            if Some(slot) != source && slot.is_mob() {
-                let mob = self.entities.mob(slot);
-                if mob.type_id.name() == bee::NAME
-                    && intersects(&bounds, &mob.bbox())
-                    && if source.is_some() {
-                        !self.neutral_mate_busy(mob)
-                    } else {
-                        anger(mob).is_none()
+        self.entities
+            .visit_sections_in(&bounds, crate::entity::CLASS_MOBS, |slot| {
+                if Some(slot) != source && slot.is_mob() {
+                    let mob = self.entities.mob(slot);
+                    if mob.type_id.name() == bee::NAME
+                        && intersects(&bounds, &mob.bbox())
+                        && if source.is_some() {
+                            !self.neutral_mate_busy(mob)
+                        } else {
+                            anger(mob).is_none()
+                        }
+                    {
+                        nearby.push(slot);
                     }
-                {
-                    nearby.push(slot);
                 }
-            }
-        });
+            });
         nearby
     }
 
@@ -230,24 +231,26 @@ impl Game {
         let mob = self.entities.mob(slot);
         let mut velocity = mob.vel;
         let bounds = mob.bbox();
-        self.entities.visit_sections(&bounds, |other| {
-            if other == slot || !other.is_mob() {
-                return;
-            }
-            let neighbour = self.entities.mob(other);
-            if neighbour.type_id != mob.type_id || !intersects(&bounds, &neighbour.bbox()) {
-                return;
-            }
-            let dx = mob.pos[0] - neighbour.pos[0];
-            let dz = mob.pos[2] - neighbour.pos[2];
-            let distance = dx.abs().max(dz.abs());
-            if distance >= 0.01 {
-                let overlap = (mob.dimensions()[0] + neighbour.dimensions()[0]) * 0.5 - distance;
-                let push = 0.2 * overlap;
-                velocity[0] += dx * push;
-                velocity[2] += dz * push;
-            }
-        });
+        self.entities
+            .visit_sections_in(&bounds, crate::entity::CLASS_MOBS, |other| {
+                if other == slot || !other.is_mob() {
+                    return;
+                }
+                let neighbour = self.entities.mob(other);
+                if neighbour.type_id != mob.type_id || !intersects(&bounds, &neighbour.bbox()) {
+                    return;
+                }
+                let dx = mob.pos[0] - neighbour.pos[0];
+                let dz = mob.pos[2] - neighbour.pos[2];
+                let distance = dx.abs().max(dz.abs());
+                if distance >= 0.01 {
+                    let overlap =
+                        (mob.dimensions()[0] + neighbour.dimensions()[0]) * 0.5 - distance;
+                    let push = 0.2 * overlap;
+                    velocity[0] += dx * push;
+                    velocity[2] += dz * push;
+                }
+            });
         self.entities.mob_mut(slot).vel = velocity;
     }
 

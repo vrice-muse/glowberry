@@ -23,25 +23,27 @@ impl Game {
         };
         let mut villagers = SmallVec::<[Slot; 8]>::new();
         let mut raiders = Vec::new();
-        self.entities.visit_sections(&area, |slot| {
-            if !slot.is_mob() {
-                return;
-            }
-            let mob = self.entities.mob(slot);
-            if mob.health <= 0. {
-                return;
-            }
-            if tags::entity_type::RAIDERS.contains(mob.type_id.0) && intersects(&area, &mob.bbox())
-            {
-                raiders.push(mob.id);
-            } else if mob.villager().is_some()
-                && !mob.no_ai
-                && distance_squared(origin, mob.pos) < 32. * 32.
-                && self.world.raids.near(block_at(mob.pos), RANGE).is_none()
-            {
-                villagers.push(slot);
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |slot| {
+                if !slot.is_mob() {
+                    return;
+                }
+                let mob = self.entities.mob(slot);
+                if mob.health <= 0. {
+                    return;
+                }
+                if tags::entity_type::RAIDERS.contains(mob.type_id.0)
+                    && intersects(&area, &mob.bbox())
+                {
+                    raiders.push(mob.id);
+                } else if mob.villager().is_some()
+                    && !mob.no_ai
+                    && distance_squared(origin, mob.pos) < 32. * 32.
+                    && self.world.raids.near(block_at(mob.pos), RANGE).is_none()
+                {
+                    villagers.push(slot);
+                }
+            });
         self.alert_villagers(&villagers);
         let bells = &mut self.world.raids.bells;
         if let Some(bell) = bells.iter_mut().find(|b| b.pos == pos) {

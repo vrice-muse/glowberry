@@ -230,13 +230,14 @@ impl Game {
             max: std::array::from_fn(|i| bounds.max[i] + CUB[i]),
         };
         let mut cub = false;
-        self.entities.visit_sections(&area, |other| {
-            cub = cub
-                || other.pool() == slot.pool() && {
-                    let other = self.entities.mob(other);
-                    other.age < 0 && intersects(&area, &other.bbox())
-                };
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                cub = cub
+                    || other.pool() == slot.pool() && {
+                        let other = self.entities.mob(other);
+                        other.age < 0 && intersects(&area, &other.bbox())
+                    };
+            });
         cub.then_some(Living::Player(index))
     }
 

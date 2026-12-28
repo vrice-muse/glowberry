@@ -57,19 +57,23 @@ impl Game {
             return true;
         }
         let mut candidates = smallvec::SmallVec::<[Slot; 4]>::new();
-        self.entities.visit_sections(&area, |slot| {
-            if slot.is_mob() {
-                let mob = self.entities.mob(slot);
-                if mob.health > 0. && intersects(&area, &mob.bbox()) {
+        self.entities.visit_sections_in(
+            &area,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_OTHER,
+            |slot| {
+                if slot.is_mob() {
+                    let mob = self.entities.mob(slot);
+                    if mob.health > 0. && intersects(&area, &mob.bbox()) {
+                        candidates.push(slot);
+                    }
+                } else if matches!(target, Target::Equip)
+                    && slot.pool() == STANDS
+                    && intersects(&area, &self.entities.stand(slot).bounds())
+                {
                     candidates.push(slot);
                 }
-            } else if matches!(target, Target::Equip)
-                && slot.pool() == STANDS
-                && intersects(&area, &self.entities.stand(slot).bounds())
-            {
-                candidates.push(slot);
-            }
-        });
+            },
+        );
         for slot in candidates {
             if slot.pool() == STANDS {
                 if let Some(to) = self.stand_takes(slot, stack) {

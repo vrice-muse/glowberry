@@ -197,16 +197,17 @@ impl Game {
             max: std::array::from_fn(|i| bounds.max[i] + reach[i]),
         };
         let mut kin = SmallVec::new();
-        self.entities.visit_sections(&area, |other| {
-            if other.pool() != slot.pool() || other == slot {
-                return;
-            }
-            let friend = self.entities.mob(other);
-            let free = friend.health > 0. && !friend.no_ai && prey(friend) == 0;
-            if free && accept(friend) && crate::entity::intersects(&area, &friend.bbox()) {
-                kin.push(other);
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if other.pool() != slot.pool() || other == slot {
+                    return;
+                }
+                let friend = self.entities.mob(other);
+                let free = friend.health > 0. && !friend.no_ai && prey(friend) == 0;
+                if free && accept(friend) && crate::entity::intersects(&area, &friend.bbox()) {
+                    kin.push(other);
+                }
+            });
         kin
     }
 }

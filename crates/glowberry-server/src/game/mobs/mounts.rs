@@ -401,27 +401,28 @@ impl Game {
                 area.min[i] -= r;
                 area.max[i] += r;
             }
-            self.entities.visit_sections(&area, |s| {
-                if s == slot || !s.is_mob() || self.caravan_depth(s).is_none_or(|d| d >= 7) {
-                    return;
-                }
-                let other = self.entities.mob(s);
-                let d = distance_squared(mob.pos, other.pos);
-                if d < 4.
-                    || d >= nearest
-                    || self
-                        .nearby_companion(other.pos, 26., |tail| {
-                            tail.ty.hooks.mount.is_some_and(Kind::llama)
-                                && tail.state[2] == 0
-                                && tail.goal_target == other.id
-                        })
-                        .is_some()
-                {
-                    return;
-                }
-                nearest = d;
-                head = Some(s);
-            });
+            self.entities
+                .visit_sections_in(&area, crate::entity::CLASS_MOBS, |s| {
+                    if s == slot || !s.is_mob() || self.caravan_depth(s).is_none_or(|d| d >= 7) {
+                        return;
+                    }
+                    let other = self.entities.mob(s);
+                    let d = distance_squared(mob.pos, other.pos);
+                    if d < 4.
+                        || d >= nearest
+                        || self
+                            .nearby_companion(other.pos, 26., |tail| {
+                                tail.ty.hooks.mount.is_some_and(Kind::llama)
+                                    && tail.state[2] == 0
+                                    && tail.goal_target == other.id
+                            })
+                            .is_some()
+                    {
+                        return;
+                    }
+                    nearest = d;
+                    head = Some(s);
+                });
         }
         let Some(head) = head else {
             self.entities.mob_mut(slot).goal_target = 0;

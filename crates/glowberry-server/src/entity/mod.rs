@@ -4,7 +4,10 @@
 //! with slots reused through a free list, entities tick in the order they
 //! joined the level (a level-wide list, not pool by pool), area lookups go
 //! section by section with each section in insertion order, and network ids
-//! are handed out once and never reused.
+//! are handed out once and never reused. A section files its entities by
+//! class (see `CLASS_MOBS` and friends), so a lookup that only wants mobs
+//! never walks a section full of snowballs; filing stamps keep the merged
+//! order exactly the insertion order.
 
 pub mod arrow;
 pub mod attributes;
@@ -196,6 +199,90 @@ pub const PROPS: usize = STANDS + 1;
 pub const CUSHIONS: usize = PROPS + 1;
 pub const FIRST_MOB: usize = CUSHIONS + 1;
 
+/// The classes a section files entities under, as a mask for
+/// `visit_sections_in`. A lookup names every class its filter can keep;
+/// classes it leaves out are never walked, so a thousand snowballs in one
+/// section cost a mob lookup nothing. `CLASS_OTHER` is everything with no
+/// class of its own: fireballs, falling blocks, TNT, clouds, crystals, frames,
+/// paintings, fangs, ominous items, stands, props and cushions.
+pub const CLASS_ITEMS: u8 = 1 << 0;
+pub const CLASS_ORBS: u8 = 1 << 1;
+pub const CLASS_ARROWS: u8 = 1 << 2;
+/// Thrown items, eyes and bobbers. Fireballs file under `CLASS_OTHER`
+/// with the other things a shot can hit, so a thrown item's own lookup
+/// never walks the rest of a snowball farm.
+#[allow(dead_code)]
+pub const CLASS_BALLS: u8 = 1 << 3;
+pub const CLASS_VEHICLES: u8 = 1 << 4;
+pub const CLASS_OTHER: u8 = 1 << 5;
+pub const CLASS_MOBS: u8 = 1 << 6;
+pub const CLASS_ALL: u8 = (1 << 7) - 1;
+
+const CLASSES: usize = 7;
+
+/// The mask bit of the class a pool files under.
+pub fn class_bit(pool: usize) -> u8 {
+    1 << class_of(pool)
+}
+
+fn class_of(pool: usize) -> usize {
+    match pool {
+        ITEMS => 0,
+        ORBS => 1,
+        ARROWS => 2,
+        EYES | ICE_BALLS..=BOBBERS => 3,
+        BOATS | CARTS => 4,
+        _ if pool >= FIRST_MOB => 6,
+        _ => 5,
+    }
+}
+
+/// One 16 block cube's entities, filed by class. Each entry carries the
+/// stamp of its filing, so merging the class lists by stamp reproduces
+/// the section's insertion order exactly, and visiting one class visits
+/// the subsequence an unfiltered visit would have kept.
+#[derive(Default)]
+struct Section {
+    lists: [Vec<(Slot, u32)>; CLASSES],
+}
+
+impl Section {
+    fn is_empty(&self) -> bool {
+        self.lists.iter().all(Vec::is_empty)
+    }
+
+    fn visit(&self, classes: u8, visit: &mut impl FnMut(Slot)) {
+        let mut chosen = [0usize; CLASSES];
+        let mut count = 0;
+        for class in 0..CLASSES {
+            if classes & (1 << class) != 0 && !self.lists[class].is_empty() {
+                chosen[count] = class;
+                count += 1;
+            }
+        }
+        if count == 1 {
+            self.lists[chosen[0]]
+                .iter()
+                .for_each(|&(slot, _)| visit(slot));
+            return;
+        }
+        let mut heads = [0usize; CLASSES];
+        loop {
+            let mut next: Option<(u32, usize)> = None;
+            for &class in &chosen[..count] {
+                if let Some(&(_, stamp)) = self.lists[class].get(heads[class])
+                    && next.is_none_or(|(best, _)| stamp < best)
+                {
+                    next = Some((stamp, class));
+                }
+            }
+            let Some((_, class)) = next else { return };
+            visit(self.lists[class][heads[class]].0);
+            heads[class] += 1;
+        }
+    }
+}
+
 /// Where viewers last saw an entity that only commands move.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shown {
@@ -351,7 +438,9 @@ pub struct Entities {
     pass: Option<Pass>,
     /// Slots to free once the pass is over. Whoever has one can still look.
     gone: Vec<Slot>,
-    sections: HashMap<SectionKey, Vec<Slot>>,
+    sections: HashMap<SectionKey, Section>,
+    /// Stamp for the next section filing; see `Section`.
+    filed: u32,
     by_id: HashMap<i32, Slot, BuildHasherDefault<ChunkHasher>>,
 }
 
@@ -587,7 +676,7 @@ impl Entities {
             max: corner.map(|v| v + 1.0),
         };
         let (mut signal, mut found) = (0, 0);
-        self.visit_sections(&cell, |slot| {
+        self.visit_sections_in(&cell, CLASS_OTHER, |slot| {
             if slot.pool() == FRAMES {
                 let frame = self.frame(slot);
                 if !frame.removed && frame.anchor == at && frame.face == face {
@@ -893,9 +982,41 @@ impl Entities {
 
     fn insert(&mut self, slot: Slot, id: i32, pos: [f64; 3]) -> Slot {
         self.order.push(slot);
-        self.sections.entry(section_of(pos)).or_default().push(slot);
+        self.file_in(slot, section_of(pos));
         self.by_id.insert(id, slot);
         slot
+    }
+
+    fn file_in(&mut self, slot: Slot, key: SectionKey) {
+        if self.filed == u32::MAX {
+            self.renumber_sections();
+        }
+        let stamp = self.filed;
+        self.filed += 1;
+        self.sections.entry(key).or_default().lists[class_of(slot.pool())].push((slot, stamp));
+    }
+
+    /// Stamps run out after four billion filings. Renumber every section
+    /// in its current merged order and start again; the order a visit
+    /// sees does not change.
+    fn renumber_sections(&mut self) {
+        let mut stamp = 0;
+        for section in self.sections.values_mut() {
+            let mut merged: Vec<(u32, usize, usize)> = Vec::new();
+            for (class, list) in section.lists.iter().enumerate() {
+                merged.extend(
+                    list.iter()
+                        .enumerate()
+                        .map(|(index, &(_, at))| (at, class, index)),
+                );
+            }
+            merged.sort_unstable();
+            for (_, class, index) in merged {
+                section.lists[class][index].1 = stamp;
+                stamp += 1;
+            }
+        }
+        self.filed = stamp;
     }
 
     pub(crate) fn snapshot_single(&self, slot: Slot) -> Option<StoredEntity> {
@@ -1108,7 +1229,12 @@ impl Entities {
     /// are too light to count.
     pub fn count_in(&self, area: &Aabb, felt: Felt) -> u32 {
         let mut count = 0;
-        self.visit_sections(area, |slot| {
+        let classes = match felt {
+            Felt::Anything => CLASS_ALL,
+            Felt::Living => CLASS_MOBS | CLASS_OTHER,
+            Felt::Arrows => CLASS_ARROWS,
+        };
+        self.visit_sections_in(area, classes, |slot| {
             let counts = match felt {
                 Felt::Anything => true,
                 Felt::Living => slot.is_mob() || slot.pool() == STANDS,
@@ -1478,7 +1604,7 @@ impl Entities {
         let (from, to) = (section_of(from), section_of(to));
         if from != to {
             unfile(&mut self.sections, from, slot);
-            self.sections.entry(to).or_default().push(slot);
+            self.file_in(slot, to);
         }
     }
 
@@ -1911,7 +2037,7 @@ impl Entities {
         hi: [i64; 3],
         mut visit: impl FnMut(Slot),
     ) {
-        self.visit_section_box(lo, hi, |slot| {
+        self.visit_section_box(lo, hi, CLASS_ITEMS, |slot| {
             if slot.pool() == ITEMS {
                 let item = self.item(slot);
                 if !item.removed && intersects(area, &item.bbox()) {
@@ -1929,19 +2055,21 @@ impl Entities {
     /// Every section a selector's box covers that has anything in it. Each comes
     /// with its place in vanilla's order, its chunk and its entities in order of
     /// arrival.
-    pub fn sections_near(&self, area: &Aabb) -> Vec<(SectionRank, ChunkPos, &[Slot])> {
+    pub fn sections_near(&self, area: &Aabb) -> Vec<(SectionRank, ChunkPos, Vec<Slot>)> {
         let window = Window::around(area);
         let covered: f64 = (0..3)
             .map(|axis| (window.hi[axis] - window.lo[axis] + 1) as f64)
             .product();
-        let filed = |section: [i64; 3], slots| {
+        let filed = |section: [i64; 3], slots: &Section| {
             let [x, z] = [section[0] as i32, section[2] as i32];
-            (rank(section), ChunkPos { x, z }, slots)
+            let mut ordered = Vec::new();
+            slots.visit(CLASS_ALL, &mut |slot| ordered.push(slot));
+            (rank(section), ChunkPos { x, z }, ordered)
         };
         if covered > self.sections.len() as f64 {
             let all = self.sections.iter();
             return all
-                .map(|(&key, slots)| (section_at(key), &slots[..]))
+                .map(|(&key, slots)| (section_at(key), slots))
                 .filter(|&(section, _)| window.covers(section))
                 .map(|(section, slots)| filed(section, slots))
                 .collect();
@@ -1951,7 +2079,7 @@ impl Entities {
             for z in window.lo[2]..=window.hi[2] {
                 for y in window.lo[1]..=window.hi[1] {
                     if let Some(slots) = self.sections.get(&section_key([x, y, z])) {
-                        found.push(filed([x, y, z], &slots[..]));
+                        found.push(filed([x, y, z], slots));
                     }
                 }
             }
@@ -1960,15 +2088,29 @@ impl Entities {
     }
 
     pub fn visit_sections(&self, area: &Aabb, visit: impl FnMut(Slot)) {
+        self.visit_sections_in(area, CLASS_ALL, visit);
+    }
+
+    /// Like `visit_sections`, but only the classes in the mask are
+    /// walked. The caller names every class its filter can keep; the
+    /// slots visited, and their order, are the subsequence the
+    /// unfiltered visit would have kept.
+    pub fn visit_sections_in(&self, area: &Aabb, classes: u8, visit: impl FnMut(Slot)) {
         let lo = std::array::from_fn::<_, 3, _>(|axis| {
             let padding = if axis == 1 { 4.0 } else { 2.0 };
             ((area.min[axis] - padding).floor() as i64) >> 4
         });
         let hi = area.max.map(|v| ((v + 2.0).floor() as i64) >> 4);
-        self.visit_section_box(lo, hi, visit);
+        self.visit_section_box(lo, hi, classes, visit);
     }
 
-    fn visit_section_box(&self, lo: [i64; 3], hi: [i64; 3], mut visit: impl FnMut(Slot)) {
+    fn visit_section_box(
+        &self,
+        lo: [i64; 3],
+        hi: [i64; 3],
+        classes: u8,
+        mut visit: impl FnMut(Slot),
+    ) {
         let covered: f64 = (0..3)
             .map(|axis| (hi[axis] - lo[axis] + 1) as f64)
             .product();
@@ -1981,11 +2123,9 @@ impl Entities {
                 .filter(|(at, _)| (0..3).all(|axis| (lo[axis]..=hi[axis]).contains(&at[axis])))
                 .collect();
             filed.sort_unstable_by_key(|&([x, y, z], _)| [x, z, y]);
-            filed
-                .into_iter()
-                .flat_map(|(_, slots)| slots)
-                .copied()
-                .for_each(visit);
+            for (_, slots) in filed {
+                slots.visit(classes, &mut visit);
+            }
             return;
         }
         for x in lo[0]..=hi[0] {
@@ -1993,7 +2133,7 @@ impl Entities {
                 for y in lo[1]..=hi[1] {
                     let key = section_key([x, y, z]);
                     if let Some(slots) = self.sections.get(&key) {
-                        slots.iter().copied().for_each(&mut visit);
+                        slots.visit(classes, &mut visit);
                     }
                 }
             }
@@ -2091,10 +2231,13 @@ pub fn intersects(a: &Aabb, b: &Aabb) -> bool {
     (0..3).all(|i| a.min[i] < b.max[i] && b.min[i] < a.max[i])
 }
 
-fn unfile(sections: &mut HashMap<SectionKey, Vec<Slot>>, key: SectionKey, slot: Slot) {
-    if let Some(slots) = sections.get_mut(&key) {
-        slots.retain(|&s| s != slot);
-        if slots.is_empty() {
+fn unfile(sections: &mut HashMap<SectionKey, Section>, key: SectionKey, slot: Slot) {
+    if let Some(section) = sections.get_mut(&key) {
+        let list = &mut section.lists[class_of(slot.pool())];
+        if let Some(at) = list.iter().position(|&(s, _)| s == slot) {
+            list.remove(at);
+        }
+        if section.is_empty() {
             sections.remove(&key);
         }
     }
@@ -2146,7 +2289,9 @@ mod tests {
         }
         let visited = |lo, hi| {
             let mut ids = Vec::new();
-            entities.visit_section_box(lo, hi, |slot| ids.push(entities.identity(slot).0));
+            entities.visit_section_box(lo, hi, CLASS_ALL, |slot| {
+                ids.push(entities.identity(slot).0)
+            });
             ids
         };
         let narrow: Vec<_> = (-2..=2)
@@ -2227,14 +2372,14 @@ mod tests {
     fn snowball(id: i32, pos: [f64; 3]) -> Fireball {
         let mut ball = Fireball::new(id as u128, pos, [1.0, 0.0, 0.0]);
         ball.id = id;
-        ball.thrown = Some(projectile::Thrown::Snow);
+        ball.throw(projectile::Thrown::Snow);
         ball
     }
 
     /// Section visits keep filing order across classes, and a class
     /// filter visits exactly the subsequence the unfiltered visit would
     /// have kept. Refiling into a section files at the end of it.
-    #[cfg(any())]
+    #[test]
     fn section_visits_keep_filing_order() {
         let mut rng = Rng::seeded(7);
         let mut entities = Entities::default();
@@ -2302,7 +2447,7 @@ mod tests {
         let start = std::time::Instant::now();
         let mut visited = 0usize;
         for _ in 0..1000 {
-            entities.visit_sections(&area, |slot| {
+            entities.visit_sections_in(&area, CLASS_MOBS, |slot| {
                 visited += usize::from(slot.is_mob());
             });
         }

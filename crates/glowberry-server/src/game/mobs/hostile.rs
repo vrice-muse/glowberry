@@ -767,7 +767,7 @@ fn nearest_prey(entities: &Entities, mob: &Mob, range: f64) -> Option<Slot> {
     };
     let mut nearest = None;
     let mut best = range * range;
-    entities.visit_sections(&area, |slot| {
+    entities.visit_sections_in(&area, crate::entity::CLASS_MOBS, |slot| {
         if !Entities::is_mob(slot) {
             return;
         }

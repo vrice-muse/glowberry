@@ -133,25 +133,26 @@ impl Game {
         let mut loose = [None; 7];
         let mut count = 0;
         let area = expanded(mob.bbox(), 8.0);
-        self.entities.visit_sections(&area, |other| {
-            if slot == other || slot.pool() != other.pool() {
-                return;
-            }
-            let fish = self.entities.mob(other);
-            if fish.health <= 0.0 || !intersects(&area, &fish.bbox()) {
-                return;
-            }
-            if fish.goal_target == mob.id {
-                followers += 1;
-            } else if fish.goal_target == 0
-                && count < loose.len()
-                && fish.id > mob.id
-                && !fish.no_ai
-            {
-                loose[count] = Some(other);
-                count += 1;
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if slot == other || slot.pool() != other.pool() {
+                    return;
+                }
+                let fish = self.entities.mob(other);
+                if fish.health <= 0.0 || !intersects(&area, &fish.bbox()) {
+                    return;
+                }
+                if fish.goal_target == mob.id {
+                    followers += 1;
+                } else if fish.goal_target == 0
+                    && count < loose.len()
+                    && fish.id > mob.id
+                    && !fish.no_ai
+                {
+                    loose[count] = Some(other);
+                    count += 1;
+                }
+            });
         let id = mob.id;
         let vacant = usize::from(size.saturating_sub(1)).saturating_sub(followers);
         for fish in loose.into_iter().flatten().take(vacant) {
@@ -167,15 +168,16 @@ impl Game {
             .players
             .iter()
             .any(|p| hostile::attackable(p) && intersects(&area, &p.hitbox()));
-        self.entities.visit_sections(&area, |other| {
-            if threat || other == slot || !other.is_mob() {
-                return;
-            }
-            let other = self.entities.mob(other);
-            threat = other.health > 0.0
-                && !tags::entity_type::NOT_SCARY_FOR_PUFFERFISH.contains(other.type_id.0)
-                && intersects(&area, &other.bbox());
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if threat || other == slot || !other.is_mob() {
+                    return;
+                }
+                let other = self.entities.mob(other);
+                threat = other.health > 0.0
+                    && !tags::entity_type::NOT_SCARY_FOR_PUFFERFISH.contains(other.type_id.0)
+                    && intersects(&area, &other.bbox());
+            });
         let mob = self.entities.mob_mut(slot);
         let previous = mob.state[1];
         let [_, stage, rising, falling, _] = &mut mob.state;
@@ -219,18 +221,19 @@ impl Game {
         let (pos, silent) = (mob.pos, mob.flags.silent());
         let area = expanded(mob.bbox(), 0.3);
         let mut victims = SmallVec::<[Living; 4]>::new();
-        self.entities.visit_sections(&area, |other| {
-            if other == slot || !other.is_mob() {
-                return;
-            }
-            let target = self.entities.mob(other);
-            if target.health > 0.0
-                && !tags::entity_type::NOT_SCARY_FOR_PUFFERFISH.contains(target.type_id.0)
-                && intersects(&area, &target.bbox())
-            {
-                victims.push(Living::Mob(other));
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if other == slot || !other.is_mob() {
+                    return;
+                }
+                let target = self.entities.mob(other);
+                if target.health > 0.0
+                    && !tags::entity_type::NOT_SCARY_FOR_PUFFERFISH.contains(target.type_id.0)
+                    && intersects(&area, &target.bbox())
+                {
+                    victims.push(Living::Mob(other));
+                }
+            });
         for (i, player) in self.players.iter().enumerate() {
             let mut touch = expanded(player.hitbox(), 1.);
             touch.min[1] += 0.5;
@@ -345,8 +348,10 @@ impl Game {
         }
         let mut best = 64.0;
         let mut prey = None;
-        self.entities
-            .visit_sections(&expanded(mob.bbox(), 8.0), |other| {
+        self.entities.visit_sections_in(
+            &expanded(mob.bbox(), 8.0),
+            crate::entity::CLASS_MOBS,
+            |other| {
                 if !other.is_mob() {
                     return;
                 }
@@ -366,7 +371,8 @@ impl Game {
                     prey = Some(other);
                     best = distance;
                 }
-            });
+            },
+        );
         self.entities.mob_mut(slot).goal_target = prey.map_or(0, |s| self.entities.mob(s).id);
         let other = prey?;
         let mob = self.entities.mob(slot);
@@ -399,12 +405,15 @@ impl Game {
         let mob = self.entities.mob(slot);
         let mut pod = SmallVec::<[Slot; 4]>::from_slice(&[slot]);
         if resents.pod > 0. {
-            self.entities
-                .visit_sections(&expanded(mob.bbox(), resents.pod), |other| {
+            self.entities.visit_sections_in(
+                &expanded(mob.bbox(), resents.pod),
+                crate::entity::CLASS_MOBS,
+                |other| {
                     if other != slot && other.pool() == slot.pool() {
                         pod.push(other);
                     }
-                });
+                },
+            );
         }
         for other in pod {
             let friend = self.entities.mob_mut(other);

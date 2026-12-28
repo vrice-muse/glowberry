@@ -733,7 +733,7 @@ pub(in crate::game) fn in_sight(
         max: std::array::from_fn(|i| origin[i].max(end[i]) + 1.),
     };
     let mut seen = None;
-    entities.visit_sections(&area, |slot| {
+    entities.visit_sections_in(&area, crate::entity::CLASS_MOBS, |slot| {
         if !slot.is_mob() {
             return;
         }

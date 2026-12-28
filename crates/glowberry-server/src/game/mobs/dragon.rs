@@ -203,14 +203,15 @@ impl Game {
     /// Every living thing in an area, stands included.
     fn bystanders(&self, area: Aabb) -> SmallVec<[(Living, [f64; 3], Aabb); 4]> {
         let mut found = self.living_targets(area);
-        self.entities.visit_sections(&area, |slot| {
-            if slot.pool() == crate::entity::STANDS && !self.entities.intangible(slot) {
-                let stand = self.entities.stand(slot);
-                if intersects(&area, &stand.bounds()) {
-                    found.push((Living::Stand(slot), stand.pos, stand.bounds()));
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_OTHER, |slot| {
+                if slot.pool() == crate::entity::STANDS && !self.entities.intangible(slot) {
+                    let stand = self.entities.stand(slot);
+                    if intersects(&area, &stand.bounds()) {
+                        found.push((Living::Stand(slot), stand.pos, stand.bounds()));
+                    }
                 }
-            }
-        });
+            });
         found
     }
 
@@ -379,20 +380,21 @@ impl Game {
         let mob = self.entities.mob(slot);
         let (pos, area) = (mob.pos, grown(mob.bbox(), [CRYSTAL_REACH; 3]));
         let mut nearest: Option<(f64, i32)> = None;
-        self.entities.visit_sections(&area, |other| {
-            if other.pool() != crate::entity::CRYSTALS {
-                return;
-            }
-            let crystal = self.entities.crystal(other);
-            let bounds = self.entities.bounds(other);
-            if crystal.removed || !bounds.is_some_and(|it| intersects(&area, &it)) {
-                return;
-            }
-            let far = distance_squared(crystal.pos, pos);
-            if nearest.is_none_or(|(best, _)| far < best) {
-                nearest = Some((far, crystal.id));
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_OTHER, |other| {
+                if other.pool() != crate::entity::CRYSTALS {
+                    return;
+                }
+                let crystal = self.entities.crystal(other);
+                let bounds = self.entities.bounds(other);
+                if crystal.removed || !bounds.is_some_and(|it| intersects(&area, &it)) {
+                    return;
+                }
+                let far = distance_squared(crystal.pos, pos);
+                if nearest.is_none_or(|(best, _)| far < best) {
+                    nearest = Some((far, crystal.id));
+                }
+            });
         self.dragon_mut(slot).crystal = nearest.map_or(0, |(_, id)| id);
     }
 

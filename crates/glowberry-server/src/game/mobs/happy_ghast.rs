@@ -365,20 +365,21 @@ impl Game {
                 max: mob.pos.map(|v| v + COMPANY.end),
             };
             let mut found = SmallVec::<[(f64, i32); 8]>::new();
-            self.entities.visit_sections(&area, |other| {
-                if other == slot || !other.is_mob() {
-                    return;
-                }
-                let friend = self.entities.mob(other);
-                let distance = distance_squared(mob.pos, friend.pos);
-                if distance < far
-                    && friend.age >= 0
-                    && friend.health > 0.
-                    && tags::entity_type::FOLLOWABLE_FRIENDLY_MOBS.contains(friend.type_id.0)
-                {
-                    found.push((distance, friend.id));
-                }
-            });
+            self.entities
+                .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                    if other == slot || !other.is_mob() {
+                        return;
+                    }
+                    let friend = self.entities.mob(other);
+                    let distance = distance_squared(mob.pos, friend.pos);
+                    if distance < far
+                        && friend.age >= 0
+                        && friend.health > 0.
+                        && tags::entity_type::FOLLOWABLE_FRIENDLY_MOBS.contains(friend.type_id.0)
+                    {
+                        found.push((distance, friend.id));
+                    }
+                });
             found.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))
         });
         friend

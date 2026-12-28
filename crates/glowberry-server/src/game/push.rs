@@ -160,83 +160,92 @@ impl Game {
         let mut players = SmallVec::<[usize; 4]>::new();
         let mut non_passengers = 0_i32;
 
-        self.entities.visit_sections(&bounds, |other| {
-            if other == slot {
-                return;
-            }
-            let is_non_passenger = match other.pool() {
-                BOATS => {
-                    let b = self.entities.boat(other);
-                    if b.pos[0] <= min_x
-                        || b.pos[0] >= max_x
-                        || b.pos[2] <= min_z
-                        || b.pos[2] >= max_z
-                        || b.pos[1] >= max_y
-                        || b.removed
-                        || !intersects(&bounds, &b.bounds())
-                    {
-                        return;
-                    }
-                    if has_teams && !board.allows_push(self_team, board.entity_team_index(b.uuid)) {
-                        return;
-                    }
-                    b.vehicle == 0
+        self.entities.visit_sections_in(
+            &bounds,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_VEHICLES,
+            |other| {
+                if other == slot {
+                    return;
                 }
-                CARTS => {
-                    let c = self.entities.cart(other);
-                    if c.pos[0] <= min_x
-                        || c.pos[0] >= max_x
-                        || c.pos[2] <= min_z
-                        || c.pos[2] >= max_z
-                        || c.pos[1] >= max_y
-                        || c.removed
-                        || !intersects(&bounds, &c.bounds())
-                    {
-                        return;
-                    }
-                    if has_teams && !board.allows_push(self_team, board.entity_team_index(c.uuid)) {
-                        return;
-                    }
-                    c.vehicle == 0
-                }
-                _ if other.is_mob() => {
-                    let m = self.entities.mob(other);
-                    if m.pos[0] <= min_x
-                        || m.pos[0] >= max_x
-                        || m.pos[2] <= min_z
-                        || m.pos[2] >= max_z
-                        || m.pos[1] >= max_y
-                        || !m.ty.hooks.pushable
-                        || m.health <= 0.0
-                        || m.death_ticks >= 20
-                        || !intersects(&bounds, &m.bbox())
-                        || self.has_passengers(m.id)
-                        || mob_on_climbable(&self.world, m)
-                    {
-                        return;
-                    }
-                    if has_teams
-                        && !board.allows_push(self_team, board.entity_team_index(m.uuid.as_u128()))
-                    {
-                        return;
-                    }
-                    if mob_is_sleeping(m) {
-                        if m.vehicle == 0 {
-                            non_passengers += 1;
+                let is_non_passenger = match other.pool() {
+                    BOATS => {
+                        let b = self.entities.boat(other);
+                        if b.pos[0] <= min_x
+                            || b.pos[0] >= max_x
+                            || b.pos[2] <= min_z
+                            || b.pos[2] >= max_z
+                            || b.pos[1] >= max_y
+                            || b.removed
+                            || !intersects(&bounds, &b.bounds())
+                        {
+                            return;
                         }
-                        return;
+                        if has_teams
+                            && !board.allows_push(self_team, board.entity_team_index(b.uuid))
+                        {
+                            return;
+                        }
+                        b.vehicle == 0
                     }
-                    m.vehicle == 0
+                    CARTS => {
+                        let c = self.entities.cart(other);
+                        if c.pos[0] <= min_x
+                            || c.pos[0] >= max_x
+                            || c.pos[2] <= min_z
+                            || c.pos[2] >= max_z
+                            || c.pos[1] >= max_y
+                            || c.removed
+                            || !intersects(&bounds, &c.bounds())
+                        {
+                            return;
+                        }
+                        if has_teams
+                            && !board.allows_push(self_team, board.entity_team_index(c.uuid))
+                        {
+                            return;
+                        }
+                        c.vehicle == 0
+                    }
+                    _ if other.is_mob() => {
+                        let m = self.entities.mob(other);
+                        if m.pos[0] <= min_x
+                            || m.pos[0] >= max_x
+                            || m.pos[2] <= min_z
+                            || m.pos[2] >= max_z
+                            || m.pos[1] >= max_y
+                            || !m.ty.hooks.pushable
+                            || m.health <= 0.0
+                            || m.death_ticks >= 20
+                            || !intersects(&bounds, &m.bbox())
+                            || self.has_passengers(m.id)
+                            || mob_on_climbable(&self.world, m)
+                        {
+                            return;
+                        }
+                        if has_teams
+                            && !board
+                                .allows_push(self_team, board.entity_team_index(m.uuid.as_u128()))
+                        {
+                            return;
+                        }
+                        if mob_is_sleeping(m) {
+                            if m.vehicle == 0 {
+                                non_passengers += 1;
+                            }
+                            return;
+                        }
+                        m.vehicle == 0
+                    }
+                    _ => return,
+                };
+                if is_non_passenger {
+                    non_passengers += 1;
                 }
-                _ => return,
-            };
-            if is_non_passenger {
-                non_passengers += 1;
-            }
-            if pushes {
-                others.push(other);
-            }
-        });
+                if pushes {
+                    others.push(other);
+                }
+            },
+        );
 
         for (index, player) in self.players.iter().enumerate() {
             if player.position[0] <= min_x
@@ -394,78 +403,87 @@ impl Game {
         let mut others = SmallVec::<[Slot; 32]>::new();
         let mut non_passengers = 0_i32;
 
-        self.entities.visit_sections(&bounds, |other| {
-            let is_non_passenger = match other.pool() {
-                BOATS => {
-                    let b = self.entities.boat(other);
-                    if b.pos[0] <= min_x
-                        || b.pos[0] >= max_x
-                        || b.pos[2] <= min_z
-                        || b.pos[2] >= max_z
-                        || b.pos[1] >= max_y
-                        || b.removed
-                        || !intersects(&bounds, &b.bounds())
-                    {
-                        return;
-                    }
-                    if has_teams && !board.allows_push(self_team, board.entity_team_index(b.uuid)) {
-                        return;
-                    }
-                    b.vehicle == 0
-                }
-                CARTS => {
-                    let c = self.entities.cart(other);
-                    if c.pos[0] <= min_x
-                        || c.pos[0] >= max_x
-                        || c.pos[2] <= min_z
-                        || c.pos[2] >= max_z
-                        || c.pos[1] >= max_y
-                        || c.removed
-                        || !intersects(&bounds, &c.bounds())
-                    {
-                        return;
-                    }
-                    if has_teams && !board.allows_push(self_team, board.entity_team_index(c.uuid)) {
-                        return;
-                    }
-                    c.vehicle == 0
-                }
-                _ if other.is_mob() => {
-                    let m = self.entities.mob(other);
-                    if m.pos[0] <= min_x
-                        || m.pos[0] >= max_x
-                        || m.pos[2] <= min_z
-                        || m.pos[2] >= max_z
-                        || m.pos[1] >= max_y
-                        || !m.ty.hooks.pushable
-                        || m.health <= 0.0
-                        || m.death_ticks >= 20
-                        || !intersects(&bounds, &m.bbox())
-                        || self.has_passengers(m.id)
-                        || mob_on_climbable(&self.world, m)
-                    {
-                        return;
-                    }
-                    if has_teams
-                        && !board.allows_push(self_team, board.entity_team_index(m.uuid.as_u128()))
-                    {
-                        return;
-                    }
-                    if mob_is_sleeping(m) {
-                        if m.vehicle == 0 {
-                            non_passengers += 1;
+        self.entities.visit_sections_in(
+            &bounds,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_VEHICLES,
+            |other| {
+                let is_non_passenger = match other.pool() {
+                    BOATS => {
+                        let b = self.entities.boat(other);
+                        if b.pos[0] <= min_x
+                            || b.pos[0] >= max_x
+                            || b.pos[2] <= min_z
+                            || b.pos[2] >= max_z
+                            || b.pos[1] >= max_y
+                            || b.removed
+                            || !intersects(&bounds, &b.bounds())
+                        {
+                            return;
                         }
-                        return;
+                        if has_teams
+                            && !board.allows_push(self_team, board.entity_team_index(b.uuid))
+                        {
+                            return;
+                        }
+                        b.vehicle == 0
                     }
-                    m.vehicle == 0
+                    CARTS => {
+                        let c = self.entities.cart(other);
+                        if c.pos[0] <= min_x
+                            || c.pos[0] >= max_x
+                            || c.pos[2] <= min_z
+                            || c.pos[2] >= max_z
+                            || c.pos[1] >= max_y
+                            || c.removed
+                            || !intersects(&bounds, &c.bounds())
+                        {
+                            return;
+                        }
+                        if has_teams
+                            && !board.allows_push(self_team, board.entity_team_index(c.uuid))
+                        {
+                            return;
+                        }
+                        c.vehicle == 0
+                    }
+                    _ if other.is_mob() => {
+                        let m = self.entities.mob(other);
+                        if m.pos[0] <= min_x
+                            || m.pos[0] >= max_x
+                            || m.pos[2] <= min_z
+                            || m.pos[2] >= max_z
+                            || m.pos[1] >= max_y
+                            || !m.ty.hooks.pushable
+                            || m.health <= 0.0
+                            || m.death_ticks >= 20
+                            || !intersects(&bounds, &m.bbox())
+                            || self.has_passengers(m.id)
+                            || mob_on_climbable(&self.world, m)
+                        {
+                            return;
+                        }
+                        if has_teams
+                            && !board
+                                .allows_push(self_team, board.entity_team_index(m.uuid.as_u128()))
+                        {
+                            return;
+                        }
+                        if mob_is_sleeping(m) {
+                            if m.vehicle == 0 {
+                                non_passengers += 1;
+                            }
+                            return;
+                        }
+                        m.vehicle == 0
+                    }
+                    _ => return,
+                };
+                if is_non_passenger {
+                    non_passengers += 1;
                 }
-                _ => return,
-            };
-            if is_non_passenger {
-                non_passengers += 1;
-            }
-            others.push(other);
-        });
+                others.push(other);
+            },
+        );
 
         for (other_index, other) in self.players.iter().enumerate() {
             if other_index == index

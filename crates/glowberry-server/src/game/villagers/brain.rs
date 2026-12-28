@@ -279,30 +279,31 @@ impl Game {
             max: [pos[0] + 15.0, pos[1] + 15.0, pos[2] + 15.0],
         };
         let mut nearest: Option<(f64, [f64; 3])> = None;
-        self.entities.visit_sections(&area, |other| {
-            if !crate::entity::Entities::is_mob(other) || other == slot {
-                return;
-            }
-            let mob = self.entities.mob(other);
-            let name = mob.type_id.name();
-            let Some(&(_, range)) = THREATS.iter().find(|(threat, _)| *threat == name) else {
-                return;
-            };
-            let distance = (0..3)
-                .map(|axis| (mob.pos[axis] - pos[axis]).powi(2))
-                .sum::<f64>();
-            if mob.health > 0.0
-                && distance <= range * range
-                && nearest.is_none_or(|(best, _)| distance < best)
-                && !crate::game::ray::Ray::between(
-                    super::breeding::eye(self.entities.mob(slot)),
-                    super::breeding::eye(mob),
-                )
-                .hits_collision(&self.world)
-            {
-                nearest = Some((distance, mob.pos));
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if !crate::entity::Entities::is_mob(other) || other == slot {
+                    return;
+                }
+                let mob = self.entities.mob(other);
+                let name = mob.type_id.name();
+                let Some(&(_, range)) = THREATS.iter().find(|(threat, _)| *threat == name) else {
+                    return;
+                };
+                let distance = (0..3)
+                    .map(|axis| (mob.pos[axis] - pos[axis]).powi(2))
+                    .sum::<f64>();
+                if mob.health > 0.0
+                    && distance <= range * range
+                    && nearest.is_none_or(|(best, _)| distance < best)
+                    && !crate::game::ray::Ray::between(
+                        super::breeding::eye(self.entities.mob(slot)),
+                        super::breeding::eye(mob),
+                    )
+                    .hits_collision(&self.world)
+                {
+                    nearest = Some((distance, mob.pos));
+                }
+            });
         nearest.map(|(_, pos)| pos)
     }
 

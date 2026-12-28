@@ -595,22 +595,26 @@ impl Game {
                 targets.push(Living::Player(other));
             }
         }
-        self.entities.visit_sections(&area, |slot| {
-            if slot.is_mob() {
-                let mob = self.entities.mob(slot);
-                if mob.health > 0.0 && intersects(&area, &mob.bbox()) {
-                    targets.push(Living::Mob(slot));
+        self.entities.visit_sections_in(
+            &area,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_OTHER,
+            |slot| {
+                if slot.is_mob() {
+                    let mob = self.entities.mob(slot);
+                    if mob.health > 0.0 && intersects(&area, &mob.bbox()) {
+                        targets.push(Living::Mob(slot));
+                    }
+                } else if slot.pool() == crate::entity::STANDS
+                    && !self.entities.intangible(slot)
+                    && self
+                        .entities
+                        .bounds(slot)
+                        .is_some_and(|bounds| intersects(&area, &bounds))
+                {
+                    targets.push(Living::Stand(slot));
                 }
-            } else if slot.pool() == crate::entity::STANDS
-                && !self.entities.intangible(slot)
-                && self
-                    .entities
-                    .bounds(slot)
-                    .is_some_and(|bounds| intersects(&area, &bounds))
-            {
-                targets.push(Living::Stand(slot));
-            }
-        });
+            },
+        );
         targets
     }
 

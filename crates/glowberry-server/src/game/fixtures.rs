@@ -235,14 +235,20 @@ impl Game {
         pools: &[usize],
     ) -> bool {
         let mut overlap = false;
-        self.entities.visit_sections(bounds, |slot| {
-            overlap |= Some(slot) != except
-                && pools.contains(&slot.pool())
-                && self
-                    .entities
-                    .bounds(slot)
-                    .is_some_and(|b| crate::entity::intersects(&b, bounds));
-        });
+        self.entities.visit_sections_in(
+            bounds,
+            pools
+                .iter()
+                .fold(0, |mask, &pool| mask | crate::entity::class_bit(pool)),
+            |slot| {
+                overlap |= Some(slot) != except
+                    && pools.contains(&slot.pool())
+                    && self
+                        .entities
+                        .bounds(slot)
+                        .is_some_and(|b| crate::entity::intersects(&b, bounds));
+            },
+        );
         overlap
     }
 }

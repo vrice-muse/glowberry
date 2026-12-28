@@ -201,17 +201,18 @@ impl Game {
             max: min.map(|v| v + 1.),
         };
         let mut vehicles = SmallVec::<[Slot; 2]>::new();
-        self.entities.visit_sections(&area, |s| {
-            if matches!(s.pool(), CARTS | BOATS)
-                && self.entities.cargo(s).kind.is_some()
-                && self
-                    .entities
-                    .bounds(s)
-                    .is_some_and(|b| intersects(&area, &b))
-            {
-                vehicles.push(s);
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_VEHICLES, |s| {
+                if matches!(s.pool(), CARTS | BOATS)
+                    && self.entities.cargo(s).kind.is_some()
+                    && self
+                        .entities
+                        .bounds(s)
+                        .is_some_and(|b| intersects(&area, &b))
+                {
+                    vehicles.push(s);
+                }
+            });
         vehicles
     }
 

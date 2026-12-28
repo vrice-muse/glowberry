@@ -262,20 +262,21 @@ impl Game {
         };
         let mut best = HUNT_RANGE * HUNT_RANGE;
         let mut prey = None;
-        self.entities.visit_sections(&area, |other| {
-            if !other.is_mob() {
-                return;
-            }
-            let candidate = self.entities.mob(other);
-            let distance = distance_squared(mob.pos, candidate.pos);
-            if distance < best
-                && edible(candidate)
-                && hostile::sees(mob, hostile::mob_eyes(candidate), &self.world)
-            {
-                best = distance;
-                prey = Some(other);
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if !other.is_mob() {
+                    return;
+                }
+                let candidate = self.entities.mob(other);
+                let distance = distance_squared(mob.pos, candidate.pos);
+                if distance < best
+                    && edible(candidate)
+                    && hostile::sees(mob, hostile::mob_eyes(candidate), &self.world)
+                {
+                    best = distance;
+                    prey = Some(other);
+                }
+            });
         prey
     }
 

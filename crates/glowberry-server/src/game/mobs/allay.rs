@@ -303,25 +303,26 @@ impl Game {
             max: [0, 1, 2].map(|axis| mob.pos[axis] + reach[axis]),
         };
         let (mut found, mut nearest) = (0, across * across);
-        self.entities.visit_sections(&area, |other| {
-            if other.pool() != ITEMS {
-                return;
-            }
-            let item = self.entities.item(other);
-            let distance = distance_squared(mob.pos, item.pos);
-            if distance < nearest
-                && !item.removed
-                && intersects(&area, &item.bbox())
-                && wants(mob, &held, &item.stack)
-                && sees(
-                    mob,
-                    [item.pos[0], item.pos[1] + HALF_WIDTH, item.pos[2]],
-                    &self.world,
-                )
-            {
-                (found, nearest) = (item.id, distance);
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_ITEMS, |other| {
+                if other.pool() != ITEMS {
+                    return;
+                }
+                let item = self.entities.item(other);
+                let distance = distance_squared(mob.pos, item.pos);
+                if distance < nearest
+                    && !item.removed
+                    && intersects(&area, &item.bbox())
+                    && wants(mob, &held, &item.stack)
+                    && sees(
+                        mob,
+                        [item.pos[0], item.pos[1] + HALF_WIDTH, item.pos[2]],
+                        &self.world,
+                    )
+                {
+                    (found, nearest) = (item.id, distance);
+                }
+            });
         found
     }
 

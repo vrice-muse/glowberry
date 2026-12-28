@@ -469,38 +469,41 @@ impl Game {
             min: mob.pos.map(|x| x - range),
             max: mob.pos.map(|x| x + range),
         };
-        self.entities.visit_sections(&area, |other| {
-            if !Entities::is_mob(other) {
-                return;
-            }
-            let prey = self.entities.mob(other);
-            if prey.health <= 0. {
-                return;
-            }
-            if !snow
-                && mob.state[0] == 0
-                && let Some(v) = prey.villager()
-                && crate::entity::intersects(&village, &prey.bbox())
-            {
-                for (i, p) in self.players.iter().enumerate() {
-                    if crate::entity::intersects(&village, &p.hitbox())
-                        && hostile::attackable(p)
-                        && v.reputation(p.uuid.as_u128()) <= -100
-                    {
-                        best = 0.;
-                        victim = Some(Living::Player(i));
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if !Entities::is_mob(other) {
+                    return;
+                }
+                let prey = self.entities.mob(other);
+                if prey.health <= 0. {
+                    return;
+                }
+                if !snow
+                    && mob.state[0] == 0
+                    && let Some(v) = prey.villager()
+                    && crate::entity::intersects(&village, &prey.bbox())
+                {
+                    for (i, p) in self.players.iter().enumerate() {
+                        if crate::entity::intersects(&village, &p.hitbox())
+                            && hostile::attackable(p)
+                            && v.reputation(p.uuid.as_u128()) <= -100
+                        {
+                            best = 0.;
+                            victim = Some(Living::Player(i));
+                        }
                     }
                 }
-            }
-            if prey.ty.hostile.is_none() || (!snow && prey.type_id.name() == "minecraft:creeper") {
-                return;
-            }
-            let d = distance_squared(mob.pos, prey.pos);
-            if d < best && hostile::sees(mob, hostile::mob_eyes(prey), &self.world) {
-                best = d;
-                victim = Some(Living::Mob(other));
-            }
-        });
+                if prey.ty.hostile.is_none()
+                    || (!snow && prey.type_id.name() == "minecraft:creeper")
+                {
+                    return;
+                }
+                let d = distance_squared(mob.pos, prey.pos);
+                if d < best && hostile::sees(mob, hostile::mob_eyes(prey), &self.world) {
+                    best = d;
+                    victim = Some(Living::Mob(other));
+                }
+            });
         victim
     }
 
@@ -727,14 +730,15 @@ impl Game {
             max: bounds.max.map(|x| x + 16.),
         };
         let mut found = false;
-        self.entities.visit_sections(&area, |other| {
-            if !found && Entities::is_mob(other) {
-                let mob = self.entities.mob(other);
-                found = mob.type_id.name() == IRON
-                    && mob.health > 0.
-                    && crate::entity::intersects(&area, &mob.bbox());
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if !found && Entities::is_mob(other) {
+                    let mob = self.entities.mob(other);
+                    found = mob.type_id.name() == IRON
+                        && mob.health > 0.
+                        && crate::entity::intersects(&area, &mob.bbox());
+                }
+            });
         if found {
             self.entities.mob_mut(slot).remember_golem(600);
         }
@@ -761,23 +765,24 @@ impl Game {
         };
         let mut nearby: SmallVec<[Slot; 8]> = SmallVec::new();
         let mut present = false;
-        self.entities.visit_sections(&area, |s| {
-            if !Entities::is_mob(s) {
-                return;
-            }
-            let m = self.entities.mob(s);
-            if m.type_id.name() == IRON
-                && m.health > 0.
-                && m.pos.iter().zip(centre).all(|(&a, b)| (a - b).abs() <= 16.)
-            {
-                present = true
-            }
-            if m.villager().is_some()
-                && m.pos.iter().zip(centre).all(|(&a, b)| (a - b).abs() <= 10.)
-            {
-                nearby.push(s)
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |s| {
+                if !Entities::is_mob(s) {
+                    return;
+                }
+                let m = self.entities.mob(s);
+                if m.type_id.name() == IRON
+                    && m.health > 0.
+                    && m.pos.iter().zip(centre).all(|(&a, b)| (a - b).abs() <= 16.)
+                {
+                    present = true
+                }
+                if m.villager().is_some()
+                    && m.pos.iter().zip(centre).all(|(&a, b)| (a - b).abs() <= 10.)
+                {
+                    nearby.push(s)
+                }
+            });
         if !present
             && nearby
                 .iter()

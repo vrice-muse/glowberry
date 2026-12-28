@@ -100,13 +100,14 @@ impl Game {
                 candidates.push(block_at(pos));
             }
         };
-        self.entities.visit_sections(&area, |slot| {
-            if slot.is_mob()
-                && let Some(bounds) = self.entities.bounds(slot)
-            {
-                consider(self.entities.mob(slot).pos, bounds);
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |slot| {
+                if slot.is_mob()
+                    && let Some(bounds) = self.entities.bounds(slot)
+                {
+                    consider(self.entities.mob(slot).pos, bounds);
+                }
+            });
         for player in &self.players {
             if !player.vitals.is_dead() {
                 consider(player.position, player.hitbox());

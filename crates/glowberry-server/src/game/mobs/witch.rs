@@ -53,19 +53,20 @@ impl Game {
             min: witch.pos.map(|n| n - reach),
             max: witch.pos.map(|n| n + reach),
         };
-        self.entities.visit_sections(&area, |other| {
-            if let Some(distance) = candidate(other)
-                && distance < best
-                && super::hostile::sees(
-                    witch,
-                    super::hostile::mob_eyes(self.entities.mob(other)),
-                    &self.world,
-                )
-            {
-                best = distance;
-                nearest = Some(other);
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if let Some(distance) = candidate(other)
+                    && distance < best
+                    && super::hostile::sees(
+                        witch,
+                        super::hostile::mob_eyes(self.entities.mob(other)),
+                        &self.world,
+                    )
+                {
+                    best = distance;
+                    nearest = Some(other);
+                }
+            });
         if nearest.is_some() {
             self.entities.mob_mut(slot).state[3] = 100;
         }

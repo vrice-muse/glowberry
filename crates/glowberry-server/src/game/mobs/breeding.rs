@@ -272,28 +272,29 @@ impl Game {
         };
         let mut nearest = None;
         let mut best = if courting { 64.0 } else { f64::INFINITY };
-        self.entities.visit_sections(&area, |other| {
-            if other == slot || !compatible(&self.entities, slot, other, courting) {
-                return;
-            }
-            let animal = self.entities.mob(other);
-            if animal.health <= 0.0
-                || animal.age < 0
-                || (courting
-                    && (animal.goals.in_love() <= 0 || animal.panicking() || sitting(animal)))
-                || !intersects(&area, &animal.bbox())
-            {
-                return;
-            }
-            let distance = distance_squared(mob.pos, animal.pos);
-            if distance < best
-                || (!courting && distance == best)
-                || (nearest.is_none() && distance == best)
-            {
-                nearest = Some(other);
-                best = distance;
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if other == slot || !compatible(&self.entities, slot, other, courting) {
+                    return;
+                }
+                let animal = self.entities.mob(other);
+                if animal.health <= 0.0
+                    || animal.age < 0
+                    || (courting
+                        && (animal.goals.in_love() <= 0 || animal.panicking() || sitting(animal)))
+                    || !intersects(&area, &animal.bbox())
+                {
+                    return;
+                }
+                let distance = distance_squared(mob.pos, animal.pos);
+                if distance < best
+                    || (!courting && distance == best)
+                    || (nearest.is_none() && distance == best)
+                {
+                    nearest = Some(other);
+                    best = distance;
+                }
+            });
         if !courting && best < 9.0 {
             None
         } else {

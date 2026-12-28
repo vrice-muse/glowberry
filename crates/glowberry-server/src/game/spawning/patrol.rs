@@ -146,11 +146,12 @@ impl Game {
             return Some(walk(leg));
         }
         let mut pack = smallvec::SmallVec::<[Slot; 8]>::new();
-        self.entities.visit_sections(
+        self.entities.visit_sections_in(
             &Aabb {
                 min: pos.map(|n| n - 16.),
                 max: pos.map(|n| n + 16.),
             },
+            crate::entity::CLASS_MOBS,
             |s| {
                 if s != slot && s.is_mob() {
                     let other = self.entities.mob(s);

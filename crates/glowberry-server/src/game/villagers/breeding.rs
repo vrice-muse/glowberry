@@ -127,24 +127,28 @@ impl Game {
             };
             wanted = None;
             let mut nearest = ITEM_RANGE * ITEM_RANGE;
-            self.entities.visit_sections(&area, |other| {
-                if other.pool() != ITEMS {
-                    return;
-                }
-                let item = self.entities.item(other);
-                let distance = distance_squared(mob.pos, item.pos);
-                if distance < nearest
-                    && !item.removed
-                    && item.pickup_delay != NEVER_PICK_UP
-                    && intersects(&area, &item.bbox())
-                    && wants(villager, &item.stack)
-                    && !Ray::between(origin, [item.pos[0], item.pos[1] + HALF_WIDTH, item.pos[2]])
+            self.entities
+                .visit_sections_in(&area, crate::entity::CLASS_ITEMS, |other| {
+                    if other.pool() != ITEMS {
+                        return;
+                    }
+                    let item = self.entities.item(other);
+                    let distance = distance_squared(mob.pos, item.pos);
+                    if distance < nearest
+                        && !item.removed
+                        && item.pickup_delay != NEVER_PICK_UP
+                        && intersects(&area, &item.bbox())
+                        && wants(villager, &item.stack)
+                        && !Ray::between(
+                            origin,
+                            [item.pos[0], item.pos[1] + HALF_WIDTH, item.pos[2]],
+                        )
                         .hits_collision(&self.world)
-                {
-                    wanted = Some(item.id);
-                    nearest = distance;
-                }
-            });
+                    {
+                        wanted = Some(item.id);
+                        nearest = distance;
+                    }
+                });
             let brain = &mut self.entities.mob_mut(slot).villager_mut()?.brain;
             brain.wanted_item = wanted;
             brain.next_food_search = now + 20;
@@ -250,23 +254,24 @@ impl Game {
         };
         let mut nearest = None;
         let mut best = SOCIAL_RANGE * SOCIAL_RANGE;
-        self.entities.visit_sections(&area, |other| {
-            if other == slot || other.pool() != slot.pool() {
-                return;
-            }
-            let other_mob = self.entities.mob(other);
-            let distance = distance_squared(mob.pos, other_mob.pos);
-            if distance <= best
-                && other_mob.health > 0.0
-                && other_mob
-                    .villager()
-                    .is_some_and(|villager| eligible(other_mob, villager))
-                && !Ray::between(eye(mob), eye(other_mob)).hits_collision(&self.world)
-            {
-                nearest = Some(other);
-                best = distance;
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if other == slot || other.pool() != slot.pool() {
+                    return;
+                }
+                let other_mob = self.entities.mob(other);
+                let distance = distance_squared(mob.pos, other_mob.pos);
+                if distance <= best
+                    && other_mob.health > 0.0
+                    && other_mob
+                        .villager()
+                        .is_some_and(|villager| eligible(other_mob, villager))
+                    && !Ray::between(eye(mob), eye(other_mob)).hits_collision(&self.world)
+                {
+                    nearest = Some(other);
+                    best = distance;
+                }
+            });
         nearest
     }
 

@@ -625,11 +625,12 @@ fn hatch(game: &mut Game, kind: &str) -> Option<Slot> {
     game.interact_mob(0, id, Hand::Main);
     let around = game.entities.mob(slot).bbox();
     let mut young = None;
-    game.entities.visit_sections(&around, |other| {
-        if other.is_mob() && game.entities.mob(other).age < 0 {
-            young = Some(other);
-        }
-    });
+    game.entities
+        .visit_sections_in(&around, crate::entity::CLASS_MOBS, |other| {
+            if other.is_mob() && game.entities.mob(other).age < 0 {
+                young = Some(other);
+            }
+        });
     let left = game.players[0].inventory.slot(hand).count();
     if young.is_some() {
         assert_eq!(left, 2, "{kind}");

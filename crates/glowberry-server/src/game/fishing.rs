@@ -384,16 +384,20 @@ impl Game {
             min: std::array::from_fn(|i| hook.pos[i].min(end[i]) - 1.0),
             max: std::array::from_fn(|i| hook.pos[i].max(end[i]) + 1.0),
         };
-        self.entities.visit_sections(&area, |slot| {
-            if (slot.is_mob()
-                || slot.pool() == ITEMS
-                || slot.is_fixture()
-                || slot.pool() == crate::entity::STANDS && !self.entities.intangible(slot))
-                && let Some(bounds) = self.entities.bounds(slot)
-            {
-                consider(self.entities.identity(slot).0, bounds);
-            }
-        });
+        self.entities.visit_sections_in(
+            &area,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_ITEMS | crate::entity::CLASS_OTHER,
+            |slot| {
+                if (slot.is_mob()
+                    || slot.pool() == ITEMS
+                    || slot.is_fixture()
+                    || slot.pool() == crate::entity::STANDS && !self.entities.intangible(slot))
+                    && let Some(bounds) = self.entities.bounds(slot)
+                {
+                    consider(self.entities.identity(slot).0, bounds);
+                }
+            },
+        );
         result
     }
 

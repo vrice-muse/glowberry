@@ -298,14 +298,15 @@ impl Game {
             max: body.max.map(|v| v + 8.),
         };
         let mut neighbours = 0;
-        self.entities.visit_sections(&area, |other| {
-            if other != slot && other.is_mob() {
-                let mob = self.entities.mob(other);
-                if mob.type_id == kind && mob.health > 0. && intersects(&area, &mob.bbox()) {
-                    neighbours += 1;
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if other != slot && other.is_mob() {
+                    let mob = self.entities.mob(other);
+                    if mob.type_id == kind && mob.health > 0. && intersects(&area, &mob.bbox()) {
+                        neighbours += 1;
+                    }
                 }
-            }
-        });
+            });
         if self.rng.below(5) >= neighbours {
             let ty = self.world.mob_registry().get(kind).unwrap();
             let child = self.spawn_from_id(ty, at, 0.);

@@ -135,11 +135,12 @@ impl Game {
                 ..HitSource::default()
             };
             let mut mobs = SmallVec::<[Slot; 8]>::new();
-            self.entities.visit_sections(&bounds, |target| {
-                if target.is_mob() && intersects(&bounds, &self.entities.mob(target).bbox()) {
-                    mobs.push(target);
-                }
-            });
+            self.entities
+                .visit_sections_in(&bounds, crate::entity::CLASS_MOBS, |target| {
+                    if target.is_mob() && intersects(&bounds, &self.entities.mob(target).bbox()) {
+                        mobs.push(target);
+                    }
+                });
             for target in mobs {
                 self.damage_mob_from(target, damage, kind.registry_name(), source, 0, false);
             }

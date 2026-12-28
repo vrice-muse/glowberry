@@ -229,11 +229,12 @@ impl Game {
         let [x, y, z] = pos;
         let mut chosen = None;
         let mut count = 0;
-        self.entities.visit_sections(
+        self.entities.visit_sections_in(
             &Aabb {
                 min: [x - 16., y - 4., z - 16.],
                 max: [x + 16., y + 4., z + 16.],
             },
+            crate::entity::CLASS_MOBS,
             |s| {
                 if !s.is_mob() {
                     return;
@@ -282,11 +283,12 @@ impl Game {
             } else if victim.is_some() {
                 let mut count = 0;
                 if summon == 0 {
-                    self.entities.visit_sections(
+                    self.entities.visit_sections_in(
                         &Aabb {
                             min: pos.map(|p| p - 16.),
                             max: pos.map(|p| p + 16.),
                         },
+                        crate::entity::CLASS_MOBS,
                         |s| {
                             if s.is_mob() && self.entities.mob(s).type_id.name() == illager::VEX {
                                 count += 1;

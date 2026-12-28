@@ -679,7 +679,7 @@ impl Selector {
             let mut found: Vec<_> = players
                 .map(|(target, player)| {
                     let rank = Entities::section_rank(player.position);
-                    (rank, Some((target, Found::Player(player))), &[][..])
+                    (rank, Some((target, Found::Player(player))), Vec::new())
                 })
                 .collect();
             for (rank, chunk, slots) in pool.sections_near(&area) {
@@ -692,9 +692,9 @@ impl Selector {
             }
             let found = found.into_iter().flat_map(|(_, player, slots)| {
                 let entities = slots
-                    .iter()
-                    .filter(|&&slot| !pool.removed(slot) && present(pool.identity(slot).0))
-                    .map(move |&slot| (Target::Entity(dim, slot), Found::Entity(pool, slot)));
+                    .into_iter()
+                    .filter(|&slot| !pool.removed(slot) && present(pool.identity(slot).0))
+                    .map(move |slot| (Target::Entity(dim, slot), Found::Entity(pool, slot)));
                 player.into_iter().chain(entities)
             });
             return query.pick(game, source, found);

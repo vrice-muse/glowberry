@@ -258,18 +258,19 @@ impl Game {
                 max: area.max.map(|v| v + 0.5),
             };
             let mut merges = smallvec::SmallVec::<[Slot; 4]>::new();
-            self.entities.visit_sections(&area, |other| {
-                if other != slot && other.pool() == ORBS {
-                    let other_orb = self.entities.orb(other);
-                    if other_orb.count > 0
-                        && other_orb.points == orb.points
-                        && (other_orb.id - orb.id) % MERGE_GROUPS == 0
-                        && intersects(&area, &other_orb.hitbox())
-                    {
-                        merges.push(other);
+            self.entities
+                .visit_sections_in(&area, crate::entity::CLASS_ORBS, |other| {
+                    if other != slot && other.pool() == ORBS {
+                        let other_orb = self.entities.orb(other);
+                        if other_orb.count > 0
+                            && other_orb.points == orb.points
+                            && (other_orb.id - orb.id) % MERGE_GROUPS == 0
+                            && intersects(&area, &other_orb.hitbox())
+                        {
+                            merges.push(other);
+                        }
                     }
-                }
-            });
+                });
             for other in merges {
                 let other = self.entities.orb_mut(other);
                 let (age, count) = (other.age, std::mem::take(&mut other.count));

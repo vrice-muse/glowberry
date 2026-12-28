@@ -500,26 +500,31 @@ impl Game {
                 );
             }
         }
-        self.entities.visit_sections(&area, |other| {
-            if other.is_mob() {
-                let mob = self.entities.mob(other);
-                if mob.health > 0.0 && mob.death_ticks < 20 && mob.ty.hooks.parts.is_none() {
-                    let victim = Struck::Living(Living::Mob(other), 0);
-                    consider(victim, mob.uuid.as_u128(), mob.pos, mob.bbox());
+        self.entities.visit_sections_in(
+            &area,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_OTHER | crate::entity::CLASS_VEHICLES,
+            |other| {
+                if other.is_mob() {
+                    let mob = self.entities.mob(other);
+                    if mob.health > 0.0 && mob.death_ticks < 20 && mob.ty.hooks.parts.is_none() {
+                        let victim = Struck::Living(Living::Mob(other), 0);
+                        consider(victim, mob.uuid.as_u128(), mob.pos, mob.bbox());
+                    }
+                } else if other.pool() == crate::entity::STANDS && !self.entities.intangible(other)
+                {
+                    let stand = self.entities.stand(other);
+                    let victim = Struck::Living(Living::Stand(other), 0);
+                    consider(victim, stand.uuid, stand.pos, stand.bounds());
+                } else if (other.is_fixture()
+                    || hits_objects && other.is_object()
+                    || thrown.is_some_and(|kind| !kind.is_wind()) && self.entities.is_guided(other))
+                    && let Some(bounds) = self.entities.bounds(other)
+                {
+                    let (_, uuid, pos) = self.entities.identity(other);
+                    consider(Struck::Thing(other), uuid, pos, bounds);
                 }
-            } else if other.pool() == crate::entity::STANDS && !self.entities.intangible(other) {
-                let stand = self.entities.stand(other);
-                let victim = Struck::Living(Living::Stand(other), 0);
-                consider(victim, stand.uuid, stand.pos, stand.bounds());
-            } else if (other.is_fixture()
-                || hits_objects && other.is_object()
-                || thrown.is_some_and(|kind| !kind.is_wind()) && self.entities.is_guided(other))
-                && let Some(bounds) = self.entities.bounds(other)
-            {
-                let (_, uuid, pos) = self.entities.identity(other);
-                consider(Struck::Thing(other), uuid, pos, bounds);
-            }
-        });
+            },
+        );
         self.entities.visit_parts(&area, |other, part, bounds| {
             let victim = Struck::Living(Living::Mob(other), part);
             let uuid = self.entities.mob(other).uuid.as_u128();
@@ -850,13 +855,18 @@ impl Game {
                 targets.push(Living::Player(i));
             }
         }
-        self.entities.visit_sections(&area, |other| {
-            if other.is_mob() && self.entities.mob(other).health > 0.0 {
-                targets.push(Living::Mob(other));
-            } else if other.pool() == crate::entity::STANDS && !self.entities.intangible(other) {
-                targets.push(Living::Stand(other));
-            }
-        });
+        self.entities.visit_sections_in(
+            &area,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_OTHER,
+            |other| {
+                if other.is_mob() && self.entities.mob(other).health > 0.0 {
+                    targets.push(Living::Mob(other));
+                } else if other.pool() == crate::entity::STANDS && !self.entities.intangible(other)
+                {
+                    targets.push(Living::Stand(other));
+                }
+            },
+        );
         let cause = self.fireball_shooter(owner);
         for target in targets {
             let point = target.position(self);

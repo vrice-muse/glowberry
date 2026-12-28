@@ -234,23 +234,27 @@ impl Game {
                 players.filter(|(_, p)| hostile::attackable(p) && intersects(&p.hitbox(), area));
             marks.extend(near.map(|(index, _)| Living::Player(index)));
         }
-        self.entities.visit_sections(area, |other| {
-            if other == slot {
-                return;
-            }
-            let mark = if other.is_mob() {
-                let mob = self.entities.mob(other);
-                (mob.health > 0. && !mob.flags.invulnerable()).then_some(Living::Mob(other))
-            } else {
-                (other.pool() == crate::entity::STANDS
-                    && !self
-                        .entities
-                        .stand(other)
-                        .is(crate::entity::stand::Flags::INVULNERABLE))
-                .then_some(Living::Stand(other))
-            };
-            marks.extend(mark.filter(|mark| intersects(&mark.bounds(self), area)));
-        });
+        self.entities.visit_sections_in(
+            area,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_OTHER,
+            |other| {
+                if other == slot {
+                    return;
+                }
+                let mark = if other.is_mob() {
+                    let mob = self.entities.mob(other);
+                    (mob.health > 0. && !mob.flags.invulnerable()).then_some(Living::Mob(other))
+                } else {
+                    (other.pool() == crate::entity::STANDS
+                        && !self
+                            .entities
+                            .stand(other)
+                            .is(crate::entity::stand::Flags::INVULNERABLE))
+                    .then_some(Living::Stand(other))
+                };
+                marks.extend(mark.filter(|mark| intersects(&mark.bounds(self), area)));
+            },
+        );
         marks
     }
 

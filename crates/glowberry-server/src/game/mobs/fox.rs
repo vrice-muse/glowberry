@@ -655,29 +655,33 @@ impl Game {
                 && near(p.position, &p.hitbox())
         });
         let mut uneasy = player;
-        self.entities.visit_sections(&area, |other| {
-            if uneasy || other == slot {
-                return;
-            }
-            uneasy = if other.is_mob() {
-                let other = self.entities.mob(other);
-                let asleep = other
-                    .ty
-                    .hooks
-                    .is_sleeping
-                    .is_some_and(|asleep| asleep(other));
-                other.type_id != mob.type_id
-                    && other.health > 0.
-                    && !asleep
-                    && (other.ty.hooks.companion().is_none() || owner(other).is_none())
-                    && near(other.pos, &other.bbox())
-            } else {
-                other.pool() == crate::entity::STANDS && {
-                    let stand = self.entities.stand(other);
-                    near(stand.pos, &stand.bounds())
+        self.entities.visit_sections_in(
+            &area,
+            crate::entity::CLASS_MOBS | crate::entity::CLASS_OTHER,
+            |other| {
+                if uneasy || other == slot {
+                    return;
                 }
-            };
-        });
+                uneasy = if other.is_mob() {
+                    let other = self.entities.mob(other);
+                    let asleep = other
+                        .ty
+                        .hooks
+                        .is_sleeping
+                        .is_some_and(|asleep| asleep(other));
+                    other.type_id != mob.type_id
+                        && other.health > 0.
+                        && !asleep
+                        && (other.ty.hooks.companion().is_none() || owner(other).is_none())
+                        && near(other.pos, &other.bbox())
+                } else {
+                    other.pool() == crate::entity::STANDS && {
+                        let stand = self.entities.stand(other);
+                        near(stand.pos, &stand.bounds())
+                    }
+                };
+            },
+        );
         uneasy
     }
 

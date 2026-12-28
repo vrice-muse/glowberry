@@ -439,17 +439,18 @@ impl Game {
         // Even touching its top or bottom counts here.
         if ty.hooks().anchored.is_some() {
             let mut blocked = false;
-            self.entities.visit_sections(&area, |slot| {
-                if slot.is_mob() {
-                    let mob = self.entities.mob(slot);
-                    if mob.ty.hooks.anchored.is_some() && mob.health > 0. {
-                        let mut body = mob.bbox();
-                        body.min[1] = body.min[1].next_down();
-                        body.max[1] = body.max[1].next_up();
-                        blocked |= intersects(&area, &body);
+            self.entities
+                .visit_sections_in(&area, crate::entity::CLASS_MOBS, |slot| {
+                    if slot.is_mob() {
+                        let mob = self.entities.mob(slot);
+                        if mob.ty.hooks.anchored.is_some() && mob.health > 0. {
+                            let mut body = mob.bbox();
+                            body.min[1] = body.min[1].next_down();
+                            body.max[1] = body.max[1].next_up();
+                            blocked |= intersects(&area, &body);
+                        }
                     }
-                }
-            });
+                });
             if blocked {
                 return Attempt::Blocked;
             }

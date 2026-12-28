@@ -491,21 +491,22 @@ impl Game {
         let mob = self.entities.mob(slot);
         let (pos, area) = (mob.pos, around(mob.bbox(), STARTLED));
         let mut startled = SmallVec::<[Slot; 4]>::new();
-        self.entities.visit_sections(&area, |other| {
-            if other.pool() != slot.pool() {
-                return;
-            }
-            let friend = self.entities.mob(other);
-            if friend.age >= 0
-                && friend.health > 0.
-                && friend.on_ground
-                && !settled(friend)
-                && friend.travel_fluid(&self.world).is_none()
-                && intersects(&area, &friend.bbox())
-            {
-                startled.push(other);
-            }
-        });
+        self.entities
+            .visit_sections_in(&area, crate::entity::CLASS_MOBS, |other| {
+                if other.pool() != slot.pool() {
+                    return;
+                }
+                let friend = self.entities.mob(other);
+                if friend.age >= 0
+                    && friend.health > 0.
+                    && friend.on_ground
+                    && !settled(friend)
+                    && friend.travel_fluid(&self.world).is_none()
+                    && intersects(&area, &friend.bbox())
+                {
+                    startled.push(other);
+                }
+            });
         for friend in startled {
             let friend = self.entities.mob_mut(friend);
             friend.vel[1] = friend.vel[1].max(JUMP);

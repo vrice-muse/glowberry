@@ -61,14 +61,16 @@ impl Game {
                 targets.push((Living::Player(i), player.position, player.hitbox()));
             }
         }
-        self.entities.visit_sections(&bounds, |slot| {
-            if slot.is_mob() {
-                let mob = self.entities.mob(slot);
-                if mob.health > 0.0 && mob.death_ticks < 20 && intersects(&bounds, &mob.bbox()) {
-                    targets.push((Living::Mob(slot), mob.pos, mob.bbox()));
+        self.entities
+            .visit_sections_in(&bounds, crate::entity::CLASS_MOBS, |slot| {
+                if slot.is_mob() {
+                    let mob = self.entities.mob(slot);
+                    if mob.health > 0.0 && mob.death_ticks < 20 && intersects(&bounds, &mob.bbox())
+                    {
+                        targets.push((Living::Mob(slot), mob.pos, mob.bbox()));
+                    }
                 }
-            }
-        });
+            });
         targets
     }
 
