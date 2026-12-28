@@ -427,6 +427,11 @@ impl Relighter {
         self.changed.drain(..)
     }
 
+    /// Queued (chunk loads, block edits) not yet drained, for perf counters.
+    pub fn pending(&self) -> (usize, usize) {
+        (self.loads.len(), self.edits.len())
+    }
+
     pub fn has_work(&self) -> bool {
         !self.loads.is_empty() || !self.edits.is_empty()
     }

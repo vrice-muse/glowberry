@@ -6,12 +6,16 @@
 //! encryption sits outside framing: the reader decrypts bytes as they arrive,
 //! and the writer encrypts each frame after compressing it.
 
+#[cfg(test)]
 use std::io::Write;
 
 use aes::Aes128;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cfb8::cipher::KeyIvInit;
-use flate2::{Compression, Decompress, FlushDecompress, Status, write::ZlibEncoder};
+#[cfg(test)]
+use flate2::write::ZlibEncoder;
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
+use std::collections::HashMap;
 
 use crate::codec::{DecodeError, Reader, WriteExt, varint_len};
 
@@ -184,11 +188,104 @@ impl Frame {
     }
 }
 
-/// Frames packet bodies for sending.
-#[derive(Default)]
+/// Frames packet bodies for sending. The deflate state and output
+/// scratch are reused across packets instead of allocating a fresh
+/// encoder (and its ~256 KiB state) per packet.
 pub struct FrameEncoder {
     compression: Option<usize>,
     cipher: Option<cfb8::Encryptor<Aes128>>,
+    compressor: Compress,
+    scratch: Vec<u8>,
+}
+
+impl Default for FrameEncoder {
+    fn default() -> Self {
+        Self {
+            compression: None,
+            cipher: None,
+            compressor: Compress::new(Compression::fast(), true),
+            scratch: Vec::new(),
+        }
+    }
+}
+
+/// Compress `body` into `scratch` (cleared first) with a reused deflate
+/// state. Returns the compressed bytes in `scratch`.
+fn compress_into(compressor: &mut Compress, scratch: &mut Vec<u8>, body: &[u8]) {
+    compressor.reset();
+    scratch.clear();
+    let mut consumed = 0;
+    loop {
+        if scratch.len() == scratch.capacity() {
+            scratch.reserve(scratch.capacity().max(4096));
+        }
+        let before_in = compressor.total_in();
+        let status = compressor
+            .compress_vec(&body[consumed..], scratch, FlushCompress::Finish)
+            .expect("zlib deflate into Vec");
+        consumed += (compressor.total_in() - before_in) as usize;
+        if status == Status::StreamEnd {
+            return;
+        }
+    }
+}
+
+/// Framed-byte cache for large repeated bodies (chunk packets on
+/// rejoin/revisit). Keyed by the body's allocation identity: the cache
+/// holds a `Bytes` clone, so the allocation stays alive and its
+/// address cannot be reused by different content while cached.
+/// Only valid without encryption; framing must match `threshold`.
+#[derive(Default)]
+pub struct FramedCache {
+    entries: HashMap<(usize, usize), (Bytes, Bytes)>,
+    bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    compressor: Option<Compress>,
+    scratch: Vec<u8>,
+}
+
+/// Bodies below this are cheap to compress; caching them wastes memory.
+const FRAMED_CACHE_MIN_BODY: usize = 4096;
+const FRAMED_CACHE_CAP: usize = 8 * 1024 * 1024;
+
+impl FramedCache {
+    /// Append the framed form of `body` to `out`. Returns false when the
+    /// body is not cacheable (small or below threshold), leaving `out`
+    /// untouched so the caller frames it normally.
+    pub fn encode(&mut self, body: &Bytes, threshold: usize, out: &mut BytesMut) -> bool {
+        if body.len() < FRAMED_CACHE_MIN_BODY.max(threshold) {
+            return false;
+        }
+        let key = (body.as_ptr() as usize, body.len());
+        if let Some((_, framed)) = self.entries.get(&key) {
+            self.hits += 1;
+            out.extend_from_slice(framed);
+            return true;
+        }
+        self.misses += 1;
+        let compressor = self
+            .compressor
+            .get_or_insert_with(|| Compress::new(Compression::fast(), true));
+        compress_into(compressor, &mut self.scratch, body);
+        let mut framed = BytesMut::with_capacity(self.scratch.len() + 8);
+        framed.put_varint((varint_len(body.len() as i32) + self.scratch.len()) as i32);
+        framed.put_varint(body.len() as i32);
+        framed.extend_from_slice(&self.scratch);
+        let framed = framed.freeze();
+        if self.bytes + framed.len() > FRAMED_CACHE_CAP {
+            self.entries.clear();
+            self.bytes = 0;
+        }
+        self.bytes += framed.len();
+        out.extend_from_slice(&framed);
+        self.entries.insert(key, (body.clone(), framed));
+        true
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        self.bytes
+    }
 }
 
 impl FrameEncoder {
@@ -213,7 +310,7 @@ impl FrameEncoder {
         }
     }
 
-    fn frame(&self, body: &[u8], out: &mut BytesMut) {
+    fn frame(&mut self, body: &[u8], out: &mut BytesMut) {
         let Some(threshold) = self.compression else {
             out.put_varint(body.len() as i32);
             out.put_slice(body);
@@ -225,14 +322,10 @@ impl FrameEncoder {
             out.put_slice(body);
             return;
         }
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
-        encoder
-            .write_all(body)
-            .expect("writing to a Vec cannot fail");
-        let compressed = encoder.finish().expect("writing to a Vec cannot fail");
-        out.put_varint((varint_len(body.len() as i32) + compressed.len()) as i32);
+        compress_into(&mut self.compressor, &mut self.scratch, body);
+        out.put_varint((varint_len(body.len() as i32) + self.scratch.len()) as i32);
         out.put_varint(body.len() as i32);
-        out.put_slice(&compressed);
+        out.put_slice(&self.scratch);
     }
 }
 

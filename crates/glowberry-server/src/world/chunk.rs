@@ -258,6 +258,17 @@ pub struct Chunk {
     pub(super) awaits_save: bool,
     /// The last save needs another write if it stored a running hopper, jukebox or hive clock.
     pub(super) saved_block_clocks_at: Option<i64>,
+    /// mc-gonyo chunk packet cache: unique per Chunk object, so a cache
+    /// entry never matches a reloaded chunk at the same position.
+    pub(super) instance_id: u64,
+    /// Bumped on every mutation that changes the chunk packet bytes.
+    pub(super) revision: u64,
+}
+
+fn next_instance_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Chunk {
@@ -268,6 +279,15 @@ impl Chunk {
                 .get((y - bottom) as usize)
                 .is_some_and(|s| s.portals != 0)
         })
+    }
+
+    /// (instance, revision) identifying the current chunk packet bytes.
+    pub fn packet_stamp(&self) -> (u64, u64) {
+        (self.instance_id, self.revision)
+    }
+
+    pub(super) fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// An empty overworld chunk.
@@ -297,6 +317,8 @@ impl Chunk {
             dirty: false,
             awaits_save: false,
             saved_block_clocks_at: None,
+            instance_id: next_instance_id(),
+            revision: 0,
         }
     }
 
@@ -392,6 +414,8 @@ impl Chunk {
             dirty: true,
             awaits_save: false,
             saved_block_clocks_at: None,
+            instance_id: next_instance_id(),
+            revision: 0,
         }
     }
 
@@ -471,6 +495,7 @@ impl Chunk {
 
     /// Sets the biome of every section.
     pub fn fill_biome(&mut self, biome: u16) {
+        self.bump_revision();
         self.sections
             .iter_mut()
             .for_each(|s| s.biomes = Biomes::Uniform(biome));
@@ -568,6 +593,7 @@ impl Chunk {
         section.random_blocks = section.random_blocks + u16::from(new_data.takes_random_ticks())
             - u16::from(old_data.takes_random_ticks());
         self.dirty = true;
+        self.bump_revision();
         let old_flags = heightmap_flags(old_data);
         let new_flags = heightmap_flags(new_data);
         if old_flags != new_flags {
@@ -852,6 +878,7 @@ impl Chunk {
         }
         if changed {
             self.dirty = true;
+            self.bump_revision();
             for &(wy, old_flags, new_flags) in &height_updates[..height_update_len] {
                 self.update_heightmaps(x, wy, z, old_flags, new_flags);
             }
@@ -948,9 +975,9 @@ impl Chunk {
     }
 
     pub fn block_entity_mut(&mut self, pos: LocalPos) -> Option<&mut BlockEntity> {
-        let entity = block_entity::find_mut(&mut self.block_entities, pos)?;
         self.dirty = true;
-        Some(entity)
+        self.bump_revision();
+        block_entity::find_mut(&mut self.block_entities, pos)
     }
 
     /// A spawner's NBT, to read.
@@ -966,6 +993,7 @@ impl Chunk {
         &mut self,
         pos: LocalPos,
     ) -> Option<&mut glowberry_nbt::Compound> {
+        self.bump_revision();
         match &mut block_entity::find_mut(&mut self.block_entities, pos)?.data {
             BlockEntityData::Unmodelled(nbt) if block_entity::is_spawner(nbt) => {
                 self.dirty = true;
@@ -978,25 +1006,31 @@ impl Chunk {
     pub(super) fn tick_furnace(&mut self, pos: LocalPos) -> Option<block_entity::furnace::Tick> {
         let furnace = block_entity::find_mut(&mut self.block_entities, pos)?.as_furnace_mut()?;
         let change = furnace.tick();
-        self.dirty |= change.changed;
+        if change.changed {
+            self.dirty = true;
+            self.bump_revision();
+        }
         Some(change)
     }
 
     pub fn set_block_entity(&mut self, pos: LocalPos, data: BlockEntityData) {
         block_entity::insert_sorted(&mut self.block_entities, BlockEntity { pos, data });
         self.dirty = true;
+        self.bump_revision();
     }
 
     pub fn remove_block_entity(&mut self, pos: LocalPos) -> Option<BlockEntityData> {
         let removed = block_entity::remove(&mut self.block_entities, pos);
         if removed.is_some() {
             self.dirty = true;
+            self.bump_revision();
         }
         removed
     }
 
     /// Rebuilds the selected heightmaps from the blocks.
     pub fn prime_heightmaps(&mut self, which: [bool; 4]) {
+        self.bump_revision();
         self.prime_heightmaps_with(which, heightmap_mask);
     }
 
@@ -1115,6 +1149,7 @@ impl LitChunk for Chunk {
     }
 
     fn light_mut(&mut self) -> &mut ChunkLight {
+        self.bump_revision();
         &mut self.light
     }
 }

@@ -70,6 +70,7 @@ pub use dimension::Dimension;
 pub use dimension::enable_experimental_end;
 pub use view::View;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::host::Instant;
 use std::{
     collections::{HashMap, HashSet},
@@ -149,7 +150,13 @@ impl Hasher for ChunkHasher {
 // Share each light pass across nearby arrivals. Check the budget between
 // passes so the game thread never takes on the whole IO backlog at once.
 const LIGHT_BATCH_SIZE: usize = 4;
+#[cfg(not(target_arch = "wasm32"))]
 const LIGHT_BUDGET: Duration = Duration::from_millis(12);
+/// On wasm the host clock is frozen during a tick, so the time budget
+/// never trips and arrival lighting is unbounded. Cap batches per tick
+/// instead (2 batches = 8 chunks); the rest arrive next tick.
+#[cfg(target_arch = "wasm32")]
+const LIGHT_MAX_BATCHES: usize = 2;
 
 /// The loaded chunks, as the light engine sees them.
 struct Loaded<'a>(&'a mut Chunks);
@@ -475,6 +482,19 @@ pub(crate) struct Heart {
 }
 
 /// One dimension of a world: its chunks, light, pending ticks and IO.
+/// Cumulative work counters the embedded host reads for /metrics.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WorldPerf {
+    pub worldgen_jobs: u64,
+    pub chunk_writes: u64,
+    pub light_chunks: u64,
+    pub light_edits: u64,
+    pub jobs_last_tick: u64,
+    pub writes_last_tick: u64,
+    pub light_chunks_last_tick: u64,
+    pub light_edits_last_tick: u64,
+}
+
 pub struct World {
     dimension: Dimension,
     height: Height,
@@ -514,6 +534,8 @@ pub struct World {
     loading: HashSet<ChunkPos>,
     /// Chunks that have come back from the IO thread, ever.
     arrived: u64,
+    /// Perf counters for the host (cumulative + last tick), mc-gonyo.
+    pub(crate) perf: WorldPerf,
     /// Bumped on any block edit or chunk load/unload, used by stuck arrows.
     block_revision: u64,
     /// Recent collision-shape edits and chunk loads/unloads for active paths.
@@ -898,6 +920,7 @@ impl World {
             light: Relighter::new(dimension.height()),
             loading: HashSet::new(),
             arrived: 0,
+            perf: WorldPerf::default(),
             block_revision: 0,
             path_changes: Default::default(),
             surface_changes: Default::default(),
@@ -1210,8 +1233,19 @@ impl World {
     fn tick_with(&mut self, time: i64, mut next: impl FnMut(&io::Io) -> Option<io::Loaded>) {
         self.begin_tick(time);
         #[cfg(feature = "embedded")]
-        self.io.drive();
+        {
+            let (jobs, writes) = self.io.drive();
+            self.perf.worldgen_jobs += jobs;
+            self.perf.chunk_writes += writes;
+            self.perf.jobs_last_tick = jobs;
+            self.perf.writes_last_tick = writes;
+        }
+        self.perf.light_chunks_last_tick = 0;
+        self.perf.light_edits_last_tick = 0;
+        #[cfg(not(target_arch = "wasm32"))]
         let start = Instant::now();
+        #[cfg(target_arch = "wasm32")]
+        let mut batches = 0usize;
         loop {
             let mut entity_chunks = smallvec::SmallVec::<[_; LIGHT_BATCH_SIZE]>::new();
             let mut count = 0;
@@ -1363,6 +1397,11 @@ impl World {
                 }
             }
             // The first pass also settles any edits from the previous tick.
+            let (_, edits) = self.light.pending();
+            self.perf.light_edits += edits as u64;
+            self.perf.light_edits_last_tick += edits as u64;
+            self.perf.light_chunks += count as u64;
+            self.perf.light_chunks_last_tick += count as u64;
             timing::LIGHT.measure(|| self.light.drain(&mut Loaded(&mut self.chunks)));
             for (pos, mut entities, promote) in entity_chunks {
                 if promote {
@@ -1399,6 +1438,14 @@ impl World {
                     self.entities_read.push((pos, entities));
                 }
             }
+            #[cfg(target_arch = "wasm32")]
+            {
+                batches += 1;
+                if count < LIGHT_BATCH_SIZE || batches >= LIGHT_MAX_BATCHES {
+                    break;
+                }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if count < LIGHT_BATCH_SIZE || start.elapsed() >= LIGHT_BUDGET {
                 break;
             }
