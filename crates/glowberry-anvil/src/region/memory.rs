@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MemoryRegion {
     slots: BTreeMap<usize, (u32, Vec<u8>)>,
 }
@@ -40,6 +40,18 @@ impl MemoryRegion {
                 .insert(slot, (word(SECTOR + slot * 4), record[..len].to_vec()));
         }
         Ok(region)
+    }
+
+    /// Heap held by the retained records plus the two header sectors.
+    /// Sector padding exists only in the packed form, so this is the
+    /// resident cost a paging host budgets against.
+    pub fn resident_bytes(&self) -> usize {
+        HEADER_SECTORS * SECTOR
+            + self
+                .slots
+                .values()
+                .map(|(_, record)| record.len())
+                .sum::<usize>()
     }
 
     /// Packs a fresh .mca file with the same slot and timestamp layout as disk.

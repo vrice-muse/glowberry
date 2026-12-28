@@ -15,11 +15,52 @@ use std::sync::{Mutex, MutexGuard};
 /// World-relative file names use forward slashes on every platform.
 pub type WorldFiles = HashMap<String, Vec<u8>>;
 
+/// Loads one region file the host holds outside the embedded world
+/// (region paging, 2026-12-27). Called synchronously on the game
+/// thread, with the store locked, when a chunk in a
+/// persisted-but-not-resident region is first read or written; it
+/// must not re-enter the embedded server. Returning None for a path
+/// the host declared persisted is a storage error, never a licence
+/// to regenerate.
+pub type RegionLoader = std::sync::Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Region paging configuration: which `.mca` paths the host already
+/// holds in its own storage, how to page one in, and the resident
+/// region byte budget clean regions are evicted down to (0 disables
+/// eviction). Non-region files always stay resident; they are small.
+#[derive(Default)]
+pub(crate) struct Paging {
+    pub persisted: HashSet<String>,
+    pub loader: Option<RegionLoader>,
+    pub budget_bytes: usize,
+}
+
+struct ResidentRegion {
+    region: MemoryRegion,
+    /// Changed since the host last persisted it (or never persisted).
+    /// Dirty regions are never evicted: the host copy is stale.
+    dirty: bool,
+    last_used: u64,
+}
+
 #[derive(Default)]
 struct Store {
     external_worldgen: Option<u64>,
     files: WorldFiles,
-    regions: HashMap<String, MemoryRegion>,
+    regions: HashMap<String, ResidentRegion>,
+    /// `.mca` paths known to exist in host storage. A resident clean
+    /// region in this set can be dropped and paged back in identical;
+    /// a snapshot omits it and the host keeps its stored copy.
+    persisted_regions: HashSet<String>,
+    loader: Option<RegionLoader>,
+    region_budget_bytes: usize,
+    access_seq: u64,
+    page_ins: u64,
+    evictions: u64,
+    /// Last failed page-in per path (access_seq), so a corrupt or
+    /// missing region in view does not re-read host storage for
+    /// every chunk request. Retried after 1000 further accesses.
+    page_in_failures: HashMap<String, u64>,
     error: Option<String>,
 }
 
@@ -47,10 +88,17 @@ impl Files {
         self.store().external_worldgen
     }
 
-    pub(crate) fn new(files: WorldFiles, external_worldgen: Option<u64>) -> Self {
+    pub(crate) fn with_paging(
+        files: WorldFiles,
+        external_worldgen: Option<u64>,
+        paging: Paging,
+    ) -> Self {
         Self(Arc::new(Mutex::new(Store {
             files,
             external_worldgen,
+            persisted_regions: paging.persisted,
+            loader: paging.loader,
+            region_budget_bytes: paging.budget_bytes,
             ..Store::default()
         })))
     }
@@ -59,22 +107,76 @@ impl Files {
         self.0.try_lock().expect("one owner of the embedded world")
     }
 
+    /// Resident files for a host checkpoint. Clean regions the host
+    /// already holds are omitted (paging): the host keeps its stored
+    /// copy, so absence means "unchanged", not "deleted". Region
+    /// files are never deleted by the core, which is what makes that
+    /// reading safe.
     pub(crate) fn snapshot(&self) -> Result<WorldFiles, String> {
         let store = self.store();
         if let Some(error) = &store.error {
             return Err(error.clone());
         }
         let mut files = store.files.clone();
-        for (path, region) in &store.regions {
-            files.insert(path.clone(), region.to_bytes());
+        for (path, resident) in &store.regions {
+            if resident.dirty || !store.persisted_regions.contains(path) {
+                files.insert(path.clone(), resident.region.to_bytes());
+            }
         }
         Ok(files)
     }
 
+    /// The host persisted a snapshot: every `.mca` path in it now
+    /// exists in host storage, resident copies of those paths are
+    /// clean, and clean regions over budget are evicted.
+    pub(crate) fn mark_persisted(&self, paths: &[String]) {
+        let mut store = self.store();
+        for path in paths {
+            if path.ends_with(".mca") {
+                store.persisted_regions.insert(path.clone());
+                store.page_in_failures.remove(path);
+                if let Some(resident) = store.regions.get_mut(path) {
+                    resident.dirty = false;
+                }
+                // Legacy restore bytes for an untouched region: the
+                // host copy exists now, so drop the resident bytes
+                // instead of bypassing paging for the DO's life.
+                store.files.remove(path);
+            }
+        }
+        store.evict_clean(0);
+    }
+
+    /// (resident bytes, dirty bytes, resident regions, persisted
+    /// regions, page-ins, evictions) for host metrics.
+    pub(crate) fn region_stats(&self) -> (usize, usize, usize, usize, u64, u64) {
+        let store = self.store();
+        let mut resident = 0;
+        let mut dirty = 0;
+        for region in store.regions.values() {
+            let bytes = region.region.resident_bytes();
+            resident += bytes;
+            if region.dirty {
+                dirty += bytes;
+            }
+        }
+        (
+            resident,
+            dirty,
+            store.regions.len(),
+            store.persisted_regions.len(),
+            store.page_ins,
+            store.evictions,
+        )
+    }
+
+    /// The whole world folder, paging every persisted region back in.
     pub(crate) fn finish(self) -> Result<WorldFiles, String> {
         let Store {
             mut files,
             regions,
+            persisted_regions,
+            loader,
             error,
             ..
         } = Arc::into_inner(self.0)
@@ -84,8 +186,17 @@ impl Files {
         if let Some(error) = error {
             return Err(error);
         }
-        for (path, region) in regions {
-            files.insert(path, region.to_bytes());
+        for path in &persisted_regions {
+            if !regions.contains_key(path) && !files.contains_key(path) {
+                let bytes = loader
+                    .as_ref()
+                    .and_then(|load| load(path))
+                    .ok_or_else(|| format!("paged region {path} missing from host storage"))?;
+                files.insert(path.clone(), bytes);
+            }
+        }
+        for (path, resident) in regions {
+            files.insert(path, resident.region.to_bytes());
         }
         Ok(files)
     }
@@ -245,7 +356,9 @@ impl Files {
         z: i32,
     ) -> glowberry_anvil::Result<Option<Vec<u8>>> {
         let mut store = self.store();
-        let Some((region, files, dir)) = store.region(dimension, entities, x, z, false)? else {
+        let Some((region, files, dir)) =
+            store.region(dimension, entities, x, z, false, false)?
+        else {
             return Ok(None);
         };
         region.read(x, z, || {
@@ -269,7 +382,8 @@ impl Files {
             .unwrap_or_default()
             .as_secs() as u32;
         let mut store = self.store();
-        let Some((region, files, dir)) = store.region(dimension, entities, x, z, nbt.is_some())?
+        let Some((region, files, dir)) =
+            store.region(dimension, entities, x, z, nbt.is_some(), true)?
         else {
             return Ok(());
         };
@@ -283,6 +397,37 @@ impl Files {
 }
 
 impl Store {
+    fn resident_region_bytes(&self) -> usize {
+        self.regions
+            .values()
+            .map(|resident| resident.region.resident_bytes())
+            .sum()
+    }
+
+    /// Evict least-recently-used clean regions until resident region
+    /// bytes plus `incoming` fit the budget. Dirty regions and regions
+    /// the host does not hold are never evicted, so the budget is a
+    /// soft cap while exploration dirties regions faster than the
+    /// host snapshots them.
+    fn evict_clean(&mut self, incoming: usize) {
+        if self.region_budget_bytes == 0 {
+            return;
+        }
+        while self.resident_region_bytes() + incoming > self.region_budget_bytes {
+            let victim = self
+                .regions
+                .iter()
+                .filter(|(path, resident)| {
+                    !resident.dirty && self.persisted_regions.contains(*path)
+                })
+                .min_by_key(|(_, resident)| resident.last_used)
+                .map(|(path, _)| path.clone());
+            let Some(victim) = victim else { break };
+            self.regions.remove(&victim);
+            self.evictions += 1;
+        }
+    }
+
     fn region(
         &mut self,
         dimension: Dimension,
@@ -290,22 +435,70 @@ impl Store {
         x: i32,
         z: i32,
         create: bool,
+        write: bool,
     ) -> glowberry_anvil::Result<Option<(&mut MemoryRegion, &mut WorldFiles, String)>> {
         let dir = dimension_path(dimension, if entities { "entities" } else { "region" });
         let path = format!("{dir}/r.{}.{}.mca", x >> 5, z >> 5);
-        let region = match self.regions.entry(path) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let region = match self.files.get(entry.key()) {
-                    Some(bytes) => MemoryRegion::from_bytes(bytes)?,
-                    None if create => MemoryRegion::default(),
-                    None => return Ok(None),
+        self.access_seq += 1;
+        let seq = self.access_seq;
+        if !self.regions.contains_key(&path) {
+            // Page in: resident file bytes first (legacy restore),
+            // then host storage for a declared persisted region, then
+            // a fresh region for a write. A declared region the host
+            // cannot produce is an error, not empty terrain.
+            let (region, dirty) = if let Some(bytes) = self.files.get(&path) {
+                // A zero-byte region file is vanilla's empty region.
+                let region = if bytes.is_empty() {
+                    MemoryRegion::default()
+                } else {
+                    MemoryRegion::from_bytes(bytes)?
                 };
-                self.files.remove(entry.key());
-                entry.insert(region)
-            }
-        };
-        Ok(Some((region, &mut self.files, dir)))
+                self.files.remove(&path);
+                (region, true)
+            } else if self.persisted_regions.contains(&path) {
+                if let Some(&failed_at) = self.page_in_failures.get(&path) {
+                    if seq.saturating_sub(failed_at) < 1000 {
+                        return Err(glowberry_anvil::Error::Corrupt(format!(
+                            "paged region {path} missing from host storage"
+                        )));
+                    }
+                }
+                let loaded = self.loader.as_ref().and_then(|load| load(&path));
+                let Some(bytes) = loaded else {
+                    self.page_in_failures.insert(path.clone(), seq);
+                    return Err(glowberry_anvil::Error::Corrupt(format!(
+                        "paged region {path} missing from host storage"
+                    )));
+                };
+                self.page_ins += 1;
+                self.page_in_failures.remove(&path);
+                let region = if bytes.is_empty() {
+                    MemoryRegion::default()
+                } else {
+                    MemoryRegion::from_bytes(&bytes)?
+                };
+                (region, false)
+            } else if create {
+                (MemoryRegion::default(), true)
+            } else {
+                return Ok(None);
+            };
+            self.evict_clean(region.resident_bytes());
+            self.regions.insert(
+                path.clone(),
+                ResidentRegion {
+                    region,
+                    dirty,
+                    last_used: seq,
+                },
+            );
+        }
+        let resident = self.regions.get_mut(&path).expect("just inserted");
+        resident.last_used = seq;
+        if write {
+            resident.dirty = true;
+        }
+        Ok(Some((&mut resident.region, &mut self.files, dir)))
     }
 }
 
@@ -553,5 +746,98 @@ impl World {
         world.overworld = overworld;
         world.staged = staged;
         world
+    }
+}
+
+#[cfg(test)]
+mod paging_tests {
+    use super::*;
+    use std::sync::Mutex as StdMutex;
+
+    const REGION: &str = "dimensions/minecraft/overworld/region/r.0.0.mca";
+    const REGION2: &str = "dimensions/minecraft/overworld/region/r.1.0.mca";
+
+    fn host_storage() -> Arc<StdMutex<WorldFiles>> {
+        Arc::new(StdMutex::new(WorldFiles::new()))
+    }
+
+    fn loader(storage: &Arc<StdMutex<WorldFiles>>) -> RegionLoader {
+        let storage = storage.clone();
+        Arc::new(move |path| storage.lock().unwrap().get(path).cloned())
+    }
+
+    #[test]
+    fn paged_region_pages_in_evicts_and_snapshot_omits_clean() {
+        // Seed host storage with one region holding chunk (0,0).
+        let storage = host_storage();
+        let seed = Files::with_paging(WorldFiles::new(), None, Paging::default());
+        seed.write_chunk(Dimension::Overworld, false, 0, 0, Some(b"chunk-a"))
+            .unwrap();
+        let seeded = seed.finish().unwrap();
+        storage.lock().unwrap().extend(seeded);
+
+        // Restore with only the manifest: nothing resident until read.
+        let files = Files::with_paging(
+            WorldFiles::new(),
+            None,
+            Paging {
+                persisted: [REGION.to_owned()].into_iter().collect(),
+                loader: Some(loader(&storage)),
+                // One region (~8 KiB header + record) fits; two do not.
+                budget_bytes: 12 * 1024,
+            },
+        );
+        assert_eq!(files.region_stats().2, 0);
+        let read = files
+            .read_chunk(Dimension::Overworld, false, 0, 0)
+            .unwrap();
+        assert_eq!(read.as_deref(), Some(b"chunk-a".as_slice()));
+        assert_eq!(files.region_stats().4, 1, "one page-in");
+
+        // Clean persisted region is omitted from a snapshot.
+        let snap = files.snapshot().unwrap();
+        assert!(!snap.contains_key(REGION), "clean region omitted");
+
+        // Writing a chunk in a second region dirties it; the clean
+        // first region evicts to make room, the dirty one stays.
+        files
+            .write_chunk(Dimension::Overworld, false, 32, 0, Some(b"chunk-b"))
+            .unwrap();
+        let stats = files.region_stats();
+        assert_eq!(stats.2, 1, "clean region evicted, dirty kept");
+        assert!(stats.5 >= 1, "eviction counted");
+
+        // Snapshot now carries only the dirty region; ack makes it
+        // clean and persisted, and it pages back in after eviction.
+        let snap = files.snapshot().unwrap();
+        assert!(snap.contains_key(REGION2));
+        assert!(!snap.contains_key(REGION));
+        storage.lock().unwrap().extend(snap.clone());
+        files.mark_persisted(&snap.keys().cloned().collect::<Vec<_>>());
+        assert_eq!(files.region_stats().1, 0, "no dirty bytes after ack");
+        let read = files
+            .read_chunk(Dimension::Overworld, false, 0, 0)
+            .unwrap();
+        assert_eq!(read.as_deref(), Some(b"chunk-a".as_slice()));
+    }
+
+    #[test]
+    fn missing_paged_region_is_an_error_not_empty_terrain() {
+        let storage = host_storage();
+        let files = Files::with_paging(
+            WorldFiles::new(),
+            None,
+            Paging {
+                persisted: [REGION.to_owned()].into_iter().collect(),
+                loader: Some(loader(&storage)),
+                budget_bytes: 0,
+            },
+        );
+        assert!(
+            files
+                .read_chunk(Dimension::Overworld, false, 0, 0)
+                .is_err(),
+            "declared region missing from host storage must error"
+        );
     }
 }

@@ -163,6 +163,7 @@ pub(super) fn reference_for_map(chunk: &mut Chunk, id: &str) {
     {
         start.insert("references", 1);
         chunk.dirty = true;
+        chunk.bump_revision();
     }
 }
 
@@ -526,6 +527,7 @@ pub fn finish_generating(chunk: &mut Chunk) {
     }
     chunk.generation = None;
     chunk.dirty = true;
+    chunk.bump_revision();
 }
 
 /// As [`save`], for a chunk part way through generation.

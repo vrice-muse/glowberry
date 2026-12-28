@@ -1379,6 +1379,7 @@ impl Worker {
 
     fn promote_chunk(&mut self, pos: ChunkPos, mut chunk: Box<Chunk>) {
         chunk.dirty = true;
+        chunk.bump_revision();
         let entities = timing::READS.measure(|| self.entities.load(pos));
         self.failed |= entities.is_err();
         let loaded = Loaded::Chunk {
@@ -1488,6 +1489,7 @@ impl Worker {
                 };
                 let mut chunk = flat.generate();
                 chunk.dirty = true;
+                chunk.bump_revision();
                 Some(self.with_entities(pos, Box::new(chunk)))
             }
             Err(()) => Some(Loaded::Failed(pos)),

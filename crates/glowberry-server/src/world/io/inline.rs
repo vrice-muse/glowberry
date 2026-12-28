@@ -5,7 +5,6 @@ use std::cell::RefCell;
 
 use super::*;
 use crate::world::{
-    chunks::SAVE_BACKLOG,
     embedded::{Files, WorldgenJob, jobs::Loans},
     generation::{Job, Staged},
 };
@@ -200,13 +199,17 @@ impl Io {
         result
     }
 
-    pub(in crate::world) fn drive(&mut self) {
+    /// Returns (worldgen jobs run, chunk writes) for perf counters.
+    /// Budgets are deliberately small: this work shares the tick with
+    /// gameplay on wasm, so spikes matter more than arrival latency.
+    pub(in crate::world) fn drive(&mut self) -> (u64, u64) {
         let Some(driver) = self.inline() else {
-            return;
+            return (0, 0);
         };
         driver.pump(64);
+        let mut jobs = 0u64;
         // Bound the expensive work independently of the size of a new view.
-        for _ in 0..if driver.loans.is_some() { 0 } else { 4 } {
+        for _ in 0..if driver.loans.is_some() { 0 } else { 2 } {
             let Generation::Staged(pipeline) = &driver.worker.generation else {
                 break;
             };
@@ -214,17 +217,21 @@ impl Io {
                 break;
             };
             driver.run(job);
+            jobs += 1;
         }
         if !driver.worker.is_generating() {
             driver.scratch = None;
         }
-        for _ in 0..SAVE_BACKLOG {
+        let mut writes = 0u64;
+        for _ in 0..2 {
             if driver.worker.order.is_empty() {
                 break;
             }
             driver.worker.write_next();
             driver.worker.advance();
+            writes += 1;
         }
+        (jobs, writes)
     }
 }
 

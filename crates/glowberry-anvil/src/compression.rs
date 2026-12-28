@@ -53,7 +53,12 @@ impl Compression {
     }
 
     pub fn compress(self, data: &[u8]) -> Vec<u8> {
-        // Java's streams use zlib's default level, as these do.
+        // Java's streams use zlib's default level, as these do natively.
+        // On wasm the save runs inline in the tick, so level 1 wins over
+        // the larger snapshot.
+        #[cfg(target_arch = "wasm32")]
+        let level = flate2::Compression::fast();
+        #[cfg(not(target_arch = "wasm32"))]
         let level = flate2::Compression::default();
         match self {
             Self::Gzip => {
@@ -93,8 +98,11 @@ pub struct Compressor {
 
 impl Compressor {
     pub fn new(scheme: Compression) -> Self {
-        let zlib = matches!(scheme, Compression::Deflate)
-            .then(|| Compress::new(flate2::Compression::default(), true));
+        #[cfg(target_arch = "wasm32")]
+        let level = flate2::Compression::fast();
+        #[cfg(not(target_arch = "wasm32"))]
+        let level = flate2::Compression::default();
+        let zlib = matches!(scheme, Compression::Deflate).then(|| Compress::new(level, true));
         Self { scheme, zlib }
     }
 
