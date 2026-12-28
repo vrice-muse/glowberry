@@ -164,7 +164,19 @@ const SPAM_COST: u16 = 20;
 const CREATIVE_DROP_SPAM_LIMIT: u16 = 74 * SPAM_COST;
 
 /// Vanilla stops sending chunks while this many batches are unacknowledged.
-const MAX_BATCHES_IN_FLIGHT: u32 = 10;
+/// mc-gonyo: 2, not vanilla 10, so a join/move burst cannot queue ten
+/// batches ahead of gameplay packets on the single DO connection.
+const MAX_BATCHES_IN_FLIGHT: u32 = 2;
+/// mc-gonyo byte pacing: stop a chunk batch once it passes this many
+/// encoded bytes (one chunk of overshoot allowed), flattening the
+/// 68-98 KB flushes seen at view distance 4. Nearest chunks already go
+/// first (ChunkSender::update sorts farthest-first for pop-from-end).
+const CHUNK_BATCH_BYTE_BUDGET: usize = 256 * 1024; // uncompressed body bytes; ~4 chunks
+/// mc-gonyo chunk packet cache: encoded `level_chunk_with_light` bodies
+/// keyed by position, validated by the chunk's (instance, revision) stamp.
+/// Rejoin/revisit bursts then skip serialization; compression still runs
+/// per connection in framing. Cleared wholesale past this byte cap.
+const CHUNK_PACKET_CACHE_CAP: usize = 8 * 1024 * 1024;
 /// Vanilla saves the world every five minutes.
 const AUTOSAVE_TICKS: u64 = 6000;
 
@@ -296,6 +308,11 @@ pub(crate) struct Game {
     ticks: u64,
     /// The player list footer, when `GLOWBERRY_TAB_STATS` is on.
     tab_stats: Option<stats::TabStats>,
+    /// mc-gonyo: pos -> (instance, revision, encoded chunk packet body).
+    chunk_packet_cache: HashMap<ChunkPos, (u64, u64, Bytes)>,
+    chunk_packet_cache_bytes: usize,
+    chunk_cache_hits: u64,
+    chunk_cache_misses: u64,
     /// The last minute of tick times, for the status line.
     tick_times: stats::TickTimes,
     started: Instant,
@@ -371,6 +388,9 @@ struct Player {
     beacon: scoreboard::Beacon,
     keep_alive_sent: Instant,
     keep_alive_pending: Option<i64>,
+    /// Last keepalive round trip, shown as tab-list ping. Vanilla
+    /// measures the same way; 0 until the first reply.
+    latency_ms: i32,
     command_spam: i32,
     chat_spam: i32,
     chat: chat::State,
@@ -531,7 +551,7 @@ impl Player {
             name: &self.name,
             properties: &self.properties,
             game_mode: self.game_mode,
-            latency_ms: 0,
+            latency_ms: self.latency_ms,
             session: self.chat.session(),
         }
     }
@@ -637,7 +657,7 @@ impl ChunkSender {
             sent: FastSet::default(),
             pending: Vec::new(),
             batches_in_flight: 0,
-            chunks_per_tick: 9.0,
+            chunks_per_tick: 4.0, // mc-gonyo: was 9.0
         }
     }
 
@@ -732,6 +752,10 @@ impl Game {
             next_entity_id: 1,
             ticks: 0,
             tab_stats: None,
+            chunk_packet_cache: HashMap::new(),
+            chunk_packet_cache_bytes: 0,
+            chunk_cache_hits: 0,
+            chunk_cache_misses: 0,
             tick_times: stats::TickTimes::new(),
             started: Instant::now(),
             spawn,
@@ -1030,6 +1054,7 @@ impl Game {
             beacon: Default::default(),
             keep_alive_sent: Instant::now(),
             keep_alive_pending: None,
+            latency_ms: 0,
             command_spam: 0,
             chat_spam: 0,
             creative_drop_spam: 0,
@@ -1666,6 +1691,10 @@ impl Game {
             play::Serverbound::KeepAlive(id) => {
                 if player.keep_alive_pending == Some(id) {
                     player.keep_alive_pending = None;
+                    player.latency_ms =
+                        (Instant::now() - player.keep_alive_sent).as_millis() as i32;
+                    let entry = (player.uuid, player.latency_ms);
+                    self.broadcast(&play::PlayerInfoLatency(&[entry]));
                 } else {
                     let conn = player.conn;
                     self.leave(conn, Some("Invalid keepalive reply"));
@@ -1675,7 +1704,7 @@ impl Game {
                 let chunks = &mut player.chunks;
                 chunks.batches_in_flight = chunks.batches_in_flight.saturating_sub(1);
                 chunks.chunks_per_tick = if chunks_per_tick.is_finite() {
-                    chunks_per_tick.clamp(0.01, 64.0)
+                    chunks_per_tick.clamp(0.01, 4.0) // mc-gonyo: cap client rate at 4/tick
                 } else {
                     0.01
                 };
@@ -2775,15 +2804,43 @@ impl Game {
         }
         let count = (chunks.chunks_per_tick.floor() as i32).max(1);
         let mut batch_size = 0;
+        let mut batch_bytes = 0usize;
         let mut i = chunks.pending.len();
         while i > 0 && batch_size < count && out.can_send_bulk() {
+            if batch_size > 0 && batch_bytes >= CHUNK_BATCH_BYTE_BUDGET {
+                break;
+            }
             i -= 1;
             let pos = chunks.pending[i];
             if let Some(chunk) = self.world.chunk(pos) {
                 if batch_size == 0 {
                     out.send(encode(&play::ChunkBatchStart));
                 }
-                out.send(encode(&ChunkPacket { pos, chunk }));
+                let stamp = chunk.packet_stamp();
+                let packet = match self.chunk_packet_cache.get(&pos) {
+                    Some(&(instance, revision, ref body)) if (instance, revision) == stamp => {
+                        self.chunk_cache_hits += 1;
+                        body.clone()
+                    }
+                    _ => {
+                        self.chunk_cache_misses += 1;
+                        let body = encode(&ChunkPacket { pos, chunk });
+                        if self.chunk_packet_cache_bytes + body.len() > CHUNK_PACKET_CACHE_CAP {
+                            self.chunk_packet_cache.clear();
+                            self.chunk_packet_cache_bytes = 0;
+                        }
+                        if let Some(old) = self
+                            .chunk_packet_cache
+                            .insert(pos, (stamp.0, stamp.1, body.clone()))
+                        {
+                            self.chunk_packet_cache_bytes -= old.2.len();
+                        }
+                        self.chunk_packet_cache_bytes += body.len();
+                        body
+                    }
+                };
+                batch_bytes += packet.len();
+                out.send(packet);
                 chunks.pending.remove(i);
                 chunks.sent.insert(pos);
                 batch_size += 1;

@@ -1498,8 +1498,14 @@ impl Game {
                         (pos[i] * 4096.0).round() as i64 - (sync.base[i] * 4096.0).round() as i64,
                     )
                 });
-                let absolute =
-                    ground != sync.on_ground() || moving && delta.iter().any(Result::is_err);
+                // Local patch (mc-gonyo): do not force an absolute
+                // EntityPositionSync on on_ground flips alone. Bobbing
+                // mobs flipped ground nearly every sync (~4.5/s for one
+                // entity measured), resetting client interpolation and
+                // making the view judder even when stationary. Relative
+                // move packets already carry on_ground; vanilla only
+                // force-teleports on large deltas / periodically.
+                let absolute = moving && delta.iter().any(Result::is_err);
                 let movement = if absolute {
                     Some(encode(&play::EntityPositionSync {
                         entity_id: id,

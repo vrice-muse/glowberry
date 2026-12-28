@@ -25,7 +25,7 @@ use glowberry_protocol::{WriteExt, frame::MAX_UNCOMPRESSED_LEN};
 
 pub use crate::{
     config::LevelType,
-    world::embedded::{WorldFiles, WorldgenJob, WorldgenReply, WorldgenWorker},
+    world::embedded::{RegionLoader, WorldFiles, WorldgenJob, WorldgenReply, WorldgenWorker},
 };
 pub use bytes::Bytes;
 pub use glowberry_anvil::{Difficulty, RuleValue};
@@ -57,6 +57,10 @@ impl Content {
 pub struct Settings {
     /// Let the host dispatch generation jobs between ticks.
     pub external_worldgen: bool,
+    /// Periodic in-core autosave. Hosts that snapshot externally (the
+    /// Workers DO snapshots to SQLite) disable this to avoid paying the
+    /// dirty-chunk serialization twice per interval.
+    pub autosave: bool,
     pub seed: i64,
     pub level_type: LevelType,
     pub generate_structures: bool,
@@ -68,6 +72,19 @@ pub struct Settings {
     pub view_distance: u8,
     pub simulation_distance: u8,
     pub game_rules: Vec<(String, RuleValue)>,
+    /// Region paging (2026-12-27): `.mca` paths the host holds in its
+    /// own storage and did not pass in the restore files. They page
+    /// in through `region_loader` on first chunk access, clean ones
+    /// evict back out over `region_budget_bytes`, and a snapshot
+    /// omits clean persisted regions (absence means unchanged; the
+    /// host keeps its stored copy and must not delete it). After
+    /// persisting a snapshot the host calls
+    /// `Embedded::mark_snapshot_persisted` with its file paths.
+    pub paged_region_files: Vec<String>,
+    pub region_loader: Option<RegionLoader>,
+    /// Resident region byte budget for clean-region eviction;
+    /// 0 disables eviction. Dirty regions are never evicted.
+    pub region_budget_bytes: usize,
     pub entropy_seed: u64,
     /// Non-decreasing time since the Unix epoch. Used for keep-alives,
     /// packet timestamps, save times and time budgets, never to schedule ticks.
@@ -79,6 +96,7 @@ impl Settings {
         Self {
             seed,
             external_worldgen: false,
+            autosave: true,
             entropy_seed,
             clock: Box::new(clock),
             level_type: LevelType::Normal,
@@ -91,6 +109,9 @@ impl Settings {
             view_distance: 10,
             simulation_distance: 10,
             game_rules: Vec::new(),
+            paged_region_files: Vec::new(),
+            region_loader: None,
+            region_budget_bytes: 0,
         }
     }
 
@@ -181,7 +202,75 @@ impl std::fmt::Debug for FinishError {
 
 impl std::error::Error for FinishError {}
 
+/// Work counters for host metrics (mc-gonyo /metrics). Cumulative since
+/// open, plus last-tick values for the inline-IO and lighting budgets.
+#[derive(Clone, Copy, Default)]
+pub struct PerfCounters {
+    pub ticks: u64,
+    pub chunks_loaded: usize,
+    pub entities: usize,
+    pub worldgen_jobs: u64,
+    pub chunk_writes: u64,
+    pub light_chunks: u64,
+    pub light_edits: u64,
+    pub jobs_last_tick: u64,
+    pub writes_last_tick: u64,
+    pub light_chunks_last_tick: u64,
+    pub light_edits_last_tick: u64,
+    pub path_expansions: u64,
+    pub chunk_cache_hits: u64,
+    pub chunk_cache_misses: u64,
+    pub chunk_cache_bytes: usize,
+    // Region paging: resident/dirty region bytes and counts, plus
+    // cumulative page-ins and clean-region evictions.
+    pub region_resident_bytes: usize,
+    pub region_dirty_bytes: usize,
+    pub regions_resident: usize,
+    pub regions_persisted: usize,
+    pub region_page_ins: u64,
+    pub region_evictions: u64,
+}
+
 impl Embedded {
+    pub fn perf_counters(&self) -> PerfCounters {
+        let game = &self.game;
+        let (chunks_loaded, entities) = game.totals();
+        // Parked dimensions keep their own counters; the active one is
+        // where join/movement spikes show up, so report it as-is.
+        let perf = game.world.perf;
+        let (
+            region_resident_bytes,
+            region_dirty_bytes,
+            regions_resident,
+            regions_persisted,
+            region_page_ins,
+            region_evictions,
+        ) = self.files.region_stats();
+        PerfCounters {
+            ticks: game.ticks,
+            chunks_loaded,
+            entities,
+            worldgen_jobs: perf.worldgen_jobs,
+            chunk_writes: perf.chunk_writes,
+            light_chunks: perf.light_chunks,
+            light_edits: perf.light_edits,
+            jobs_last_tick: perf.jobs_last_tick,
+            writes_last_tick: perf.writes_last_tick,
+            light_chunks_last_tick: perf.light_chunks_last_tick,
+            light_edits_last_tick: perf.light_edits_last_tick,
+            path_expansions: game.pathfinder.total_expanded,
+            chunk_cache_hits: game.chunk_cache_hits,
+            chunk_cache_misses: game.chunk_cache_misses,
+            chunk_cache_bytes: game.chunk_packet_cache_bytes,
+            region_resident_bytes,
+            region_dirty_bytes,
+            regions_resident,
+            regions_persisted,
+            region_page_ins,
+            region_evictions,
+        }
+    }
+
     pub fn open(content: Content, settings: Settings) -> Result<Self, String> {
         Self::restore(content, settings, WorldFiles::new())
     }
@@ -191,13 +280,20 @@ impl Embedded {
     pub fn restore(_: Content, settings: Settings, files: WorldFiles) -> Result<Self, String> {
         let (config, rules) = settings.config()?;
         let host = Host::new(settings.clock, settings.entropy_seed);
-        let files = Files::new(
+        let files = Files::with_paging(
             files,
             settings.external_worldgen.then_some(settings.entropy_seed),
+            crate::world::embedded::Paging {
+                persisted: settings.paged_region_files.into_iter().collect(),
+                loader: settings.region_loader,
+                budget_bytes: settings.region_budget_bytes,
+            },
         );
         let game = host.run(|| {
             let world = World::embedded(&config, files.clone(), rules)?;
-            Ok::<_, String>(Game::new(Shared::local(config), world))
+            let mut game = Game::new(Shared::local(config), world);
+            game.autosave = settings.autosave;
+            Ok::<_, String>(game)
         })?;
         let (send, events) = mpsc::channel();
         Ok(Self {
@@ -313,6 +409,16 @@ impl Embedded {
             .expect("owns receiver");
     }
 
+    /// Process queued packet events without running a tick, so action
+    /// responses (block updates, container slots, chat) are not delayed
+    /// until the next tick boundary. Hosts that feed packets from a
+    /// message callback call this right after `packet`.
+    pub fn process_queued(&mut self) {
+        self.host.run(|| {
+            self.game.handle_queued(&self.events);
+        });
+    }
+
     /// Process queued events and run one complete tick. False means a stop
     /// command has requested shutdown. Call [Self::finish] to retain the save.
     pub fn tick(&mut self) -> bool {
@@ -388,12 +494,28 @@ impl Embedded {
         self.check_loans()?;
         self.host.run(|| {
             self.game.save_and_flush();
-            let copy = Files::new(self.files.snapshot()?, None);
+            // Partials write into the live store, not a copy: a
+            // partial chunk only in the snapshot would break the
+            // paging invariant that a clean resident region equals
+            // the host copy (the next snapshot could overwrite the
+            // partial, or delete its .mcc as vanished). In the live
+            // store it is an ordinary dirty early chunk, replaced
+            // when generation completes.
             for world in self.game.open_worlds() {
-                world.snapshot_partials(&copy)?;
+                world.snapshot_partials(&self.files)?;
             }
-            copy.finish()
+            self.files.snapshot()
         })
+    }
+
+    /// The host persisted the last snapshot's files to its storage.
+    /// Resident regions among `paths` become clean (evictable), and
+    /// every `.mca` path joins the persisted set the loader serves.
+    /// Call only after the snapshot is durably stored; calling it for
+    /// a snapshot that was not stored would let clean eviction drop
+    /// the only copy.
+    pub fn mark_snapshot_persisted(&mut self, paths: &[String]) {
+        self.files.mark_persisted(paths);
     }
 
     /// Shut down and take the world folder, including partial terrain.

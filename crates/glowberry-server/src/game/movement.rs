@@ -338,6 +338,16 @@ impl Player {
         if delta.iter().any(|d| d.abs() > 128.) {
             return true;
         }
+        // Local patch (mc-gonyo): with player_movement_check off, also skip
+        // the collision-miss rejection. Swimming along a wall face made the
+        // sweep miss exceed 0.25 blocks repeatedly, teleporting the player
+        // back every ~150 ms (rubber-banding) even with speed checks off.
+        if !world
+            .game_rules()
+            .get_bool("minecraft:player_movement_check", true)
+        {
+            return false;
+        }
         // A packet can end inside a one-way platform. Use the lower feet and
         // exclude the temporary powder snow landing surface from validation.
         // The tick sweep still needs that surface to predict the landing.

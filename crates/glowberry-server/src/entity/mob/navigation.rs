@@ -84,6 +84,8 @@ pub struct SearchScratch {
     nodes: Vec<SearchNode>,
     open: OpenSet,
     route: Vec<i64>,
+    /// Cumulative A* node expansions, for host perf counters.
+    pub(crate) total_expanded: u64,
     #[cfg(test)]
     pub(crate) slowest_search: std::time::Duration,
     #[cfg(test)]
@@ -211,7 +213,8 @@ impl SearchScratch {
         } else {
             48.0
         };
-        let (end, _) = self.search(terrain, mob, start, &[target], range, Some(1));
+        let (end, expanded) = self.search(terrain, mob, start, &[target], range, Some(1));
+        self.total_expanded += expanded as u64;
         end.is_some_and(|end| manhattan(self.nodes[end].pos, target) <= 1)
     }
 
@@ -275,7 +278,7 @@ impl SearchScratch {
             self.slowest_search = self.slowest_search.max(started.elapsed());
             self.most_expanded = self.most_expanded.max(expanded);
         }
-        let _ = expanded;
+        self.total_expanded += expanded as u64;
         let end = end?;
         if end == 0 {
             return None;

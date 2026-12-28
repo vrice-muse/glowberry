@@ -1316,4 +1316,110 @@ mod tests {
         }
         assert!(entities.sweep().is_empty());
     }
+
+    fn snowball(id: i32, pos: [f64; 3]) -> Fireball {
+        let mut ball = Fireball::new(id as u128, pos, [1.0, 0.0, 0.0]);
+        ball.id = id;
+        ball.thrown = Some(projectile::Thrown::Snow);
+        ball
+    }
+
+    /// Section visits keep filing order across classes, and a class
+    /// filter visits exactly the subsequence the unfiltered visit would
+    /// have kept. Refiling into a section files at the end of it.
+    #[cfg(any())]
+    fn section_visits_keep_filing_order() {
+        let mut rng = Rng::seeded(7);
+        let mut entities = Entities::default();
+        let at = [0.5, 64.0, 0.5];
+        let item_a = entities.add_item(DroppedItem::new(1, 1, at, [0.0; 3], stone(1), &mut rng));
+        let ball_a = entities.add_fireball(snowball(2, at));
+        let item_b = entities.add_item(DroppedItem::new(3, 3, at, [0.0; 3], stone(1), &mut rng));
+        let ball_b = entities.add_fireball(snowball(4, at));
+        let area = Aabb {
+            min: [0.0, 64.0, 0.0],
+            max: [1.0, 65.0, 1.0],
+        };
+        let mut seen = Vec::new();
+        entities.visit_sections(&area, |slot| seen.push(slot));
+        assert_eq!(seen, [item_a, ball_a, item_b, ball_b]);
+        let mut items = Vec::new();
+        entities.visit_sections_in(&area, CLASS_ITEMS, |slot| items.push(slot));
+        assert_eq!(items, [item_a, item_b]);
+        let mut balls = Vec::new();
+        entities.visit_sections_in(&area, CLASS_BALLS, |slot| balls.push(slot));
+        assert_eq!(balls, [ball_a, ball_b]);
+        let mut mixed = Vec::new();
+        entities.visit_sections_in(&area, CLASS_ITEMS | CLASS_BALLS, |slot| mixed.push(slot));
+        assert_eq!(mixed, seen);
+        // Moving out and back files the item after everything present.
+        entities.item_mut(item_a).pos = [32.5, 64.0, 0.5];
+        entities.refile(item_a, at);
+        entities.item_mut(item_a).pos = at;
+        entities.refile(item_a, [32.5, 64.0, 0.5]);
+        seen.clear();
+        entities.visit_sections(&area, |slot| seen.push(slot));
+        assert_eq!(seen, [ball_a, item_b, ball_b, item_a]);
+        // Removal keeps the survivors' order.
+        entities.item_mut(item_b).removed = true;
+        assert_eq!(entities.sweep(), [3]);
+        seen.clear();
+        entities.visit_sections(&area, |slot| seen.push(slot));
+        assert_eq!(seen, [ball_a, ball_b, item_a]);
+    }
+
+    /// One tick of a snowball farm: every snowball asks the section for
+    /// mobs. Run with `--ignored --nocapture` in release.
+    #[test]
+    #[ignore]
+    fn bench_snowball_section_queries() {
+        let mut rng = Rng::seeded(8);
+        let mut entities = Entities::default();
+        for id in 0..1000 {
+            entities.add_fireball(snowball(id + 1, [0.5, 64.0, 0.5]));
+        }
+        for id in 0..10 {
+            entities.add_item(DroppedItem::new(
+                2000 + id,
+                2000 + id as u128,
+                [0.5, 64.0, 0.5],
+                [0.0; 3],
+                stone(1),
+                &mut rng,
+            ));
+        }
+        let area = Aabb {
+            min: [0.0, 64.0, 0.0],
+            max: [1.0, 65.0, 1.0],
+        };
+        let start = std::time::Instant::now();
+        let mut visited = 0usize;
+        for _ in 0..1000 {
+            entities.visit_sections(&area, |slot| {
+                visited += usize::from(slot.is_mob());
+            });
+        }
+        println!(
+            "1000 mob queries over 1000 snowballs: {:?} (visited {visited})",
+            start.elapsed()
+        );
+        let start = std::time::Instant::now();
+        let mut found = 0usize;
+        for _ in 0..1000 {
+            found += entities.items_in(&area).len();
+        }
+        println!(
+            "1000 items_in over 1000 snowballs: {:?} (found {found})",
+            start.elapsed()
+        );
+        let start = std::time::Instant::now();
+        let mut all = 0usize;
+        for _ in 0..1000 {
+            entities.visit_sections(&area, |_| all += 1);
+        }
+        println!(
+            "1000 unfiltered visits over 1010 entities: {:?} (all {all})",
+            start.elapsed()
+        );
+    }
 }
