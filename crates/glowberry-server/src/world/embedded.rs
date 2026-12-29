@@ -128,6 +128,43 @@ impl Files {
         Ok(files)
     }
 
+    /// Paths a snapshot would carry, sorted, without copying any file
+    /// data. Pair with `snapshot_file` to stream a checkpoint one file
+    /// at a time: materialising every dirty region at once (the
+    /// `snapshot` form) spikes the host heap by the whole dirty set,
+    /// which on a memory-capped host can kill the instance mid-save.
+    /// The caller must not tick the game between listing and reading
+    /// the files, or the set can change under it.
+    pub(crate) fn snapshot_paths(&self) -> Result<Vec<String>, String> {
+        let store = self.store();
+        if let Some(error) = &store.error {
+            return Err(error.clone());
+        }
+        let mut paths: Vec<String> = store.files.keys().cloned().collect();
+        for (path, resident) in &store.regions {
+            if (resident.dirty || !store.persisted_regions.contains(path))
+                && !store.files.contains_key(path)
+            {
+                paths.push(path.clone());
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    /// One file of a streamed snapshot (see `snapshot_paths`). A dirty
+    /// or never-persisted resident region wins over a same-path entry
+    /// in `files`, matching `snapshot`.
+    pub(crate) fn snapshot_file(&self, path: &str) -> Option<Vec<u8>> {
+        let store = self.store();
+        if let Some(resident) = store.regions.get(path) {
+            if resident.dirty || !store.persisted_regions.contains(path) {
+                return Some(resident.region.to_bytes());
+            }
+        }
+        store.files.get(path).cloned()
+    }
+
     /// The host persisted a snapshot: every `.mca` path in it now
     /// exists in host storage, resident copies of those paths are
     /// clean, and clean regions over budget are evicted.
@@ -885,6 +922,42 @@ mod paging_tests {
         assert_eq!(files.region_stats().1, 0, "no dirty bytes after ack");
         let read = files.read_chunk(Dimension::Overworld, false, 0, 0).unwrap();
         assert_eq!(read.as_deref(), Some(b"chunk-a".as_slice()));
+    }
+
+    #[test]
+    fn streamed_snapshot_matches_bulk_snapshot() {
+        let storage = host_storage();
+        let seed = Files::with_paging(WorldFiles::new(), None, Paging::default());
+        seed.write_chunk(Dimension::Overworld, false, 0, 0, Some(b"chunk-a"))
+            .unwrap();
+        storage.lock().unwrap().extend(seed.finish().unwrap());
+
+        let files = Files::with_paging(
+            [("level.dat".to_owned(), vec![1, 2, 3])].into_iter().collect(),
+            None,
+            Paging {
+                persisted: [REGION.to_owned()].into_iter().collect(),
+                loader: Some(loader(&storage)),
+                budget_bytes: 0,
+            },
+        );
+        // Dirty a second region; the persisted one stays paged out.
+        files
+            .write_chunk(Dimension::Overworld, false, 32, 0, Some(b"chunk-b"))
+            .unwrap();
+
+        let bulk = files.snapshot().unwrap();
+        let paths = files.snapshot_paths().unwrap();
+        assert_eq!(paths.len(), bulk.len());
+        assert!(paths.windows(2).all(|w| w[0] < w[1]), "sorted, unique");
+        for path in &paths {
+            assert_eq!(
+                files.snapshot_file(path).as_deref(),
+                bulk.get(path).map(Vec::as_slice),
+                "{path}"
+            );
+        }
+        assert!(!paths.iter().any(|p| p == REGION), "clean region omitted");
     }
 
     #[test]

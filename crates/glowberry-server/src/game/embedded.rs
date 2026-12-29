@@ -531,6 +531,29 @@ impl Embedded {
         })
     }
 
+    /// Begin a streamed snapshot: flush like `snapshot`, but return
+    /// only the sorted paths it would carry. Read each file with
+    /// `snapshot_file` and persist it before reading the next, so the
+    /// host never holds the whole dirty set at once. Do not drive the
+    /// game (tick, feed, leave) between begin and the last read: the
+    /// file set is only stable while the game is parked.
+    pub fn snapshot_begin(&mut self) -> Result<Vec<String>, String> {
+        self.check_loans()?;
+        self.host.run(|| {
+            self.game.save_and_flush();
+            // Same partials-into-live-store rule as `snapshot`.
+            for world in self.game.open_worlds() {
+                world.snapshot_partials(&self.files)?;
+            }
+            self.files.snapshot_paths()
+        })
+    }
+
+    /// One file of a streamed snapshot begun with `snapshot_begin`.
+    pub fn snapshot_file(&mut self, path: &str) -> Option<Vec<u8>> {
+        self.files.snapshot_file(path)
+    }
+
     /// The host persisted the last snapshot's files to its storage.
     /// Resident regions among `paths` become clean (evictable), and
     /// every `.mca` path joins the persisted set the loader serves.

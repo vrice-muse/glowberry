@@ -56,7 +56,16 @@ impl MemoryRegion {
 
     /// Packs a fresh .mca file with the same slot and timestamp layout as disk.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = vec![0; HEADER_SECTORS * SECTOR];
+        // Pre-size to the packed length: growing by doubling would
+        // transiently hold ~2x the region on top of the resident copy.
+        let packed = HEADER_SECTORS * SECTOR
+            + self
+                .slots
+                .values()
+                .map(|(_, record)| record.len().div_ceil(SECTOR) * SECTOR)
+                .sum::<usize>();
+        let mut bytes = Vec::with_capacity(packed);
+        bytes.resize(HEADER_SECTORS * SECTOR, 0);
         for (&slot, (time, record)) in &self.slots {
             let start = bytes.len() / SECTOR;
             let count = record.len().div_ceil(SECTOR);
