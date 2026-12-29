@@ -186,6 +186,17 @@ impl Files {
         store.evict_clean(0);
     }
 
+    /// Change the clean-region budget live and evict down to it now
+    /// (memory-pressure purge). Dirty regions still never evict: the
+    /// host must snapshot them clean first. A smaller budget trades
+    /// page-in thrash for residency, which a memory-capped host may
+    /// prefer over being killed.
+    pub(crate) fn set_region_budget(&self, budget_bytes: usize) {
+        let mut store = self.store();
+        store.region_budget_bytes = budget_bytes;
+        store.evict_clean(0);
+    }
+
     /// (resident bytes, dirty bytes, resident regions, persisted
     /// regions, page-ins, evictions) for host metrics.
     pub(crate) fn region_stats(&self) -> (usize, usize, usize, usize, u64, u64) {
@@ -920,6 +931,41 @@ mod paging_tests {
         storage.lock().unwrap().extend(snap.clone());
         files.mark_persisted(&snap.keys().cloned().collect::<Vec<_>>());
         assert_eq!(files.region_stats().1, 0, "no dirty bytes after ack");
+        let read = files.read_chunk(Dimension::Overworld, false, 0, 0).unwrap();
+        assert_eq!(read.as_deref(), Some(b"chunk-a".as_slice()));
+    }
+
+    #[test]
+    fn budget_cut_evicts_clean_keeps_dirty() {
+        // Memory-pressure purge: cutting the budget live evicts clean
+        // persisted regions at once, but a dirty region (host copy
+        // stale) stays resident until a snapshot cleans it.
+        let storage = host_storage();
+        let seed = Files::with_paging(WorldFiles::new(), None, Paging::default());
+        seed.write_chunk(Dimension::Overworld, false, 0, 0, Some(b"chunk-a"))
+            .unwrap();
+        storage.lock().unwrap().extend(seed.finish().unwrap());
+
+        let files = Files::with_paging(
+            WorldFiles::new(),
+            None,
+            Paging {
+                persisted: [REGION.to_owned()].into_iter().collect(),
+                loader: Some(loader(&storage)),
+                budget_bytes: 64 * 1024,
+            },
+        );
+        files.read_chunk(Dimension::Overworld, false, 0, 0).unwrap();
+        files
+            .write_chunk(Dimension::Overworld, false, 32, 0, Some(b"chunk-b"))
+            .unwrap();
+        assert_eq!(files.region_stats().2, 2, "clean + dirty resident");
+
+        files.set_region_budget(1);
+        let stats = files.region_stats();
+        assert_eq!(stats.2, 1, "clean evicted, dirty kept");
+        assert!(stats.1 > 0, "dirty bytes remain until snapshot");
+        // The evicted clean region pages back in identical.
         let read = files.read_chunk(Dimension::Overworld, false, 0, 0).unwrap();
         assert_eq!(read.as_deref(), Some(b"chunk-a".as_slice()));
     }

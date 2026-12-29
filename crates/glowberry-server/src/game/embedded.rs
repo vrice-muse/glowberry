@@ -564,6 +564,20 @@ impl Embedded {
         self.files.mark_persisted(paths);
     }
 
+    /// Memory-pressure purge, cheapest first: the chunk packet cache
+    /// is pure recomputation, then clean regions evict down to
+    /// `region_budget_bytes` (they page back in from host storage).
+    /// Dirty regions are never dropped here; snapshot them clean
+    /// first. Returns chunk-cache bytes freed.
+    pub fn purge_memory(&mut self, region_budget_bytes: usize) -> usize {
+        let freed = self.game.chunk_packet_cache_bytes;
+        self.game.chunk_packet_cache.clear();
+        self.game.chunk_packet_cache.shrink_to_fit();
+        self.game.chunk_packet_cache_bytes = 0;
+        self.files.set_region_budget(region_budget_bytes);
+        freed
+    }
+
     /// Shut down and take the world folder, including partial terrain.
     /// Recover the running server from [FinishError::Outstanding] and retry
     /// once all worker replies have been accepted.

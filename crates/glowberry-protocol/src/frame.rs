@@ -286,6 +286,17 @@ impl FramedCache {
     pub fn cached_bytes(&self) -> usize {
         self.bytes
     }
+
+    /// Drop every cached frame (memory-pressure purge). Entries are
+    /// pure recomputation, so this only costs re-compression; hit/miss
+    /// counters keep running for host metrics.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.bytes = 0;
+        self.scratch.clear();
+        self.scratch.shrink_to_fit();
+    }
 }
 
 impl FrameEncoder {
